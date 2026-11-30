@@ -859,3 +859,57 @@ psp2/kernel/sysmem.h and gxm.h; Sony's PCH-1000 specification
 (https://sonyinteractive.com/en/corporate/release/2011/111019b.html);
 Microsoft/IBM Xbox 360 hardware architecture presentation
 (https://old.hotchips.org/wp-content/uploads/hc_archives/hc22/HC22.23.215-1-Jensen-XBox360.pdf).
+
+### M24 — batch Xenos-to-GXM draw-state comparison
+
+The M23 owner log now stops at `c0003601 00030088`: predicated
+DRAW_INDX_2, auto-indexed three-vertex rectangle list. The trailing
+words are command-stream context, not a register dump. An offline
+inspection of the owner's local executable found analogous static
+rectangle templates for EDRAM convert and no-write copy operations,
+but does not establish which live register values caused the failure.
+The following contract fixes were made together rather than adding a
+success-only opcode stub:
+
+| Xenos contract | Vita implementation in M24 | Remaining limitation |
+| --- | --- | --- |
+| Rectangle/quad primitives | Two triangle lowering, including per-vertex affine fourth corner for axis-aligned/right-angle rectangles with equal homogeneous W | General projected rectangles, line/point topology and arbitrary shaders |
+| Screen/window scissor | Signed window offsets, clipped scissor and surface bounds; 8192 reset is not a surface dimension | Complex viewport/multi-target inference |
+| EDRAM copy and clear | 8-pixel aligned signed resolve region; HiZ pitch independent from color pitch; single-sample selection; initial non-aliased EDRAM modeled as opaque black; first full clear creates real target | MSAA, overlapping/multiple render targets, depth resolves and partial clears |
+| Null copy | Only supported no-destination, no-clear rectangle form; ordered retirement, no fake draw or frame | Other null-copy state remains fail-closed |
+| RB blend and channel mask | Independent RGB/alpha factors and ops, GXM ABGR mask conversion, bounded cached fragment variants, host reference oracle | Constant factors and unsupported modes |
+| Depth-only render mode | Mask color output and specialize VS without requiring a PS | Stencil, alpha test, complex VS/PS |
+| Rejection context | Current draw registers plus reason appended to pending-packet report | Does not imply complete GPU emulation |
+
+References checked: pinned ReXGlue graphics/util/draw.cpp,
+graphics/registers.h, graphics/xenos.h and SPIR-V translator;
+VitaSDK psp2/gxm.h and libvita2d. GXM provides native blend factors,
+ops, color write masks, viewport/scissor, depth and rasterization; it
+does not implement Xenos PM4, eDRAM tile aliasing or its shader ISA.
+The implementation caches at most 48 fragment variants per pipeline
+and retires old variants only outside a scene. Initial opaque black
+is a deterministic model of undefined initial color, not a guarantee
+about actual Xbox EDRAM. No claim is made that the failing live command
+has the exact same copy mode as the offline templates.
+
+The Android repo's D3D_MAP.md and PLANO_RENDER_NATIVO.md document a
+known 1280x720 -> 320x184 -> 160x96 -> 80x48 render chain and a
+higher-level D3D hook strategy. The current raw PM4 bridge still limits
+individual target/texture dimensions to 1024, so 1280x720 guest
+intermediates are a known outstanding issue even when the native display
+is 960x544. Next structural work: decouple guest logical pitch/extent
+from output resolution with a pixel/byte budget, reuse native RTs
+across resolves, implement actual EDRAM alias/MSAA/depth state where
+needed, and evaluate an optional D3D-level GXM path using the known hook
+map and title-specific shader inventory. A native shader path and
+GPU-local resolve/bloom should reduce the current CPU specialization
+and tiled memory conversion costs. Don't assume a 60 Hz panel means
+60 FPS, nor infer hardware timings from Vita3K.
+
+Validation: Linux runtime 281/281, loader/graphics 298/298 (11 new
+checks), tooling 11/11, ARMv7 math 124,584 cases plus rounding mode,
+native backing shim all checks. Native Cortex-A9 hard-float ELF
+built with the existing 45 local AOT objects and unchanged 17 unresolved
+import traps; ZIP verified. New native GXM variants were cross-compiled,
+not executed in Vita3K here. No original ISO is available in this
+workspace, so the owner's next run is required to validate game boot.

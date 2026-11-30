@@ -8,51 +8,84 @@ namespace {
 uint32_t need(const GpuRing& r,uint32_t n){
     uint32_t value;if(!r.read_register(n,value))throw std::invalid_argument("missing EDRAM register");return value;
 }
-TargetSpec target(const GpuRing& r){
-    uint32_t surface=need(r,0x2000),color=need(r,0x2001),depth=need(r,0x2002),br=need(r,0x200f);
-    // Reject MSAA, HiZ settings, exp bias, gamma and non-RGBA8/D24S8.
-    if((surface&~0x3fffu)||(color&~0x7ffu)||(depth&~0x7ffu)||(br&0xc000c000u)||!br||
-       (need(r,0x200e)&0x80008000u))
-        throw std::invalid_argument("unsupported EDRAM target state");
-    TargetSpec t{color,depth,surface,br&0x3fff,br>>16};
+struct Rect {uint32_t x0,y0,x1,y1;};
+uint32_t surface_pitch(const GpuRing& r){
+    auto surface=need(r,0x2000);
+    // HiZ pitch is an optimization hint, not the color/depth row pitch.
+    // Single-sample RGBA8/D24S8 remains the supported storage layout.
+    if(surface&0x0003c000u||!(surface&0x3fffu))throw std::invalid_argument("unsupported EDRAM MSAA/pitch");
+    return surface&0x3fff;
+}
+TargetSpec target(const GpuRing& r,uint32_t resolve_bottom=0){
+    uint32_t pitch=surface_pitch(r),color=need(r,0x2001),depth=need(r,0x2002),br=need(r,0x200f);
+    // Bit 11 wraps the physical 2048-tile EDRAM address.
+    if((color&~0xfffu)||(depth&~0xfffu)||(br&0x80008000u))
+        throw std::invalid_argument("unsupported EDRAM target format");
+    uint32_t rw=br&0x7fff,rh=(br>>16)&0x7fff;
+    if((rw&0x4000)||(rh&0x4000))throw std::invalid_argument("negative screen extent");
+    // D3D9 resets screen scissor to 8192x8192. Use real surface pitch,
+    // the window bounds and viewport, not that reset value as allocation.
+    auto sc=xenos_scissor(r,pitch,8192);
+    uint32_t w=std::min(pitch,rw),h=rh;
+    if(rh>1024){
+        h=resolve_bottom?resolve_bottom:sc.bottom;
+        uint32_t sy=0,oy=0;
+        if(!resolve_bottom&&r.read_register(0x2111,sy)&&r.read_register(0x2112,oy)){
+            float scale,offset;std::memcpy(&scale,&sy,4);std::memcpy(&offset,&oy,4);
+            const float bottom=std::abs(scale)+offset;
+            if(std::isfinite(bottom)&&bottom>0&&bottom<=1024)h=std::max(h<=1024?h:0u,uint32_t(std::ceil(bottom)));
+        }
+    }
+    TargetSpec t{color&0x7ffu,depth&0x7ffu,pitch,w,h};
     validate_target(t);return t;
 }
-struct Rect {uint32_t x0,y0,x1,y1;};
-Rect resolve_rect(const GpuRing& r,const GpuRing::DrawPacket& packet,const TargetSpec& t){
+Rect resolve_rect(const GpuRing& r,const GpuRing::DrawPacket& packet,uint32_t pitch){
     if(packet.primitive!=8||packet.count!=3||packet.source!=2||
        r.indices(packet)!=std::vector<uint32_t>{0,1,2})
         throw std::invalid_argument("unsupported resolve rectangle draw");
-    if(need(r,0x2080)!=0||need(r,0x2081)!=0x80000000u||
-       need(r,0x2082)!=(t.width|(t.height<<16)))throw std::invalid_argument("resolve scissor/window");
-    // The narrow profile uses full target screen and window scissors.
-    if(need(r,0x200e)!=0||need(r,0x200f)!=(t.width|(t.height<<16)))
-        throw std::invalid_argument("resolve screen scissor");
     auto vf=vertex_fetch(r,0);
     if(vf.bytes!=24)throw std::invalid_argument("resolve vertex fetch");
     auto raw=r.physical_read(vf.physical,vf.bytes);
     float adjust=(need(r,0x2302)&1)?0.f:.5f;
-    std::array<uint32_t,3> x{},y{};
+    // Xenos top-left rasterization at 16.8 fixed point; retain signed
+    // coordinates until after the scissor and window offset are applied.
+    std::array<int32_t,3> x{},y{};
+    auto fixed=[](float value){
+        if(!std::isfinite(value)||std::abs(value)>16384)throw std::invalid_argument("resolve coordinate range");
+        return int32_t(std::floor(double(value)*256.0+0.5));
+    };
     for(unsigned n=0;n<3;++n){
         auto v=read_vertex_fetch_bytes(raw,vf,n,8,0,37,0x688);
-        for(unsigned k=0;k<2;++k){
-            float coord=v[k]+adjust,limit=float(k?t.height:t.width);
-            if(coord<0||coord>limit||std::floor(coord)!=coord||uint32_t(coord)%8)
-                throw std::invalid_argument("unaligned/outside resolve");
-            (k?y:x)[n]=uint32_t(coord);
-        }
+        x[n]=fixed(v[0]+adjust);y[n]=fixed(v[1]+adjust);
     }
     auto xx=std::minmax_element(x.begin(),x.end()),yy=std::minmax_element(y.begin(),y.end());
-    Rect rect{*xx.first,*yy.first,*xx.second,*yy.second};
-    if(rect.x0==rect.x1||rect.y0==rect.y1)throw std::invalid_argument("empty resolve");
+    int32_t x0=*xx.first,x1=*xx.second,y0=*yy.first,y1=*yy.second;
     unsigned corners=0;
     for(unsigned n=0;n<3;++n){
-        if((x[n]!=rect.x0&&x[n]!=rect.x1)||(y[n]!=rect.y0&&y[n]!=rect.y1))
+        if((x[n]!=x0&&x[n]!=x1)||(y[n]!=y0&&y[n]!=y1))
             throw std::invalid_argument("nonrectangle resolve");
-        unsigned bit=1u<<((x[n]==rect.x1?1:0)|(y[n]==rect.y1?2:0));
+        unsigned bit=1u<<((x[n]==x1?1:0)|(y[n]==y1?2:0));
         if(corners&bit)throw std::invalid_argument("duplicate resolve corner");
         corners|=bit;
     }
-    return rect;
+    auto pixel=[](int32_t v){return int32_t(std::floor((double(v)+127.0)/256.0));};
+    x0=pixel(x0);x1=pixel(x1);y0=pixel(y0);y1=pixel(y1);
+    uint32_t mode=0,offset=0;
+    if(r.read_register(0x2205,mode)&&(mode&0x10000)){
+        offset=need(r,0x2080);
+        auto s15=[](uint32_t v){v&=0x7fff;return int32_t(v)-(v&0x4000?0x8000:0);};
+        x0+=s15(offset);x1+=s15(offset);y0+=s15(offset>>16);y1+=s15(offset>>16);
+    }
+    auto sc=xenos_scissor(r,16384,16384);
+    x0=std::clamp(x0,int32_t(sc.left),int32_t(sc.right));
+    x1=std::clamp(x1,int32_t(sc.left),int32_t(sc.right));
+    y0=std::clamp(y0,int32_t(sc.top),int32_t(sc.bottom));
+    y1=std::clamp(y1,int32_t(sc.top),int32_t(sc.bottom));
+    if(x0==x1||y0==y1)return {};
+    // D3D9 resolves operate on 8x8 blocks and may use a viewport/window
+    // smaller than the source surface. Clamp to the aligned surface pitch.
+    uint32_t left=std::min(uint32_t(x0)&~7u,pitch&~7u),right=std::min((uint32_t(x1)+7)&~7u,pitch&~7u);
+    return {left,uint32_t(y0)&~7u,right,(uint32_t(y1)+7)&~7u};
 }
 }
 void ReferenceTargetRenderer::submit(const TargetSpec& t,const Frame& f,bool preserve){
@@ -106,20 +139,27 @@ bool EdramBridge::present(const GpuRing& r,uint32_t physical,uint32_t w,uint32_t
     ++presents_;return true;
 }
 bool EdramBridge::draw(const GpuRing& r,const GpuRing::DrawPacket& packet){
+    error_="EDRAM mode/target";
     try{
         auto mode=need(r,0x2208);
-        if(mode==6)return resolve(r,packet);
-        if(mode!=4)return false;
+        if(mode==6){error_="resolve descriptor/clear/destination";return resolve(r,packet);}
+        if(mode==0)return shader_no_memory_export(r.shader(0));
+        if(mode!=4&&mode!=5)return false;
         // GPU warm-up commonly issues point draws with all color, depth
         // and stencil writes masked. With no occlusion query or memory
         // export, these have no observable raster effects. Prove both
         // shaders memory-export-free before eliding, never skip visible draws.
         uint32_t mask=0,z=0,query=0;
-        if(r.read_register(0x2104,mask)&&!mask&&r.read_register(0x2200,z)&&!z&&
+        if((mode==5||(r.read_register(0x2104,mask)&&!mask))&&r.read_register(0x2200,z)&&!(z&3u)&&
            r.read_register(0x2293,query)&&!query&&
-           shader_no_memory_export(r.shader(0))&&shader_no_memory_export(r.shader(1)))
+           shader_no_memory_export(r.shader(0))&&(mode==5||shader_no_memory_export(r.shader(1))))
             return true;
         auto spec=target(r);
+        for(const auto& existing:targets_)if(existing.spec.color_base==spec.color_base&&
+            existing.spec.depth_base==spec.depth_base&&existing.spec.pitch==spec.pitch&&
+            spec.width<=existing.spec.width&&spec.height<=existing.spec.height){
+            spec=existing.spec;break;
+        }
         auto entry=find(spec);
         if(!entry){
             if(targets_.size()>=max_targets)return false;
@@ -129,23 +169,42 @@ bool EdramBridge::draw(const GpuRing& r,const GpuRing::DrawPacket& packet){
             synchronize();
             pending_.begin(0,spec.width,spec.height,false);active_=spec;
         }
-        if(!pending_.draw(r,packet))return false;
+        if(!pending_.draw(r,packet)){error_=pending_.failure_detail();return false;}
         if(!entry)targets_.push_back({spec,false});
         return true;
-    }catch(const std::invalid_argument&){return false;}
+    }catch(const std::invalid_argument& e){error_=e.what();return false;}
 }
 bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
-    auto spec=target(r);auto entry=find(spec);
-    if(!entry||(!entry->initialized&&(!active_||!(*active_==spec))))return false;
-    auto rect=resolve_rect(r,packet,spec);
-    uint32_t control=need(r,0x2318),base=need(r,0x2319),dimensions=need(r,0x231a),info=need(r,0x231b);
-    // RT0 sample zero, raw or RGBA8 identity conversion, 32-bit endian
-    // modes, optional R/B exchange. No shifts, 3D, MSAA or exponent bias.
-    if((control&~0x100300u)||(info&~0x01001f87u)||((info>>7)&63)!=6||(info&7)>3||
+    uint32_t control=need(r,0x2318),base=need(r,0x2319);
+    // The D3D driver uses command 3 (null) in a no-destination copy
+    // sequence. Only the proven no-copy/no-clear form is accepted:
+    // honor ordering without reading or modifying EDRAM or guest RAM.
+    if(control==0x00300000u&&base==0&&packet.primitive==8&&packet.count==3&&packet.source==2){
+        synchronize();return true;
+    }
+    if((control&~0x100370u)||(control&7u))return false;
+    uint32_t dimensions=need(r,0x231a),info=need(r,0x231b);
+    if((info&~0x01001f87u)||((info>>7)&63)!=6||(info&7)>3||
        (base&4095)||(dimensions&0xc000c000u))return false;
+    auto rect=resolve_rect(r,packet,surface_pitch(r));
+    if(rect.x0==rect.x1||rect.y0==rect.y1){synchronize();return true;}
+    auto spec=target(r,rect.y1);
+    // Reuse the established surface when screen clipping changes.
+    for(const auto& existing:targets_)if(existing.spec.color_base==spec.color_base&&
+        existing.spec.depth_base==spec.depth_base&&existing.spec.pitch==spec.pitch&&
+        rect.x1<=existing.spec.width&&rect.y1<=existing.spec.height){
+        spec=existing.spec;break;
+    }
+    if(rect.x1>spec.width||rect.y1>spec.height)throw std::invalid_argument("resolve outside target");
+    auto entry=find(spec);
+    if(!entry){
+        for(const auto& old:targets_)if(targets_overlap(spec,old.spec))
+            throw std::invalid_argument("resolve aliases existing EDRAM");
+    }
     const auto flags=control&0x300u;
     uint32_t clear=0;float clear_depth=1.f;
     if(flags){
+        if(!entry&&targets_.size()>=max_targets)return false;
         // Full-surface independent color/depth clears preserve the other
         // plane. Nonzero stencil and partial clears remain unsupported.
         if(rect.x0||rect.y0||rect.x1!=spec.width||rect.y1!=spec.height)return false;
@@ -160,7 +219,8 @@ bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
         }
     }
     uint32_t pitch=dimensions&0x3fff,h=dimensions>>16;
-    if(pitch%32||pitch<rect.x1||h<rect.y1||pitch>1024||h>1024)return false;
+    if(!pitch||pitch<rect.x1||h<rect.y1||pitch>1024||h>1024)return false;
+    const auto tiled_pitch=(pitch+31u)&~31u;
     TextureFetch dest{};dest.physical=base;dest.width=pitch;dest.height=h;dest.pitch=pitch;
     dest.tiled=true;dest.swizzle=0x688;dest.endian=info&7;
     auto span=texture_extent(dest);
@@ -173,7 +233,13 @@ bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
     std::shared_ptr<const Texture> captured;
     Texture fallback;
     try{
-        if(identity)captured=backend_.capture(spec);
+        if(!entry){
+            // The initial contents of EDRAM are undefined on hardware.
+            // Model never-written, non-aliased tiles as initial opaque black, without
+            // wasting a Vita GPU surface or pretending to present a frame.
+            fallback={spec.width,spec.height,std::vector<uint32_t>(size_t(spec.width)*spec.height,0xff000000u)};
+            if(identity)captured=std::make_shared<const Texture>(std::move(fallback));
+        }else if(identity)captured=backend_.capture(spec);
         else fallback=backend_.snapshot(spec);
     }
     catch(const std::exception& e){throw std::runtime_error(std::string("target readback: ")+e.what());}
@@ -185,7 +251,7 @@ bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
     // One tiled-address calculation per 16 bytes; common 8-in-32 mode
     // becomes four word byte swaps, with no per-byte scattered stores.
     for(uint32_t y=rect.y0;y<rect.y1;++y)for(uint32_t x=rect.x0;x<rect.x1;x+=4){
-        uint32_t at=xenos_tiled_offset(x,y,pitch,4);
+        uint32_t at=xenos_tiled_offset(x,y,tiled_pitch,4);
         if(at>span-16)throw std::logic_error("resolve tile extent invariant");
         const auto src=image.rgba.data()+size_t(y)*spec.width+x;
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
@@ -215,7 +281,11 @@ bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
     ++resolves_;
     if(flags){
         try{
-            if(flags==0x300&&clear_depth==1.f){backend_.submit(spec,clear_frame(clear),false);++submissions_;}
+            if(!entry){
+                backend_.submit(spec,clear_frame((flags&0x100)?clear:0xff000000u),false);++submissions_;
+                if((flags&0x200)&&clear_depth!=1.f){backend_.clear_depth(spec,clear_depth);++submissions_;}
+                targets_.push_back({spec,true});
+            }else if(flags==0x300&&clear_depth==1.f){backend_.submit(spec,clear_frame(clear),false);++submissions_;}
             else{
                 if(flags&0x100){backend_.submit(spec,clear_frame(clear),true);++submissions_;}
                 if(flags&0x200){backend_.clear_depth(spec,clear_depth);++submissions_;}

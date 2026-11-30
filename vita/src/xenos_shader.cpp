@@ -66,10 +66,10 @@ bool shader_no_memory_export(const GpuRing::Shader& shader){
     }
     return true;
 }
-std::optional<NativeShaderPlan> specialize_shader(const GpuRing::Shader& vs,const GpuRing::Shader& ps){
-    if(!vs||!ps)return {};
+std::optional<NativeShaderPlan> specialize_shader(const GpuRing::Shader& vs,const GpuRing::Shader& ps,bool depth_only){
+    if(!vs||(!depth_only&&!ps))return {};
     std::vector<Instruction> vi,pi;
-    if(!instructions(*vs,vi)||!instructions(*ps,pi))return {};
+    if(!instructions(*vs,vi)||(!depth_only&&!instructions(*ps,pi)))return {};
     NativeShaderPlan plan{};
     auto lane=[](uint32_t swizzle,unsigned c){return (c+(swizzle>>(2*c)))&3;};
     // Fragment specialization permits constant colors, texture sampling and
@@ -80,6 +80,9 @@ std::optional<NativeShaderPlan> specialize_shader(const GpuRing::Shader& vs,cons
     std::array<Pixel,64> pixel{};
     for(unsigned n=0;n<16;++n)pixel[n]={Pixel::interpolator,n,0};
     Pixel result{};bool got_texture=false;
+    // In RB_MODECONTROL depth-only, Xenos ignores the pixel shader.
+    // The native path emits a harmless color under a zero color mask.
+    if(depth_only)result={Pixel::uniform,0,0};
     for(auto& i:pi){
         if(i.fetch){
             if(got_texture||result.kind!=Pixel::undefined||(i.a&31)!=1||(i.a&((1u<<11)|(1u<<18)|(1u<<25)))||

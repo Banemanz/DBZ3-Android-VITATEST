@@ -26,6 +26,7 @@ public:
     explicit EdramBridge(TargetRenderer& backend):backend_(backend){targets_.reserve(max_targets);}
     bool draw(const GpuRing&,const GpuRing::DrawPacket&) override;
     bool complete()const noexcept override{return pending_.complete();}
+    const char* failure_detail()const noexcept override{return error_.c_str();}
     bool synchronize() override;
     bool present(const GpuRing&,uint32_t,uint32_t,uint32_t) override;
     size_t presents()const noexcept{return presents_;}
@@ -41,6 +42,7 @@ private:
     XenosDrawBridge pending_;
     std::vector<Entry> targets_;
     std::optional<TargetSpec> active_;
+    std::string error_;
     size_t submissions_=0,resolves_=0,presents_=0;
     Entry* find(const TargetSpec&);
     bool resolve(const GpuRing&,const GpuRing::DrawPacket&);

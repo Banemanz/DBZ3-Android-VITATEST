@@ -38,7 +38,13 @@ struct Draw {
     Matrix transform=identity; // row-vector: [x y z 1] * matrix, depth [0,w]
     std::optional<Viewport> viewport{};
     std::optional<Scissor> scissor{};
+    // Xenos RB_BLENDCONTROL (separate RGB/alpha operations). Existing
+    // synthetic fixtures may continue using the three legacy Blend modes.
+    std::optional<uint32_t> blend_word{};
+    uint8_t color_mask=15; // Xenos R,G,B,A bits (GXM uses A,R,G,B).
 };
+uint32_t effective_blend_word(const Draw&) noexcept;
+bool valid_blend_word(uint32_t) noexcept;
 struct Texture {uint32_t width=0,height=0;std::vector<uint32_t> rgba;};
 struct Frame {
     std::vector<Vertex> vertices;

@@ -87,6 +87,9 @@ struct Pipeline {
     SceGxmShaderPatcherId v_id=nullptr,f_id=nullptr;
     SceGxmVertexProgram* vertex=nullptr;SceGxmFragmentProgram* opaque=nullptr,*alpha=nullptr,*additive=nullptr;
     const SceGxmProgramParameter* matrix=nullptr,*tint=nullptr;
+    const SceGxmProgram* vertex_source=nullptr;
+    struct Variant {uint32_t word;uint8_t mask;SceGxmFragmentProgram* program;};
+    std::vector<Variant> variants;
 };
 // Ping-pong color surfaces make previous contents explicit on scene
 // resume, without relying on undocumented color-load behavior. Depth is
@@ -236,7 +239,52 @@ class Renderer {
                  Map m=Map::data,SceGxmMemoryAttribFlags attr=SCE_GXM_MEMORY_ATTRIB_RW,bool prefer_cdram=false){
         blocks.push_back(std::make_unique<Block>(n,type,m,attr,prefer_cdram));return *blocks.back();
     }
+    static SceGxmBlendFactor gxm_factor(uint32_t f){
+        switch(f){
+            case 0:return SCE_GXM_BLEND_FACTOR_ZERO;case 1:return SCE_GXM_BLEND_FACTOR_ONE;
+            case 4:return SCE_GXM_BLEND_FACTOR_SRC_COLOR;case 5:return SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+            case 6:return SCE_GXM_BLEND_FACTOR_SRC_ALPHA;case 7:return SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            case 8:return SCE_GXM_BLEND_FACTOR_DST_COLOR;case 9:return SCE_GXM_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+            case 10:return SCE_GXM_BLEND_FACTOR_DST_ALPHA;case 11:return SCE_GXM_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+            case 16:return SCE_GXM_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+            default:throw std::invalid_argument("GXM blend factor");
+        }
+    }
+    static SceGxmBlendFunc gxm_op(uint32_t op){
+        constexpr SceGxmBlendFunc ops[]={SCE_GXM_BLEND_FUNC_ADD,SCE_GXM_BLEND_FUNC_SUBTRACT,SCE_GXM_BLEND_FUNC_MIN,
+            SCE_GXM_BLEND_FUNC_MAX,SCE_GXM_BLEND_FUNC_REVERSE_SUBTRACT};
+        return ops[op];
+    }
+    Pipeline& pipeline(const Draw& d){return d.material==Material::texture?(d.tinted?tinted:tex):color;}
+    SceGxmFragmentProgram* fragment(Pipeline& p,const Draw& d){
+        const auto word=effective_blend_word(d);
+        if(d.color_mask==15){
+            if(word==0x00010001)return p.opaque;
+            if(word==0x07060706)return p.alpha;
+            if(word==0x01060106)return p.additive;
+        }
+        for(const auto& v:p.variants)if(v.word==word&&v.mask==d.color_mask)return v.program;
+        if(p.variants.size()>=48)throw std::runtime_error("GXM blend variant scene budget");
+        SceGxmBlendInfo b{};
+        b.colorFunc=gxm_op((word>>5)&7);b.alphaFunc=gxm_op((word>>21)&7);
+        b.colorSrc=gxm_factor(word&31);b.colorDst=gxm_factor((word>>8)&31);
+        b.alphaSrc=gxm_factor((word>>16)&31);b.alphaDst=gxm_factor((word>>24)&31);
+        // Min/max compare unweighted components on Xenos.
+        if(((word>>5)&7)==2||((word>>5)&7)==3)b.colorSrc=b.colorDst=SCE_GXM_BLEND_FACTOR_ONE;
+        if(((word>>21)&7)==2||((word>>21)&7)==3)b.alphaSrc=b.alphaDst=SCE_GXM_BLEND_FACTOR_ONE;
+        // Xenos and GXM mask lane numbering differs.
+        b.colorMask=uint8_t(((d.color_mask&7u)<<1)|(d.color_mask>>3));
+        SceGxmFragmentProgram* program=nullptr;
+        check(sceGxmShaderPatcherCreateFragmentProgram(patcher,p.f_id,SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
+             SCE_GXM_MULTISAMPLE_NONE,&b,p.vertex_source,&program),"patch guest blend variant");
+        p.variants.push_back({word,d.color_mask,program});return program;
+    }
+    void clear_variants(Pipeline& p){
+        for(auto& v:p.variants)sceGxmShaderPatcherReleaseFragmentProgram(patcher,v.program);
+        p.variants.clear();
+    }
     void make_pipeline(Pipeline& p,const SceGxmProgram& v,const SceGxmProgram& f,bool textured,const Pipeline* shared=nullptr){
+        p.vertex_source=&v;p.variants.reserve(48);
         check(sceGxmProgramCheck(&v),"vertex shader");check(sceGxmProgramCheck(&f),"fragment shader");
         if(!shared)check(sceGxmShaderPatcherRegisterProgram(patcher,&v,&p.v_id),"register VS");
         check(sceGxmShaderPatcherRegisterProgram(patcher,&f,&p.f_id),"register FS");
@@ -270,6 +318,7 @@ public:
         if(ctx){if(in_scene)sceGxmEndScene(ctx,nullptr,nullptr);sceGxmFinish(ctx);}
         if(patcher){
             for(auto* p:{&tinted,&tex,&color}){
+                clear_variants(*p);
                 if(p->additive)sceGxmShaderPatcherReleaseFragmentProgram(patcher,p->additive);
                 if(p->alpha)sceGxmShaderPatcherReleaseFragmentProgram(patcher,p->alpha);
                 if(p->opaque)sceGxmShaderPatcherReleaseFragmentProgram(patcher,p->opaque);
@@ -319,8 +368,8 @@ public:
         check(sceGxmDepthStencilSurfaceInit(&depth,SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24,SCE_GXM_DEPTH_STENCIL_SURFACE_TILED,dw,d.data,s.data),"depth surface");
         sceGxmDepthStencilSurfaceSetBackgroundDepth(&depth,1.f);
         sceGxmDepthStencilSurfaceSetForceLoadMode(&depth,SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
-        auto& pb=block(64*1024);auto& pv=block(64*1024,SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::vertex);
-        auto& pf=block(64*1024,SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::fragment);
+        auto& pb=block(256*1024);auto& pv=block(64*1024,SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::vertex);
+        auto& pf=block(256*1024,SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::fragment);
         SceGxmShaderPatcherParams sp{};sp.hostAllocCallback=patch_alloc;sp.hostFreeCallback=patch_free;
         sp.bufferMem=pb.data;sp.bufferMemSize=pb.bytes;sp.vertexUsseMem=pv.data;sp.vertexUsseMemSize=pv.bytes;sp.vertexUsseOffset=pv.offset;
         sp.fragmentUsseMem=pf.data;sp.fragmentUsseMemSize=pf.bytes;sp.fragmentUsseOffset=pf.offset;
@@ -343,8 +392,12 @@ public:
             if(clipped->draws.empty()){frame=nullptr;seed=true;}
             else frame=&*clipped;
         }
+        std::vector<SceGxmFragmentProgram*> fragments;
         if(frame){
             validate(*frame);
+            for(auto p:{&color,&tex,&tinted})if(p->variants.size()>32)clear_variants(*p);
+            fragments.reserve(frame->draws.size());
+            for(const auto& d:frame->draws)fragments.push_back(fragment(pipeline(d),d));
             std::memcpy(vertices->data,frame->vertices.data(),frame->vertices.size()*sizeof(Vertex));
             std::memcpy(indices->data,frame->indices.data(),frame->indices.size()*sizeof(uint16_t));
             prepare_textures(*frame,descriptors);
@@ -377,14 +430,15 @@ public:
         SceGxmVertexProgram* last_vertex=nullptr;SceGxmFragmentProgram* last_fragment=nullptr;
         int last_depth=-1,last_write=-1,last_cull=-1;
         auto last_viewport=default_viewport(w,h);
+        size_t draw_index=0;
         if(frame)for(const auto& call:frame->draws){
             auto vp=call.viewport.value_or(default_viewport(w,h));
             if(!(vp==last_viewport)){
                 sceGxmSetViewport(ctx,vp.xo,vp.xs,vp.yo,vp.ys,vp.zo,vp.zs);
                 last_viewport=vp;
             }
-            auto& p=call.material==Material::texture?(call.tinted?tinted:tex):color;
-            auto fragment=call.blend==Blend::opaque?p.opaque:call.blend==Blend::alpha?p.alpha:p.additive;
+            auto& p=pipeline(call);
+            auto fragment=fragments.at(draw_index++);
             if(last_vertex!=p.vertex){
                 sceGxmSetVertexProgram(ctx,p.vertex);last_vertex=p.vertex;
                 check(sceGxmSetVertexStream(ctx,0,vertices->data),"vertex stream");

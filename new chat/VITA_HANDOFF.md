@@ -1266,3 +1266,62 @@ required to confirm the next boot stage.
 **Private M23 VPK:** 5,361,498 bytes, SHA-256
 `4f21a3c12df6737dd3d0931003fb66f047dc4a3104aa7f6338d8f062d4262e20`.
 Install over VRTP00001 preserving the verified installed media.
+
+## M24 — draw/resolve contract audit
+
+M23 owner's latest log passes the initial memory allocation stage
+with 298,844,160 free native user RAM and 114,294,784 free CDRAM;
+4 VM calls, 0 failures, about 87 MB guest backing at heartbeat.
+Next blocker: `c0003601 00030088 00022080 00000000 00000000 01e00280 80000000 80000000 80000000`.
+Predicated type-3 DRAW_INDX_2 with auto-indexed RECTANGLE_LIST,
+three vertices. The words after the draw are not draw register values.
+Offline inspection of locally provided user executable found analogous
+EDRAM convert and null-copy rectangle templates; this is evidence of
+driver patterns, not confirmation of the live state at error. Private
+generated data, original executable and AOT objects remain excluded
+from Git. No disc check change.
+
+Cross-platform audit (pinned ReXGlue graphics/util/draw.cpp,
+graphics/registers.h, graphics/xenos.h, pipeline shader translator;
+VitaSDK GXM header, libvita2d):
+- Scissor reset of 8192 is not a surface extent. Distinguish screen,
+  window and actual target bounds; preserve finite existing RT heights
+  when scissor changes. HiZ pitch is not MSAA or color pitch.
+- Resolve uses signed rectangle coordinates, offsets/scissors, alignment
+  to 8px, tiled destination pitch aligned up, and single-sample selection.
+  First-use, non-aliased EDRAM source is modeled as initial opaque black;
+  a real full clear creates a persistent target. Null copy accepted
+  only for the observed no-destination/no-clear form with correct
+  rectangle packet and ordered retirement; no synthetic frame.
+- Native blend factors/ops for supported independent RGB and alpha,
+  ABGR channel masks and bounded GXM fragment variants (48/pipeline).
+  Host oracle checks destination-alpha blend and independent masks.
+- Depth-only mode uses vertex-only specialization masked off from
+  color; rectangle/quad lowering is constrained to verified geometry
+  rules, not a general geometry-shader approximation.
+- GPU rejection now carries active register values and bridge reason;
+  future logs can distinguish state rejection from unknown PM4.
+- Limits remain: MSAA, EDRAM overlap/alias, multiple RTs, depth copy,
+  stencil/alpha-test, complex shaders, textures and query semantics.
+  See README M24 for compatibility matrix. Android title documentation
+  maps D3D functions and notes 1280x720 -> 320x184 -> 160x96 -> 80x48
+  render chain. Remaining 1024 individual extent cap must be addressed
+  before full guest-resolution intermediates; prefer bounded pixel/
+  byte sizes and native RT reuse, then evaluate higher-level D3D
+  interception, shader inventory and GPU-local resolve/post-processing.
+  This is complementary to PM4 correctness and should reduce repeated
+  packet-specific work. 544p output/60 Hz is a target, not measured FPS.
+
+Validation: 281/281 host runtime, 298/298 host loader/graphics, 11/11
+tooling, 124,584 ARMv7 math cases and non-default rounding, all native
+backing shim checks. Fixtures cover predicated null rectangle, 8192
+reset scissor, first use clear and copy, signed partial resolve and
+8px alignment, depth-only rectangle, later occluded/near draws and
+channel mask, unsupported copy diagnostics. Native ELF32 ARM hard-float
+and ZIP checked, 45 unchanged local AOT objects linked with 17
+fail-closed unresolved imports. No ISO locally; no claim of game
+frames or validated native GXM runtime behavior.
+
+**Private M24 VPK:** 5,368,812 bytes, SHA256
+`5809bb15ea09bfa71cdb955ec65dd6094bd5e1ac74ce0efcb8131de7e02a844a`.
+Install over VRTP00001 preserving verified original media.

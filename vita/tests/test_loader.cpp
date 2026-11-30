@@ -618,6 +618,103 @@ int main(int argc,char** argv){
             check(bool(ppm),"viewport/scissor semantic reference saved");
         }
     }
+    // Startup-like command contract: null copy, D3D9 reset scissor,
+    // first-use EDRAM resolve/clear and independent color/depth operations.
+    {
+        using namespace render;
+        auto mem=std::make_unique<GuestMemory>(512*1024);
+        PhysicalArena physical(*mem);GpuRing ring(*mem,physical);
+        ReferenceTargetRenderer backend;EdramBridge bridge(backend);
+        auto v=physical.allocate(0x10000,4,0,0xffffffff,4096),p=physical.physical_address(v);
+        ring.initialize(p,9);ring.set_draw_sink(&bridge);uint32_t at=0;
+        auto emit=[&](uint32_t word){mem->store<uint32_t>(v+4*(at++%1024),word);};
+        auto packet=[&](uint32_t op,std::initializer_list<uint32_t> args){
+            emit(0xc0000000u|((uint32_t(args.size())-1)<<16)|(op<<8));
+            for(auto n:args)emit(n);
+        };
+        auto run=[&]{ring.submit(at%1024);auto r=ring.pump();
+            if(r.state!=GpuRing::State::idle){std::cerr<<"M24 fixture rejected "<<ring.pending_packet()<<"\n";}
+            return r.state==GpuRing::State::idle;};
+        auto set=[&](uint32_t r,uint32_t val){if(!ring.write_register(r,val))throw std::runtime_error("fixture register");};
+        auto fbits=[](float f){uint32_t b;std::memcpy(&b,&f,4);return b;};
+        set(0x2208,6);set(0x2318,0x00300000);set(0x2319,0);
+        emit(0xc0003601);emit(0x00030088);emit(0x00022080);emit(0);emit(0);emit(0x01e00280);
+        check(run()&&bridge.submissions()==0&&bridge.target_count()==0&&bridge.presents()==0,
+              "ordered predicated null resolve has no destination or fabricated rendering");
+        constexpr TargetSpec spec{0,32,64,64,64};
+        set(0x2000,64|(64u<<18));set(0x2001,0);set(0x2002,32);
+        set(0x200e,0);set(0x200f,0x20002000);
+        set(0x2080,0);set(0x2081,0);set(0x2082,64|(64u<<16));set(0x2205,0);set(0x2302,0);
+        auto rectangle=[&](float x0,float y0,float x1,float y1){
+            const float xy[]={x0-.5f,y0-.5f,x1-.5f,y0-.5f,x0-.5f,y1-.5f};
+            for(unsigned i=0;i<6;++i)mem->store<uint32_t>(v+0x2000+i*4,fbits(xy[i]));
+            set(0x4800,(p+0x2000)|3u);set(0x4801,6u<<2|2u);
+        };
+        rectangle(0,0,64,64);
+        set(0x2318,0x00100360); // convert, clear both, sample selection ignored at 1x
+        set(0x2319,p+0x4000);set(0x231a,64|(64u<<16));set(0x231b,6u<<7|2u);
+        set(0x231d,0xffffff00);set(0x231e,0xff123456);set(0x231f,0xff123456);
+        emit(0xc0003601);emit(0x00030088);
+        check(run()&&bridge.resolves()==1&&bridge.target_count()==1&&bridge.submissions()==1&&
+              backend.snapshot(spec).rgba[0]==0xff123456&&bridge.presents()==0,
+              "first-use resolve clears real target under 8192 reset scissor and nonzero HiZ pitch");
+        TextureFetch dst{};dst.physical=p+0x4000;dst.width=64;dst.height=64;dst.pitch=64;
+        dst.endian=2;dst.tiled=true;dst.swizzle=0x688;
+        auto copied=read_texture(ring,dst);
+        check(std::all_of(copied.rgba.begin(),copied.rgba.end(),[](auto c){return c==0xff000000;}),
+              "undefined initial EDRAM uses deterministic native opaque black before clear");
+        // Clip a negative-origin rectangle and align to the 8px resolve
+        // granularity. Other destination texels must remain unchanged.
+        rectangle(-8,-8,25,25);set(0x2318,0);set(0x2081,9|(9u<<16));set(0x2082,25|(25u<<16));
+        emit(0xc0003601);emit(0x00030088);check(run(),"signed clipped partial resolve under reset screen scissor");
+        copied=read_texture(ring,dst);bool exact=true;
+        for(unsigned y=0;y<64;++y)for(unsigned x=0;x<64;++x)
+            exact&=copied.rgba[y*64+x]==((x>=8&&x<32&&y>=8&&y<32)?0xff123456:0xff000000);
+        check(exact,"8-pixel expanded resolve writes only intended tiled region");
+        // Synthetic straight-line VS: float3 fetch -> homogeneous position.
+        const uint32_t vs[]={1u|(2u<<12)|(1u<<16),2u<<12,0,
+            1u<<12|1u<<19,0xa88u|(57u<<16),3,
+            62u|1u<<15|15u<<16|50u<<26,0,1u<<16|1u<<8|2u<<24|3u<<30};
+        auto upload=[&](uint32_t stage,const uint32_t* code,size_t n){
+            emit(0xc0002b00u|(uint32_t(n+1)<<16));emit(stage);emit(uint32_t(n));
+            for(size_t i=0;i<n;++i)emit(code[i]);
+        };
+        upload(0,vs,sizeof(vs)/4);
+        auto verts=[&](float z){
+            const float xyz[]={-1,1,z,1,1,z,-1,-1,z};
+            for(unsigned i=0;i<9;++i)mem->store<uint32_t>(v+0x2200+i*4,fbits(xyz[i]));
+            set(0x4800,(p+0x2200)|3u);set(0x4801,9u<<2|2u);
+        };
+        verts(.25f);set(0x2081,0);set(0x2082,64|(64u<<16));
+        set(0x210f,fbits(32));set(0x2110,fbits(32));set(0x2111,fbits(-32));
+        set(0x2112,fbits(32));set(0x2113,fbits(1));set(0x2114,0);set(0x2206,0x3f);
+        set(0x2208,5);set(0x2200,0x76);
+        packet(0x36,{0x00030088});packet(0x26,{0});
+        check(run()&&bridge.submissions()==2&&backend.snapshot(spec).rgba[17*64+41]==0xff123456,
+              "depth-only rectangle expands and writes depth with no pixel shader or color output");
+        const uint32_t ps[]={1u|(1u<<12),2u<<12,0,1u<<15|15u<<16|50u<<26,0,2u<<24};
+        upload(1,ps,sizeof(ps)/4);set(0x2208,4);set(0x2200,0x12);set(0x2201,0x00010001);
+        set(0x2202,7);set(0x2104,5);set(0x4400,fbits(1));set(0x4401,fbits(1));
+        set(0x4402,fbits(1));set(0x4403,fbits(1));
+        verts(.75f);packet(0x36,{0x00030088});packet(0x26,{0});
+        check(run()&&backend.snapshot(spec).rgba[17*64+41]==0xff123456,"depth-only rectangle rejects later farther visible rectangle");
+        verts(.1f);packet(0x36,{0x00030088});packet(0x26,{0});
+        check(run()&&backend.snapshot(spec).rgba[17*64+41]==0xffff34ff&&backend.snapshot(spec).rgba[55*64+55]==0xffff34ff,
+              "native rectangle fourth corner and independent R/B color mask");
+        // A real GPU rejection includes the active register state rather
+        // than only the packet's following words.
+        set(0x2208,6);set(0x2318,0x00200000);packet(0x36,{0x00030088});ring.submit(at%1024);
+        check(ring.pump().state==GpuRing::State::unsupported&&ring.pending_packet().find("GPU STATE")!=std::string::npos,
+              "unsupported copy mode stops with useful current GPU register state");
+        ReferenceSurface s;
+        reference_submit(clear_frame(0x80402010),s,8,8,false);
+        auto blended=clear_frame(0xff00ff80);blended.draws[0].blend_word=0x0b0a0b0a;blended.draws[0].color_mask=3;
+        reference_submit(blended,s,8,8,true);
+        check(s.color.rgba[0]==0x80409048&&!fully_overwrites_target(blended),
+              "destination-alpha blend and channel mask preserve untouched blue/alpha");
+        check(valid_blend_word(0x0b0a0b0a)&&!valid_blend_word(0x0001000c),
+              "supported native factors vs separate unsupported constant-factor contract");
+    }
     // Persistent EDRAM targets plus actual rectangle resolve packets.
     {
         using namespace render;

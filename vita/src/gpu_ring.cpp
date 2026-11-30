@@ -186,7 +186,7 @@ bool GpuRing::accept_draw(uint32_t op,uint32_t count){
     }
     uint32_t mode=0;
     (void)read_register(0x2208,mode);
-    if(at!=count+1||!sink_||(mode!=6&&(!shaders_[0]||!shaders_[1]))||!sink_->draw(*this,d))return false;
+    if(at!=count+1||!sink_||(mode!=6&&(!shaders_[0]||(mode!=5&&mode!=0&&!shaders_[1])))||!sink_->draw(*this,d))return false;
     store_register(0x21fc,d.initiator);
     if(d.source==0){
         store_register(0x21fa,d.address);
@@ -213,6 +213,24 @@ std::string GpuRing::pending_packet()const{
     for(uint32_t i=0;i<n;++i){
         std::snprintf(buf,sizeof(buf),"%s%08x",i?" ":"",unsigned(word(i)));info+=buf;
     }
+    // Only on an actual rejected draw, include the state at that cursor,
+    // not later register writes in the command stream. This replaces
+    // repeated speculative emulator builds with a useful minimal capture.
+    if(draw_failed_){
+        info+="\nGPU DRAW REJECT";
+        if(sink_&&*sink_->failure_detail()){info+=" ";info+=sink_->failure_detail();}
+        info+="\nGPU STATE";
+        constexpr uint32_t regs[]={0x2000,0x2001,0x2002,0x200e,0x200f,0x2080,0x2081,0x2082,
+            0x2100,0x2101,0x2102,0x2104,0x210f,0x2110,0x2111,0x2112,0x2113,0x2114,
+            0x2200,0x2201,0x2202,0x2205,0x2206,0x2208,0x2293,0x2302,0x2318,0x2319,
+            0x231a,0x231b,0x231d,0x231e,0x231f,0x4800,0x4801};
+        for(auto reg:regs){
+            uint32_t value;
+            if(read_register(reg,value)){std::snprintf(buf,sizeof(buf)," %04x=%08x",unsigned(reg),unsigned(value));info+=buf;}
+        }
+        std::snprintf(buf,sizeof(buf)," vs=%u ps=%u",unsigned(shaders_[0]?shaders_[0]->size():0),unsigned(shaders_[1]?shaders_[1]->size():0));
+        info+=buf;
+    }
     return info;
 }
 GpuRing::Progress GpuRing::pump(uint32_t budget){
@@ -228,6 +246,7 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
         // Parent indirect packet remains unacknowledged until child finishes.
         while(!indirect_.empty()&&!available()){indirect_.pop_back();advance(3);writeback(false);}
         if(!available()){writeback(true);return {State::idle,consumed,0};}
+        draw_failed_=false;
         auto header=word(0),type=header>>30;
         uint32_t count=type==1?2:type==2?0:((header>>16)&0x3fff)+1,total=count+1;
         if(total>available()){
@@ -339,7 +358,7 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
                     cache.push_back(shaders_[type]);
                 }
             }else if(op==0x22||op==0x36){
-                if(!accept_draw(op,count))return unsupported();
+                if(!accept_draw(op,count)){draw_failed_=true;return unsupported();}
             }else if(op==0x58){ // shader-complete memory event; no fake GPU counter
                 if(count!=3||(word(1)!=2&&word(1)!=3)||!sink_)return unsupported();
                 uint32_t p=word(2),dst=mapped(p&~3u,4,true);

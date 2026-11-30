@@ -28,5 +28,5 @@ struct NativeShaderPlan {
 };
 // True only if bounded straight-line control flow proves no memory export.
 bool shader_no_memory_export(const GpuRing::Shader&);
-std::optional<NativeShaderPlan> specialize_shader(const GpuRing::Shader& vertex,const GpuRing::Shader& pixel);
+std::optional<NativeShaderPlan> specialize_shader(const GpuRing::Shader& vertex,const GpuRing::Shader& pixel,bool depth_only=false);
 }

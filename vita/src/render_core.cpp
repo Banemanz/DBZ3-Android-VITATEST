@@ -89,9 +89,22 @@ Scissor effective_scissor(const Draw& d,uint32_t w,uint32_t h){
         throw std::invalid_argument("scissor outside target");
     return s;
 }
+uint32_t effective_blend_word(const Draw& d) noexcept{
+    if(d.blend_word)return *d.blend_word;
+    switch(d.blend){case Blend::alpha:return 0x07060706;case Blend::additive:return 0x01060106;default:return 0x00010001;}
+}
+bool valid_blend_word(uint32_t word) noexcept{
+    if(word&0xe000e000u)return false;
+    auto factor=[](uint32_t f){return f<=1||(f>=4&&f<=11)||f==16;};
+    for(unsigned shift:{0u,16u}){
+        if(!factor((word>>shift)&31)||!factor((word>>(shift+8))&31)||((word>>(shift+5))&7)>4)return false;
+    }
+    return true;
+}
 void validate_draw(const Draw& d){
     if(d.blend>Blend::additive||d.material>Material::texture||d.depth>Depth::always||
-       d.cull>Cull::counterclockwise||d.filter>Filter::linear||d.address_u>Address::mirror||d.address_v>Address::mirror)
+       d.cull>Cull::counterclockwise||d.filter>Filter::linear||d.address_u>Address::mirror||d.address_v>Address::mirror||
+       d.color_mask>15||!valid_blend_word(effective_blend_word(d)))
         throw std::invalid_argument("invalid draw state");
     if(d.viewport){
         auto v=*d.viewport;
@@ -210,7 +223,7 @@ Pixel sample(const Texture& t,float u,float v,const Draw& d){
 bool fully_overwrites_target(const Frame& f) noexcept{
     if(f.draws.empty())return false;
     const auto& d=f.draws.front();
-    if(d.count!=6||uint64_t(d.first)+6>f.indices.size()||d.blend!=Blend::opaque||
+    if(d.count!=6||uint64_t(d.first)+6>f.indices.size()||effective_blend_word(d)!=0x00010001||d.color_mask!=15||
        d.cull!=Cull::none||d.depth!=Depth::always||d.viewport||d.scissor)return false;
     unsigned masks[2]={};
     for(unsigned i=0;i<6;++i){
@@ -268,11 +281,26 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
             else src={wa*a.c.r+wb*b.c.r+wc*c.c.r,wa*a.c.g+wb*b.c.g+wc*c.c.g,
                       wa*a.c.b+wb*b.c.b+wc*c.c.b,wa*a.c.a+wb*b.c.a+wc*c.c.a};
             if(d.tinted){src.r*=d.tint[0];src.g*=d.tint[1];src.b*=d.tint[2];src.a*=d.tint[3];}
-            if(d.blend!=Blend::opaque){
-                auto dst=unpack(pixels[at]);float alpha=src.a/255.f,k=d.blend==Blend::additive?1:1-alpha;
-                src={src.r*alpha+dst.r*k,src.g*alpha+dst.g*k,src.b*alpha+dst.b*k,src.a*alpha+dst.a*k};
+            const auto word=effective_blend_word(d);
+            uint32_t color=pack(src);
+            if(word!=0x00010001){
+                auto dst=unpack(pixels[at]);const float sv[]={src.r,src.g,src.b,src.a},dv[]={dst.r,dst.g,dst.b,dst.a};
+                float out[4];
+                auto factor=[&](uint32_t f,unsigned c){
+                    switch(f){case 0:return 0.f;case 1:return 1.f;case 4:return sv[c]/255.f;case 5:return 1-sv[c]/255.f;
+                        case 6:return sv[3]/255.f;case 7:return 1-sv[3]/255.f;case 8:return dv[c]/255.f;case 9:return 1-dv[c]/255.f;
+                        case 10:return dv[3]/255.f;case 11:return 1-dv[3]/255.f;default:return c==3?1.f:std::min(sv[3],255.f-dv[3])/255.f;}
+                };
+                for(unsigned c=0;c<4;++c){
+                    const uint32_t b=word>>(c==3?16:0),op=(b>>5)&7;
+                    const float a=sv[c]*factor(b&31,c),bval=dv[c]*factor((b>>8)&31,c);
+                    switch(op){case 0:out[c]=a+bval;break;case 1:out[c]=a-bval;break;case 2:out[c]=std::min(sv[c],dv[c]);break;
+                        case 3:out[c]=std::max(sv[c],dv[c]);break;default:out[c]=bval-a;break;}
+                }
+                color=pack({out[0],out[1],out[2],out[3]});
             }
-            pixels[at]=pack(src);if(d.depth_write)depth[at]=z;
+            uint32_t mask=0;for(unsigned c=0;c<4;++c)if(d.color_mask&(1u<<c))mask|=255u<<(8*c);
+            pixels[at]=(pixels[at]&~mask)|(color&mask);if(d.depth_write)depth[at]=z;
         }
     };
     for(const auto& d:f.draws){

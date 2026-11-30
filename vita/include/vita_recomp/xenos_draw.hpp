@@ -2,6 +2,9 @@
 #include "xenos_shader.hpp"
 #include "xenos_fetch.hpp"
 namespace vita_recomp::render {
+// Window and screen scissor intersection; screen reset to 8192 is
+// a clipping bound, not the dimensions of the allocated render target.
+Scissor xenos_scissor(const GpuRing&,uint32_t width,uint32_t height);
 // External framebuffer binding, explicitly opened/retired by the caller.
 // Native draw specialization refuses any incompatible shader/state.
 class XenosDrawBridge final:public GpuRing::DrawSink{
@@ -11,6 +14,7 @@ public:
     Frame finish();
     void retire() noexcept {in_flight_=false;}
     bool complete()const noexcept override{return !in_flight_&&frame_.draws.empty();}
+    const char* failure_detail()const noexcept override{return error_.c_str();}
     size_t shader_translations()const noexcept{return translations_;}
     size_t texture_decodes()const noexcept{return decodes_;}
     size_t resolved_texture_hits()const noexcept{return resolve_hits_;}
@@ -22,11 +26,12 @@ public:
 private:
     struct TextureCache {TextureFetch desc;std::vector<uint8_t> bytes;std::shared_ptr<const Texture> texture;bool resolved=false;};
     Frame frame_;
+    std::string error_;
     bool recording_=false,in_flight_=false;
     uint32_t width_=width,height_=height;
-    struct PlanCache {GpuRing::Shader vs,ps;std::optional<NativeShaderPlan> plan;};
+    struct PlanCache {GpuRing::Shader vs,ps;std::optional<NativeShaderPlan> plan;bool depth_only;};
     std::vector<PlanCache> plans_;
-    const std::optional<NativeShaderPlan>& cached_plan(const GpuRing::Shader&,const GpuRing::Shader&);
+    const std::optional<NativeShaderPlan>& cached_plan(const GpuRing::Shader&,const GpuRing::Shader&,bool depth_only);
     std::vector<TextureCache> textures_;
     size_t texture_bytes_=0,frame_bytes_=0,translations_=0,decodes_=0,resolve_hits_=0;
     void cache_texture(const TextureFetch&,const uint8_t*,uint32_t,std::shared_ptr<const Texture>,bool resolved);

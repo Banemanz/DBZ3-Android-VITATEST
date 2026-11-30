@@ -365,11 +365,34 @@ unsigned operands(FOp op){
 }
 struct FragmentBuilder {
     FragmentPlan plan;
+    const FragmentSpecialization* spec=nullptr;
+    std::vector<double> bounds;
     std::array<uint16_t,8192> flushed;
-    FragmentBuilder(){flushed.fill(UINT16_MAX);}
+    FragmentBuilder(const FragmentSpecialization* s):spec(s){flushed.fill(UINT16_MAX);}
     using Id=uint16_t;using Vec=std::array<Id,4>;
     Id emit(FragmentPlan::Node n){
         if(plan.nodes.size()>=8192)throw std::length_error("fragment graph budget");
+        if(spec){
+            double b=INFINITY;
+            auto a=[&](unsigned i){return bounds[i];};
+            switch(n.op){
+                case FOp::literal:b=std::abs(double(n.value));break;
+                case FOp::input:b=spec->input_bounds[n.a/4][n.a%4];break;
+                case FOp::sample_lane:b=1.;break; // all validated programmable samplers normalized
+                case FOp::abs:case FOp::neg:case FOp::flush:b=a(n.a);break;
+                case FOp::add:case FOp::sub:b=a(n.a)+a(n.b);break;
+                case FOp::mul:b=a(n.a)*a(n.b);break;
+                case FOp::max:case FOp::min:b=std::max(a(n.a),a(n.b));break;
+                case FOp::eq:case FOp::gt:case FOp::ge:case FOp::ne:case FOp::sat:b=1.;break;
+                case FOp::select_eq:case FOp::select_ge:case FOp::select_gt:b=std::max(a(n.b),a(n.c));break;
+                case FOp::floor:case FOp::trunc:b=a(n.a)+1.;break;
+                case FOp::fract:if(std::isfinite(a(n.a)))b=1.;break;
+                default:break;
+            }
+            // Account for ordinary float rounding, avoid proving a value
+            // finite near overflow, and do not fold unknown NaN paths.
+            bounds.push_back(std::isfinite(b)&&b<=FLT_MAX/4.?b*1.000001:INFINITY);
+        }
         plan.nodes.push_back(n);return Id(plan.nodes.size()-1);
     }
     Id literal(float f){return emit({FOp::literal,0,0,0,f});}
@@ -404,15 +427,18 @@ struct FragmentBuilder {
             if(k)live[x.a]=1;
             if(k>1)live[x.b]=1;
             if(k>2)live[x.c]=1;
+            if(x.op==FOp::sample&&plan.fetches[x.c].guard!=UINT16_MAX)live[plan.fetches[x.c].guard]=1;
         }
         std::vector<Id> map(n.size());std::vector<FragmentPlan::Node> out;out.reserve(n.size());
-        plan.inputs=0;
+        plan.inputs=0;plan.input_lanes=0;
         for(size_t i=0;i<n.size();++i)if(live[i]){
             auto x=n[i];unsigned k=operands(x.op);
             if(k)x.a=map[x.a];
             if(k>1)x.b=map[x.b];else if(x.op!=FOp::sample_lane)x.b=0;
             if(k>2)x.c=map[x.c];else if(x.op!=FOp::sample)x.c=0;
-            if(x.op==FOp::input)plan.inputs|=uint16_t(1u<<(x.a/4));
+            if(x.op==FOp::sample&&plan.fetches[x.c].guard!=UINT16_MAX)
+                plan.fetches[x.c].guard=map[plan.fetches[x.c].guard];
+            if(x.op==FOp::input){plan.inputs|=uint16_t(1u<<(x.a/4));plan.input_lanes|=uint64_t(1)<<x.a;}
             map[i]=Id(out.size());out.push_back(x);
         }
         for(auto& i:plan.color)i=map[i];
@@ -420,43 +446,70 @@ struct FragmentBuilder {
     }
 };
 }
-std::optional<FragmentPlan> prepare_fragment(const ShaderProgram& p,const ShaderUniforms& u){
+std::optional<FragmentPlan> prepare_fragment(const ShaderProgram& p,const ShaderUniforms& u,const FragmentSpecialization* spec){
     if(p.vertex||p.requires_vertex_patch)return {};
     try{
-        FragmentBuilder f;using Id=FragmentBuilder::Id;using Vec=FragmentBuilder::Vec;
+        FragmentBuilder f(spec);using Id=FragmentBuilder::Id;using Vec=FragmentBuilder::Vec;
         const auto zero=f.literal(0),one=f.literal(1);
         std::array<Vec,64> r;for(auto& v:r)v.fill(zero);
         f.plan.color.fill(zero);
         for(unsigned j=0;j<16;++j)if(p.input_read_mask&(1u<<j))
-            for(unsigned k=0;k<4;++k)r[j][k]=f.emit({FOp::input,uint16_t(4*j+k)});
+            for(unsigned k=0;k<4;++k){
+                const unsigned lane=4*j+k;
+                r[j][k]=spec&&(spec->constant_mask&(uint64_t(1)<<lane))?
+                    f.literal(spec->constants[j][k]):f.emit({FOp::input,uint16_t(lane)});
+            }
         Id previous=zero,predicate=zero;
         auto literal=[&](Id id){return f.plan.nodes[id].op==FOp::literal;};
         auto truth=[&](Id id){return f.plan.nodes[id].value!=0;};
         auto choose=[&](Id active,Id yes,Id no){return f.alu(FOp::select_eq,active,no,yes);};
         for(const auto& clause:p.clauses){
             unsigned kind=clause.kind&3;bool cond=(clause.kind&4)!=0;
-            if(kind==2){if(!literal(predicate))return {};if(truth(predicate)!=cond)continue;}
+            Id clause_active=one;
+            if(kind==2){
+                if(literal(predicate)){if(truth(predicate)!=cond)continue;}
+                else clause_active=cond?predicate:f.alu(FOp::eq,predicate,zero);
+            }
             if(kind==1&&bool((u.booleans[clause.condition>>5]>>(clause.condition&31))&1)!=cond)continue;
             for(unsigned ni=0;ni<clause.count;++ni){
                 const auto& i=p.ops[clause.first+ni];
                 if(i.fetch){
                     if((i.a&31)!=1)return {};
-                    if(i.b>>31){if(!literal(predicate))return {};if(truth(predicate)!=bool(i.c>>31))continue;}
+                    Id active=clause_active;
+                    if(i.b>>31){
+                        bool wanted=bool(i.c>>31);
+                        if(literal(predicate)){if(truth(predicate)!=wanted)continue;}
+                        else {auto guard=wanted?predicate:f.alu(FOp::eq,predicate,zero);active=active==one?guard:f.alu(FOp::mul,active,guard);}
+                    }
                     const auto coords=r[(i.a>>5)&63];
-                    auto fetch=uint16_t(f.plan.fetches.size());
-                    f.plan.fetches.push_back({uint8_t((i.a>>20)&31),uint8_t((i.b>>12)&3),uint8_t((i.b>>14)&3),
-                        bool(i.a&(1u<<25)),.5f*sext((i.c>>16)&31,5),.5f*sext((i.c>>21)&31,5)});
-                    const Id sample=f.emit({FOp::sample,coords[(i.a>>26)&3],coords[(i.a>>28)&3],fetch});
-                    Vec values;for(unsigned j=0;j<4;++j)values[j]=f.emit({FOp::sample_lane,sample,uint16_t(j)});
+                    const Id x=coords[(i.a>>26)&3],y=coords[(i.a>>28)&3];
+                    const unsigned slot=(i.a>>20)&31;
+                    Vec values;
+                    if(spec&&spec->solid_samplers[slot]&&std::isfinite(f.bounds[x])&&std::isfinite(f.bounds[y])){
+                        // Resource is actually immutable and uniform, and
+                        // both coordinates provably finite. No sample or
+                        // address-dependent side effects are lost.
+                        for(unsigned j=0;j<4;++j)values[j]=f.literal((*spec->solid_samplers[slot])[j]);
+                    }else{
+                        auto fetch=uint16_t(f.plan.fetches.size());
+                        f.plan.fetches.push_back({uint8_t(slot),uint8_t((i.b>>12)&3),uint8_t((i.b>>14)&3),
+                            bool(i.a&(1u<<25)),.5f*sext((i.c>>16)&31,5),.5f*sext((i.c>>21)&31,5),
+                            uint16_t(active==one?UINT16_MAX:active)});
+                        const Id sample=f.emit({FOp::sample,x,y,fetch});
+                        for(unsigned j=0;j<4;++j)values[j]=f.emit({FOp::sample_lane,sample,uint16_t(j)});
+                    }
                     auto& dst=r[(i.a>>12)&63];
-                    for(unsigned j=0;j<4;++j){unsigned sw=(i.b>>(3*j))&7;if(sw<4)dst[j]=values[sw];else if(sw<6)dst[j]=sw==4?zero:one;}
+                    for(unsigned j=0;j<4;++j){
+                        unsigned sw=(i.b>>(3*j))&7;
+                        if(sw<6)dst[j]=choose(active,sw<4?values[sw]:sw==4?zero:one,dst[j]);
+                    }
                     continue;
                 }
-                Id active=one;
+                Id active=clause_active;
                 if(i.b&(1u<<28)){
                     bool wanted=(i.b>>27)&1;
                     if(literal(predicate)){if(truth(predicate)!=wanted)continue;}
-                    else active=wanted?predicate:f.alu(FOp::eq,predicate,zero);
+                    else {auto guard=wanted?predicate:f.alu(FOp::eq,predicate,zero);active=active==one?guard:f.alu(FOp::mul,active,guard);}
                 }
                 unsigned vop=(i.c>>24)&31,sop=i.a>>26,vm=(i.a>>16)&15,sm=(i.a>>20)&15;
                 if(vop==29||(sop>=23&&sop<=24))return {};
@@ -581,9 +634,11 @@ ShaderVec FragmentPlan::evaluate(const ShaderBindings& bindings,const ShaderVary
             case Op::literal:scratch[j]=n.value;break;
             case Op::input:scratch[j]=in[n.a/4][n.a%4];break;
             case Op::sample:{
-                if(!bindings.texture_fetch)throw std::invalid_argument("missing texture resource");
                 const auto& f=fetches[n.c];
-                sample=bindings.texture_fetch(bindings.context,f.slot,scratch[n.a],scratch[n.b],f.mag,f.min,f.unnormalized,f.ox,f.oy);
+                if(f.guard==UINT16_MAX||scratch[f.guard]!=0){
+                    if(!bindings.texture_fetch)throw std::invalid_argument("missing texture resource");
+                    sample=bindings.texture_fetch(bindings.context,f.slot,scratch[n.a],scratch[n.b],f.mag,f.min,f.unnormalized,f.ox,f.oy);
+                }else sample={};
                 scratch[j]=0;break;
             }
             case Op::sample_lane:scratch[j]=sample[n.b];break;

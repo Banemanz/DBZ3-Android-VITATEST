@@ -1949,3 +1949,37 @@ ARM build out/vita/m38-final-release.log, ELF32 hard-float and VPK ZIP
 verified, unchanged 45 owner-local objects and 17 explicit fail-closed
 imports. Synthetic host screenshots ../VitaRecomp-M38-Reference.png
 and ../VitaRecomp-M38-Metadata.png (not gameplay).
+
+## M39 — restored interrupted milestone
+
+The conversation hit its limit after the previous working tree had
+implemented and built M39 but before delivery. Recovered all 13 changed
+source files and existing build/test logs from the previous workspace.
+The server PR #1 branch `vita/armv7-runtime` had already received a
+squashed M37–M38 source commit (4ece8c1); verified its tree equals local
+M38 (4d7712e) before aligning the M39 source changes. Do not force-push,
+modify main, commit owner-local AOT or title data.
+
+Authoritative M38 test `probe(3).log`: frame 90 wall 1.532 s, frame
+480 wall 1.679 s and submit 1.539 s. The short 110–129 ms repeat-screen
+interval does not describe live imagery. 50x needs about 28–40 ms and
+100x about 14–20 ms given the owner's 1.4–2.0 s measurement.
+
+See vita/README.md M39 for design/test proof boundaries: guarded dynamic
+fetches and invariant-lane/uniform-resource specialization, opaque
+bounded three-sampler polynomial GXP and CPU equivalent, separate point
+and linear profile probes. Generic shader header reproduced byte-for-byte.
+The earlier Linux O2 loader suite passed 503/503; host timings 94.2→22.1 ms
+triple composite and 243.5→6.8 ms uniform nine-tap. No Vita3K throughput
+has been proven by these host fixtures. Changing nine-tap effects remain
+a priority; generic dynamic GXP lowering and hybrid resolve/metadata
+remain follow-up targets. Check `GPU NATIVE PROFILES`, `GPU PROBE COMBINE`,
+`GPU FALLBACK SHAPE`, `GPU HYBRID` (especially triple_draws, cpu_lowered,
+profile_rejects, replay hits/misses) and `GPU FRAME` in the next tester log.
+
+Private dependencies remain exactly as M38. Build locally for owner only
+with the previous SDK/45 object set, `VITA_HOT_OPT=2`,
+`VITA_BUILD_OUT=out/vita/m39-recovered-release`; Linux regression output
+`out/vita/m39-recovered-host`. Install over VRTP00001 without deleting
+the verified data directory. Never distribute title-derived content on
+the public source PR.

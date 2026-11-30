@@ -36,6 +36,8 @@ JOBS="${VITA_TEST_JOBS:-1}"
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] && (( JOBS <= 16 )) || { echo "Invalid VITA_TEST_JOBS" >&2; exit 1; }
 mkdir -p "$OUT/host-objects"
 OBJECTS=()
+HOT_OPT="${VITA_HOT_OPT:-2}"
+[[ "$HOT_OPT" == 2 || "$HOT_OPT" == 3 ]] || { echo "VITA_HOT_OPT must be 2 or 3" >&2; exit 1; }
 PIDS=()
 drain() {
     local failed=0 p
@@ -46,7 +48,13 @@ drain() {
 for src in "${COMMON[@]}"; do
     obj="$OUT/host-objects/$(basename "$src").o"
     OBJECTS+=("$obj")
-    "$CXX" "${FLAGS[@]}" -c "$src" -o "$obj" &
+    HOT_FLAGS=()
+    case "$(basename "$src")" in
+        render_core.cpp|xenos_program.cpp|native_lower.cpp|edram.cpp|xenos_draw.cpp|xenos_fetch.cpp|graphics_device.cpp|gxm_renderer.cpp)
+            HOT_FLAGS=(-O"$HOT_OPT");;
+    esac
+    [[ "${SANITIZE:-0}" != 1 ]] || HOT_FLAGS=()
+    "$CXX" "${FLAGS[@]}" "${HOT_FLAGS[@]}" -c "$src" -o "$obj" &
     PIDS+=("$!")
     if (( ${#PIDS[@]} >= JOBS )); then drain; fi
 done

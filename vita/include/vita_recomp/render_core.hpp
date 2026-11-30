@@ -24,16 +24,17 @@ struct Vertex {
     // Four contiguous floats for the optional homogeneous GXM stream.
     float x=0,y=0,z=0,w=1;uint32_t rgba=0;float u=0,v=0;
     ShaderVec float_rgba{}; // unquantized native COLOR varying
+    ShaderVec aux_uv{}; // third homogeneous UV pair (two reserved lanes)
     constexpr Vertex()=default;
     constexpr Vertex(float x_,float y_,float z_,uint32_t c,float u_,float v_,float w_=1):
         x(x_),y(y_),z(z_),w(w_),rgba(c),u(u_),v(v_){}
 };
-static_assert(sizeof(Vertex)==44);
+static_assert(sizeof(Vertex)==60);
 using Matrix=std::array<float,16>;
 constexpr Matrix identity={1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
 enum class Material:uint8_t {color,texture};
 // Two independently filtered samples, combined in the native fragment stage.
-enum class TextureCombine:uint8_t {none,multiply,minimum,maximum};
+enum class TextureCombine:uint8_t {none,multiply,minimum,maximum,triple_poly};
 enum class Blend:uint8_t {opaque,alpha,additive};
 enum class Depth:uint8_t {never,less,equal,less_equal,greater,not_equal,greater_equal,always};
 enum class Cull:uint8_t {none,clockwise,counterclockwise};
@@ -66,6 +67,9 @@ struct ProgrammableDraw {
     uint32_t first_vertex=0;
     std::vector<ShaderVertex> vertices;
 };
+// Compile with actual absent/constant varyings and optionally fold immutable
+// uniform sampler resources. No content-specific shader signatures.
+std::optional<FragmentPlan> prepare_draw_fragment(const ProgrammableDraw&,bool fold_solid_textures=true);
 constexpr size_t max_program_bytes=8*1024*1024;
 struct Draw {
     uint32_t first,count;
@@ -95,7 +99,12 @@ struct Draw {
     uint16_t second_texture_slot=0;
     Filter second_filter=Filter::point;
     Address second_u=Address::clamp,second_v=Address::clamp;
-    // In the dual-sample profile float_rgba carries (u0,v0,u1,v1).
+    uint16_t third_texture_slot=0;
+    Filter third_filter=Filter::point;
+    Address third_u=Address::clamp,third_v=Address::clamp;
+    // Per-channel polynomial: constant, linear a/b/c, then aa/ab/ac/bb/bc/cc.
+    std::array<ShaderVec,10> texture_poly{};
+    // In the multi-sample profile float_rgba carries (u0,v0,u1,v1).
 };
 uint32_t effective_blend_word(const Draw&) noexcept;
 bool valid_blend_word(uint32_t) noexcept;

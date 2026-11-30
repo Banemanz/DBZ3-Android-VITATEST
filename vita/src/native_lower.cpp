@@ -237,8 +237,9 @@ std::optional<PixelPlan> pixel_plan(const ProgrammableDraw& p){
 // the final output clamp may be removed, never an intermediate one.
 std::optional<PixelPlan> compiled_affine_plan(const ProgrammableDraw& p,NativeTextureViews* views){
     if(!p.pixel)return {};
-    auto graph=prepare_fragment(*p.pixel,p.uniforms);
-    if(!graph||graph->may_discard||graph->fetches.empty()||graph->fetches.size()>8)return {};
+    auto graph=prepare_draw_fragment(p);
+    if(!graph||graph->may_discard||graph->fetches.size()>9)return {};
+    if(std::any_of(graph->fetches.begin(),graph->fetches.end(),[](const auto& f){return f.guard!=UINT16_MAX;}))return {};
     using Op=FragmentPlan::Op;
     PixelPlan out;out.mask=graph->color_mask;
     std::vector<Lane> lanes(graph->nodes.size());
@@ -308,9 +309,9 @@ std::optional<PixelPlan> compiled_affine_plan(const ProgrammableDraw& p,NativeTe
 // pre-quantization would not commute with blending or alpha testing.
 std::optional<PixelPlan> point_bake_plan(const ProgrammableDraw& p,const Draw& d,NativeTextureViews* views){
     if(!views||!p.pixel||d.alpha_test||effective_blend_word(d)!=0x00010001)return {};
-    auto compiled=prepare_fragment(*p.pixel,p.uniforms);
+    auto compiled=prepare_draw_fragment(p,false);
     if(!compiled||compiled->may_discard||compiled->fetches.size()!=1)return {};
-    const auto& f=compiled->fetches[0];const auto& s=p.samplers[f.slot];
+    const auto& f=compiled->fetches[0];if(f.guard!=UINT16_MAX)return {};const auto& s=p.samplers[f.slot];
     if(!s.texture||s.texture->depth24||s.u>Address::mirror_once||s.v>Address::mirror_once||
        uint64_t(s.texture->width)*s.texture->height>65536)return {};
     const auto mag=f.mag==3?s.filter:Filter(f.mag),min=f.min==3?s.min_filter.value_or(s.filter):Filter(f.min);
@@ -464,8 +465,9 @@ static NativeLower lower_dual_sample(const Frame& source,const Draw& d,Frame& de
                                     NativeCapabilities caps,NativeTextureViews* views){
     if(!d.programmable||!d.programmable->pixel||!(caps.texture_combine_mask|caps.texture_combine_flat_mask)||d.alpha_test)return NativeLower::unsupported;
     const auto& p=*d.programmable;
-    auto graph=prepare_fragment(*p.pixel,p.uniforms);
+    auto graph=prepare_draw_fragment(p);
     if(!graph||graph->may_discard||graph->fetches.empty()||graph->fetches.size()>2||graph->color_mask!=15)return NativeLower::unsupported;
+    if(std::any_of(graph->fetches.begin(),graph->fetches.end(),[](const auto& f){return f.guard!=UINT16_MAX;}))return NativeLower::unsupported;
     using Op=FragmentPlan::Op;
     auto unwrap=[&](uint16_t id,bool sat){
         while(graph->nodes[id].op==Op::flush||(sat&&graph->nodes[id].op==Op::sat))id=graph->nodes[id].a;
@@ -567,6 +569,168 @@ static NativeLower lower_dual_sample(const Frame& source,const Draw& d,Frame& de
     std::copy(vertices.begin(),vertices.end(),destination.vertices.begin()+p.first_vertex);
     return NativeLower::supported;
 }
+// Recognize bounded opaque quadratic combinations of three independent
+// texture fetches, with a single source channel per sample/output lane.
+// The GPU uses a generic polynomial profile; no guest bytecode or title
+// signature is embedded. Reject nonlinear control, dependent coordinates,
+// mixed channels and unbounded/cancellation-heavy intermediates.
+namespace {
+struct Polynomial {
+    bool valid=false;
+    std::array<int,3> channel{-1,-1,-1};
+    std::array<float,10> coeff{};
+};
+Polynomial poly_constant(float c){
+    Polynomial a;a.valid=std::isfinite(c)&&std::abs(c)<=16.f;a.coeff[0]=c;return a;
+}
+bool poly_check(Polynomial& a){
+    float n=0;for(float v:a.coeff)n+=std::abs(v);
+    return a.valid=a.valid&&std::isfinite(n)&&n<=16.f;
+}
+bool poly_channels(Polynomial& a,const Polynomial& b){
+    if(!a.valid||!b.valid)return false;
+    for(unsigned i=0;i<3;++i){
+        if(a.channel[i]>=0&&b.channel[i]>=0&&a.channel[i]!=b.channel[i])return false;
+        if(a.channel[i]<0)a.channel[i]=b.channel[i];
+    }
+    return true;
+}
+Polynomial poly_add(Polynomial a,const Polynomial& b,float sign=1.f){
+    if(!poly_channels(a,b))return {};
+    for(unsigned i=0;i<10;++i)a.coeff[i]+=sign*b.coeff[i];
+    poly_check(a);return a;
+}
+Polynomial poly_scale(Polynomial a,float k){
+    for(auto& x:a.coeff)x*=k;
+    poly_check(a);return a;
+}
+bool poly_constant_only(const Polynomial& a){
+    return a.valid&&std::all_of(a.coeff.begin()+1,a.coeff.end(),[](float x){return x==0;});
+}
+Polynomial poly_mul(Polynomial a,const Polynomial& b){
+    if(!a.valid||!b.valid)return {};
+    if(poly_constant_only(a))return poly_scale(b,a.coeff[0]);
+    if(poly_constant_only(b))return poly_scale(a,b.coeff[0]);
+    if(!std::all_of(a.coeff.begin()+4,a.coeff.end(),[](float x){return x==0;})||
+       !std::all_of(b.coeff.begin()+4,b.coeff.end(),[](float x){return x==0;})||!poly_channels(a,b))return {};
+    auto x=a.coeff;a.coeff.fill(0);
+    a.coeff[0]=x[0]*b.coeff[0];
+    for(unsigned j=0;j<3;++j)a.coeff[1+j]=x[0]*b.coeff[1+j]+x[1+j]*b.coeff[0];
+    constexpr unsigned pair[3][3]={{4,5,6},{5,7,8},{6,8,9}};
+    for(unsigned j=0;j<3;++j)for(unsigned k=0;k<3;++k)a.coeff[pair[j][k]]+=x[1+j]*b.coeff[1+k];
+    poly_check(a);return a;
+}
+std::pair<float,float> poly_range(const Polynomial& a){
+    float lo=a.coeff[0],hi=lo;
+    for(unsigned i=1;i<10;++i){lo+=std::min(0.f,a.coeff[i]);hi+=std::max(0.f,a.coeff[i]);}
+    return {lo,hi};
+}
+}
+static NativeLower lower_triple_sample(const Frame& source,const Draw& d,Frame& destination,Draw& lowered,
+                                      NativeCapabilities caps,NativeTextureViews* views){
+    if(!d.programmable||!d.programmable->pixel||d.alpha_test||effective_blend_word(d)!=0x00010001)
+        return NativeLower::unsupported;
+    const auto& p=*d.programmable;
+    if(p.vertices.empty())return NativeLower::unsupported;
+    const bool common_w=std::all_of(p.vertices.begin(),p.vertices.end(),[&](const auto& v){return v.position[3]==p.vertices.front().position[3];});
+    if(!((caps.texture_combine_mask|(common_w?caps.texture_combine_flat_mask:0))&16))return NativeLower::unsupported;
+    auto graph=prepare_draw_fragment(p,false);
+    if(!graph||graph->may_discard||graph->fetches.size()!=3||graph->color_mask!=15||
+       std::any_of(graph->fetches.begin(),graph->fetches.end(),[](const auto& f){return f.guard!=UINT16_MAX;}))return NativeLower::unsupported;
+    using Op=FragmentPlan::Op;
+    struct Input {
+        Lane u,v;Filter filter;Address au,av;uint16_t remap=0;
+        std::shared_ptr<const Texture> texture;
+    };
+    std::array<Input,3> in{};
+    std::vector<Lane> coords(graph->nodes.size());
+    std::vector<Polynomial> poly(graph->nodes.size());
+    std::vector<int> samples(graph->nodes.size(),-1);
+    unsigned sampled=0;
+    for(size_t j=0;j<graph->nodes.size();++j){
+        const auto& n=graph->nodes[j];auto& c=coords[j];auto& r=poly[j];
+        switch(n.op){
+            case Op::literal:c=number(n.value);r=poly_constant(n.value);break;
+            case Op::input:c={Kind::varying,uint8_t(n.a/4),uint8_t(n.a%4),1,0};break;
+            case Op::sample:{
+                if(sampled>=3)return NativeLower::unsupported;
+                const auto& f=graph->fetches[n.c];const auto& s=p.samplers[f.slot];
+                if(!s.texture||s.texture->depth24||s.u>Address::mirror_once||s.v>Address::mirror_once)return NativeLower::unsupported;
+                auto& a=in[sampled];
+                a.u=affine(coords[n.a],f.unnormalized?1.f/s.texture->width:1.f,f.ox/s.texture->width);
+                a.v=affine(coords[n.b],f.unnormalized?1.f/s.texture->height:1.f,f.oy/s.texture->height);
+                if(a.u.kind==Kind::invalid||a.v.kind==Kind::invalid||a.u.kind==Kind::sample||a.v.kind==Kind::sample)return NativeLower::unsupported;
+                a.texture=s.texture;a.au=s.u;a.av=s.v;
+                auto mag=f.mag==3?s.filter:Filter(f.mag),min=f.min==3?s.min_filter.value_or(s.filter):Filter(f.min);
+                a.filter=mag==Filter::linear||min==Filter::linear?Filter::linear:Filter::point;
+                samples[j]=int(sampled++);break;
+            }
+            case Op::sample_lane:{
+                const int sample=samples[n.a];if(sample<0)return NativeLower::unsupported;
+                r=poly_constant(0);r.channel[sample]=n.b;r.coeff[1+sample]=1;break;
+            }
+            case Op::flush:c=coords[n.a];r=poly[n.a];break;
+            case Op::neg:c=affine(coords[n.a],-1,0);r=poly_scale(poly[n.a],-1);break;
+            case Op::add:c=add(coords[n.a],coords[n.b]);r=poly_add(poly[n.a],poly[n.b]);break;
+            case Op::sub:c=add(coords[n.a],affine(coords[n.b],-1,0));r=poly_add(poly[n.a],poly[n.b],-1);break;
+            case Op::mul:c=mul(coords[n.a],coords[n.b]);r=poly_mul(poly[n.a],poly[n.b]);break;
+            case Op::abs:
+                if(poly[n.a].valid){auto q=poly_range(poly[n.a]);if(q.first>=0)r=poly[n.a];else if(q.second<=0)r=poly_scale(poly[n.a],-1);}
+                break;
+            case Op::sat:
+                if(poly[n.a].valid){auto q=poly_range(poly[n.a]);if(q.first>=0&&q.second<=1)r=poly[n.a];else if(q.second<=0)r=poly_constant(0);else if(q.first>=1)r=poly_constant(1);}
+                break;
+            case Op::max:case Op::min:
+                if(poly[n.a].valid&&poly[n.b].valid){
+                    auto a=poly_range(poly[n.a]),b=poly_range(poly[n.b]);
+                    if(a.first>=b.second)r=n.op==Op::max?poly[n.a]:poly[n.b];
+                    else if(b.first>=a.second)r=n.op==Op::max?poly[n.b]:poly[n.a];
+                }break;
+            default:break;
+        }
+    }
+    if(sampled!=3)return NativeLower::unsupported;
+    Draw output=d;output.texture_poly={};
+    for(unsigned k=0;k<4;++k){
+        auto id=graph->color[k];
+        while(graph->nodes[id].op==Op::flush||graph->nodes[id].op==Op::sat)id=graph->nodes[id].a;
+        const auto& r=poly[id];if(!r.valid)return NativeLower::unsupported;
+        for(unsigned j=0;j<10;++j)output.texture_poly[j][k]=r.coeff[j];
+        for(unsigned j=0;j<3;++j)in[j].remap|=uint16_t((r.channel[j]<0?k:unsigned(r.channel[j]))<<(3*k));
+    }
+    if(d.viewport){const auto vp=*d.viewport;if(vp.xs<=0||vp.ys>=0||vp.zs<0||vp.zo<0||vp.zo+vp.zs>1)return NativeLower::unsupported;}
+    std::vector<Vertex> vertices;vertices.reserve(p.vertices.size());
+    for(const auto& v:p.vertices){
+        const auto& q=v.position;
+        if(!(q[3]>=1e-5f)||!std::isfinite(q[3])||(d.depth_clamp&&(q[2]<0||q[2]>q[3])))return NativeLower::unsupported;
+        Vertex o{q[0],q[1],q[2],0xffffffff,value(in[0].u,v),value(in[0].v,v),q[3]};
+        o.float_rgba={o.u,o.v,value(in[1].u,v),value(in[1].v,v)};
+        o.aux_uv={value(in[2].u,v),value(in[2].v,v),0,0};
+        for(auto a:{o.float_rgba,o.aux_uv})for(float x:a)if(!std::isfinite(x)||std::abs(x)>1e6f)return NativeLower::unsupported;
+        vertices.push_back(o);
+    }
+    if(uint64_t(p.first_vertex)+vertices.size()>destination.vertices.size()||uint64_t(p.first_vertex)+vertices.size()>source.vertices.size())return NativeLower::unsupported;
+    auto textures=destination.textures;size_t bytes=destination.texture.rgba.empty()?0:texture_storage(destination.texture);
+    for(const auto& t:textures)bytes+=texture_storage(*t);
+    uint16_t slots[3]{};
+    for(unsigned j=0;j<3;++j){
+        auto& a=in[j];
+        if(a.remap!=0x688){if(!views)return NativeLower::unsupported;a.texture=views->get(a.texture,a.remap);if(!a.texture)return NativeLower::unsupported;}
+        auto it=std::find(textures.begin(),textures.end(),a.texture);
+        if(it==textures.end()){
+            bytes+=texture_storage(*a.texture);if(bytes>max_texture_bytes||textures.size()>=max_frame_textures)return NativeLower::unsupported;
+            textures.push_back(a.texture);slots[j]=uint16_t(textures.size());
+        }else slots[j]=uint16_t(it-textures.begin()+1);
+    }
+    output.programmable.reset();output.transform=identity;output.material=Material::texture;
+    output.clip_position=true;output.depth_clamp=false;output.texture_combine=TextureCombine::triple_poly;
+    output.texture_slot=slots[0];output.second_texture_slot=slots[1];output.third_texture_slot=slots[2];
+    output.filter=in[0].filter;output.address_u=in[0].au;output.address_v=in[0].av;
+    output.second_filter=in[1].filter;output.second_u=in[1].au;output.second_v=in[1].av;
+    output.third_filter=in[2].filter;output.third_u=in[2].au;output.third_v=in[2].av;
+    destination.textures=std::move(textures);std::copy(vertices.begin(),vertices.end(),destination.vertices.begin()+p.first_vertex);
+    lowered=std::move(output);return NativeLower::supported;
+}
 static NativeLower lower_native_draw_impl(const Frame& source,const Draw& d,Frame& destination,Draw& lowered,
                              NativeCapabilities caps,NativeTextureViews* views,bool baked){
     lowered=d;
@@ -637,6 +801,11 @@ static NativeLower lower_native_draw_impl(const Frame& source,const Draw& d,Fram
                 if(std::abs(c*255.f-std::round(c*255.f))>1e-4f)float_color=true;
             }
         }
+        if(effective_blend_word(d)!=0x00010001)
+            for(unsigned j=0;j<4;++j)if((needed&(1u<<j))&&plan->color[j].kind==Kind::constant){
+                const float c=std::clamp(plan->color[j].bias,0.f,1.f);
+                if(std::abs(c*255.f-std::round(c*255.f))>1e-4f)float_color=true;
+            }
         if(float_color&&!caps.float_color)return NativeLower::unsupported;
     }
     const bool clip=(textured&&!common_w)||float_color;
@@ -730,6 +899,8 @@ NativeLower lower_native_draw(const Frame& source,const Draw& d,Frame& destinati
     auto result=lower_native_draw_impl(source,d,destination,lowered,caps,views,false);
     if(result==NativeLower::unsupported&&d.programmable)
         result=lower_dual_sample(source,d,destination,lowered,caps,views);
+    if(result==NativeLower::unsupported&&d.programmable)
+        result=lower_triple_sample(source,d,destination,lowered,caps,views);
     if(result==NativeLower::unsupported&&d.programmable&&views)
         return lower_native_draw_impl(source,d,destination,lowered,caps,views,true);
     return result;

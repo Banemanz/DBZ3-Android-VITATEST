@@ -95,7 +95,7 @@ void present_display(void* p){check(set_display(p),"display framebuffer/vblank")
 struct Pipeline {
     SceGxmShaderPatcherId v_id=nullptr,f_id=nullptr;bool owns_f=false;
     SceGxmVertexProgram* vertex=nullptr;SceGxmFragmentProgram* opaque=nullptr,*alpha=nullptr,*additive=nullptr;
-    const SceGxmProgramParameter* matrix=nullptr,*tint=nullptr,*cut=nullptr,*bias=nullptr;
+    const SceGxmProgramParameter* matrix=nullptr,*tint=nullptr,*cut=nullptr,*bias=nullptr,*poly=nullptr;
     const SceGxmProgram* vertex_source=nullptr;
     struct Variant {uint32_t word;uint8_t mask;SceGxmFragmentProgram* program;};
     std::vector<Variant> variants;
@@ -157,7 +157,7 @@ class Renderer {
     std::array<void*,2> framebuffers{};
     SceGxmDepthStencilSurface depth{};
     Pipeline color,tex,tinted,clip_tex,clip_tinted,alpha_tex,clip_alpha_tex,float_color,affine_tex,clip_affine_tex;
-    std::array<Pipeline,3> dual{};
+    std::array<Pipeline,4> dual{};
     NativeCapabilities caps{};
     FILE* probe_log=nullptr;
     Block *vertices=nullptr,*indices=nullptr,*texels=nullptr;
@@ -314,7 +314,7 @@ class Renderer {
         for(auto& v:p.variants)sceGxmShaderPatcherReleaseFragmentProgram(patcher,v.program);
         p.variants.clear();
     }
-    void make_pipeline(Pipeline& p,const SceGxmProgram& v,const SceGxmProgram& f,bool textured,const Pipeline* shared=nullptr,bool clip=false,bool cut=false,const Pipeline* fragment_shared=nullptr,bool affine=false,bool dual_uv=false){
+    void make_pipeline(Pipeline& p,const SceGxmProgram& v,const SceGxmProgram& f,bool textured,const Pipeline* shared=nullptr,bool clip=false,bool cut=false,const Pipeline* fragment_shared=nullptr,bool affine=false,bool dual_uv=false,bool triple_uv=false){
         p.vertex_source=&v;p.variants.reserve(48);
         check(sceGxmProgramCheck(&v),"vertex shader");check(sceGxmProgramCheck(&f),"fragment shader");
         if(!shared)check(sceGxmShaderPatcherRegisterProgram(patcher,&v,&p.v_id),"register VS");
@@ -323,7 +323,10 @@ class Renderer {
         auto pos=sceGxmProgramFindParameterByName(&v,clip?"clipPosition":"aPosition");
         auto data=sceGxmProgramFindParameterByName(&v,clip?(dual_uv?"dualUV":textured?"clipUV":"clipColor"):textured?"aTexcoord":"aColor");
         if(!clip)p.matrix=sceGxmProgramFindParameterByName(&v,"wvp");
-        if(affine){
+        if(triple_uv){
+            p.poly=sceGxmProgramFindParameterByName(&f,"poly");
+            if(!p.poly)throw std::runtime_error("unexpected triple polynomial shader ABI");
+        }else if(affine){
             p.tint=sceGxmProgramFindParameterByName(&f,"affineScale");
             p.bias=sceGxmProgramFindParameterByName(&f,"affineBias");
             if(!p.tint||!p.bias)throw std::runtime_error("unexpected affine shader ABI");
@@ -333,15 +336,21 @@ class Renderer {
             if(!p.tint||!p.cut)throw std::runtime_error("unexpected alpha shader ABI");
         }else if(shared&&!dual_uv){p.tint=sceGxmProgramFindParameterByName(&f,"uTintColor");if(!p.tint)throw std::runtime_error("unexpected tint shader ABI");}
         if(!pos||!data||(!clip&&!p.matrix))throw std::runtime_error("unexpected shader ABI");
-        SceGxmVertexAttribute attrs[2]{};
+        SceGxmVertexAttribute attrs[3]{};
         attrs[0].streamIndex=0;attrs[0].offset=0;attrs[0].format=SCE_GXM_ATTRIBUTE_FORMAT_F32;
         attrs[0].componentCount=clip?4:3;attrs[0].regIndex=sceGxmProgramParameterGetResourceIndex(pos);
         attrs[1].streamIndex=0;attrs[1].offset=dual_uv?offsetof(Vertex,float_rgba):textured?offsetof(Vertex,u):clip?offsetof(Vertex,float_rgba):offsetof(Vertex,rgba);
         attrs[1].format=textured||clip?SCE_GXM_ATTRIBUTE_FORMAT_F32:SCE_GXM_ATTRIBUTE_FORMAT_U8N;
         attrs[1].componentCount=textured&&!clip?2:4;attrs[1].regIndex=sceGxmProgramParameterGetResourceIndex(data);
+        if(triple_uv){
+            auto third=sceGxmProgramFindParameterByName(&v,"thirdUV");
+            if(!third)throw std::runtime_error("missing third UV input");
+            attrs[2].streamIndex=0;attrs[2].offset=offsetof(Vertex,aux_uv);attrs[2].format=SCE_GXM_ATTRIBUTE_FORMAT_F32;
+            attrs[2].componentCount=4;attrs[2].regIndex=sceGxmProgramParameterGetResourceIndex(third);
+        }
         SceGxmVertexStream stream{};stream.stride=sizeof(Vertex);stream.indexSource=SCE_GXM_INDEX_SOURCE_INDEX_16BIT;
         if(shared)p.vertex=shared->vertex;
-        else check(sceGxmShaderPatcherCreateVertexProgram(patcher,p.v_id,attrs,2,&stream,1,&p.vertex),"patch VS");
+        else check(sceGxmShaderPatcherCreateVertexProgram(patcher,p.v_id,attrs,triple_uv?3:2,&stream,1,&p.vertex),"patch VS");
         check(sceGxmShaderPatcherCreateFragmentProgram(patcher,p.f_id,SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
             SCE_GXM_MULTISAMPLE_NONE,nullptr,&v,&p.opaque),"patch opaque FS");
         SceGxmBlendInfo b{};b.colorFunc=SCE_GXM_BLEND_FUNC_ADD;b.alphaFunc=SCE_GXM_BLEND_FUNC_ADD;
@@ -474,10 +483,10 @@ public:
             release_pipeline(clip_affine_tex);
             if(log)std::fprintf(log,"GPU OPTIONAL CLIP AFFINE GXP REJECT %s\n",e.what());
         }
-        const unsigned char* const fs[]={dual_mul_gxp,dual_min_gxp,dual_max_gxp};
+        const unsigned char* const fs[]={dual_mul_gxp,dual_min_gxp,dual_max_gxp,triple_poly_gxp};
         for(unsigned i=0;i<dual.size();++i)try{
-            make_pipeline(dual[i],*reinterpret_cast<const SceGxmProgram*>(dual_uv_gxp),
-                *reinterpret_cast<const SceGxmProgram*>(fs[i]),true,nullptr,true,false,nullptr,false,true);
+            make_pipeline(dual[i],*reinterpret_cast<const SceGxmProgram*>(i==3?triple_uv_gxp:dual_uv_gxp),
+                *reinterpret_cast<const SceGxmProgram*>(fs[i]),true,nullptr,true,false,nullptr,false,true,i==3);
             caps.texture_combine_mask|=uint8_t(1u<<(i+1));
         }catch(const std::exception& e){
             release_pipeline(dual[i]);
@@ -503,21 +512,42 @@ public:
         caps.affine_wide=caps.affine_texture&&probe_profile(false,false,true,true,true);
         caps.clip_affine_wide=caps.clip_affine_texture&&caps.affine_wide&&probe_profile(true,false,true,true,true);
         for(unsigned i=1;i<=dual.size();++i)if(caps.texture_combine_mask&(1u<<i)){
-            if(probe_dual(TextureCombine(i),false,log))caps.texture_combine_flat_mask|=uint8_t(1u<<i);
-            if(!probe_dual(TextureCombine(i),true,log))caps.texture_combine_mask&=uint8_t(~(1u<<i));
+            if(probe_dual(TextureCombine(i),false,Filter::point,log))caps.texture_combine_point_flat_mask|=uint8_t(1u<<i);
+            if(probe_dual(TextureCombine(i),true,Filter::point,log))caps.texture_combine_point_mask|=uint8_t(1u<<i);
+            if(probe_dual(TextureCombine(i),false,Filter::linear,log))caps.texture_combine_flat_mask|=uint8_t(1u<<i);
+            if(!probe_dual(TextureCombine(i),true,Filter::linear,log))caps.texture_combine_mask&=uint8_t(~(1u<<i));
         }
-        if(log){std::fprintf(log,"GPU NATIVE PROFILES clip_uv=%u alpha_cut=%u clip_alpha_cut=%u float_color=%u affine=%u clip_affine=%u dual_mask=%u affine_wide=%u clip_affine_wide=%u dual_flat_mask=%u\n",
-            unsigned(caps.clip_uv),unsigned(caps.alpha_cut),unsigned(caps.clip_alpha_cut),unsigned(caps.float_color),unsigned(caps.affine_texture),unsigned(caps.clip_affine_texture),unsigned(caps.texture_combine_mask),unsigned(caps.affine_wide),unsigned(caps.clip_affine_wide),unsigned(caps.texture_combine_flat_mask));std::fflush(log);}
+        if(log){std::fprintf(log,"GPU NATIVE PROFILES clip_uv=%u alpha_cut=%u clip_alpha_cut=%u float_color=%u affine=%u clip_affine=%u dual_mask=%u affine_wide=%u clip_affine_wide=%u dual_flat_mask=%u combine_point=%u combine_point_flat=%u\n",
+            unsigned(caps.clip_uv),unsigned(caps.alpha_cut),unsigned(caps.clip_alpha_cut),unsigned(caps.float_color),unsigned(caps.affine_texture),unsigned(caps.clip_affine_texture),unsigned(caps.texture_combine_mask),unsigned(caps.affine_wide),unsigned(caps.clip_affine_wide),unsigned(caps.texture_combine_flat_mask),unsigned(caps.texture_combine_point_mask),unsigned(caps.texture_combine_point_flat_mask));std::fflush(log);}
     }
-    bool probe_dual(TextureCombine combine,bool perspective,FILE* log){
+    bool probe_dual(TextureCombine combine,bool perspective,Filter filter,FILE* log){
         const TargetSpec spec{0,8,32,32,32,0};
         try{
             Frame f=texture_frame(Texture{2,2,{0xff2040ff,0x80f02080,0x4060c080,0xffe0c050}});
             f.textures.push_back(std::make_shared<const Texture>(Texture{2,2,{0x4080e0f0,0x80c08020,0xff3060e0,0x40ff4080}}));
             auto& d=f.draws[0];d.clip_position=true;d.texture_combine=combine;d.second_texture_slot=1;
-            d.filter=Filter::linear;d.second_filter=Filter::linear;
+            d.filter=filter;d.second_filter=filter;
             d.second_u=Address::repeat;
-            for(auto& v:f.vertices)v.float_rgba={v.u,v.v,1.25f-v.u,v.v*.5f+.25f};
+            for(auto& v:f.vertices){
+                // Offset point queries away from exact texel boundaries.
+                if(filter==Filter::point){v.u=v.u*.83f+.07f;v.v=v.v*.83f+.09f;}
+                v.float_rgba={v.u,v.v,1.25f-v.u,v.v*.5f+.25f};
+                v.aux_uv={v.v*.7f+.11f,1-v.u,0,0};
+            }
+            if(combine==TextureCombine::triple_poly){
+                f.textures.push_back(std::make_shared<const Texture>(Texture{2,2,{0xff1090e0,0xef20e070,0x7040f010,0xffa01040}}));
+                d.third_texture_slot=2;d.third_filter=filter;
+                d.texture_poly[0]={.03f,.05f,.07f,.11f};
+                d.texture_poly[1]={.15f,.2f,.25f,.3f};
+                d.texture_poly[2]={.35f,.25f,.15f,.2f};
+                d.texture_poly[3]={.3f,.4f,.25f,.1f};
+                d.texture_poly[4]={.05f,.07f,.1f,.05f};
+                d.texture_poly[5]={.12f,.05f,.15f,.08f};
+                d.texture_poly[6]={.07f,.04f,.05f,.03f};
+                d.texture_poly[7]={.01f,.02f,.03f,.01f};
+                d.texture_poly[8]={.02f,.03f,.04f,.05f};
+                d.texture_poly[9]={.02f,.01f,.02f,.01f};
+            }
             if(perspective){auto& v=f.vertices[2];v.x*=2;v.y*=2;v.z*=2;v.w=2;}
             submit(spec,f,false);
             auto got=snapshot(spec).rgba,want=reference_draw(f,32,32);discard(spec);
@@ -526,7 +556,7 @@ public:
                 auto i=y*32+x;
                 for(unsigned lane=0;lane<4;++lane)
                     if(std::abs(int((got[i]>>(lane*8))&255)-int((want[i]>>(lane*8))&255))>3){
-                        if(log)std::fprintf(log,"GPU PROBE DUAL op=%u perspective=%u xy=%u,%u actual=%08x expected=%08x\n",unsigned(combine),unsigned(perspective),x,y,got[i],want[i]);
+                        if(log)std::fprintf(log,"GPU PROBE COMBINE op=%u perspective=%u filter=%u xy=%u,%u actual=%08x expected=%08x\n",unsigned(combine),unsigned(perspective),unsigned(filter),x,y,got[i],want[i]);
                         return false;
                     }
                 ++compared;
@@ -685,6 +715,11 @@ public:
                 void* uniforms=nullptr;check(sceGxmReserveVertexDefaultUniformBuffer(ctx,&uniforms),"reserve uniforms");
                 check(sceGxmSetUniformDataF(uniforms,p.matrix,0,16,call.transform.data()),"matrix uniform");
             }
+            if(p.poly){
+                void* uniforms=nullptr;
+                check(sceGxmReserveFragmentDefaultUniformBuffer(ctx,&uniforms),"reserve polynomial uniform");
+                check(sceGxmSetUniformDataF(uniforms,p.poly,0,40,call.texture_poly[0].data()),"polynomial uniform");
+            }
             if(call.tinted||p.cut){
                 void* fragment_uniforms=nullptr;
                 check(sceGxmReserveFragmentDefaultUniformBuffer(ctx,&fragment_uniforms),"reserve tint uniform");
@@ -712,6 +747,8 @@ public:
                 bind(0,call.texture_slot,call.filter,call.address_u,call.address_v);
                 if(call.texture_combine!=TextureCombine::none)
                     bind(1,call.second_texture_slot,call.second_filter,call.second_u,call.second_v);
+                if(call.texture_combine==TextureCombine::triple_poly)
+                    bind(2,call.third_texture_slot,call.third_filter,call.third_u,call.third_v);
             }
             check(sceGxmDraw(ctx,SCE_GXM_PRIMITIVE_TRIANGLES,SCE_GXM_INDEX_FORMAT_U16,
                 static_cast<uint16_t*>(indices->data)+call.first,call.count),"indexed draw");
@@ -848,7 +885,7 @@ struct GxmBackend::Impl {
     std::vector<NativeState> native_targets;
     size_t unsupported_draws=0,profile_rejects=0,depth_rejects=0,avoided_reads=0;
     uint64_t lower_us=0,cpu_us=0,native_us=0;
-    size_t native_draws=0,cpu_draws=0,transfers=0,frames=0,dual_draws=0,cpu_lowered=0,fast_clears=0,clip_draws=0,alpha_draws=0,msaa_draws=0;
+    size_t native_draws=0,cpu_draws=0,transfers=0,frames=0,dual_draws=0,triple_draws=0,cpu_lowered=0,fast_clears=0,clip_draws=0,alpha_draws=0,msaa_draws=0;
     std::vector<uint64_t> reported_shapes;
     void describe_fallback(FILE* log,const TargetSpec& spec,const Draw& d){
         if(!log||!d.programmable||reported_shapes.size()>=32)return;
@@ -877,7 +914,7 @@ struct GxmBackend::Impl {
         mix(d.count);mix(d.color_mask);mix(effective_blend_word(d));mix(unsigned(d.depth));mix(d.depth_write);mix(d.alpha_test?unsigned(*d.alpha_test)+1:0);
         if(std::find(reported_shapes.begin(),reported_shapes.end(),sig)!=reported_shapes.end())return;
         reported_shapes.push_back(sig);
-        const auto graph=prepare_fragment(ps,p.uniforms);
+        const auto graph=prepare_draw_fragment(p);
         const auto sc=effective_scissor(d,spec.width,spec.height);
         std::fprintf(log,"GPU FALLBACK SHAPE id=%016llx target=%ux%u indices=%u vertices=%u ops=%u clauses=%u fetch=%u graph=%u nodes=%u pred=%u pred_clause=%u kill=%u inputs=%04x varying=%04x samplers=%08x vops=%08x sops=%016llx blend=%08x mask=%x depth=%u write=%u stencil=%u/%u alpha=%u cull=%u sc=%u,%u,%u,%u\n",
             (unsigned long long)shader_id,spec.width,spec.height,d.count,unsigned(p.vertices.size()),unsigned(ps.ops.size()),unsigned(ps.clauses.size()),fetches,unsigned(bool(graph)),unsigned(graph?graph->nodes.size():0),pred,clause_pred,unsigned(ps.may_discard),
@@ -909,10 +946,10 @@ struct GxmBackend::Impl {
     void report(FILE* log){
         ++frames;
         if(log&&(frames<=3||frames%30==0)){
-            std::fprintf(log,"GPU HYBRID frames=%u native_draws=%u cpu_draws=%u color_handoffs=%u cpu_lowered=%u fast_clears=%u clip=%u alpha=%u msaa=%u metadata_pending=%u replayed=%u dropped=%u baked_views=%u bake_hits=%u dual_draws=%u unsupported=%u profile_rejects=%u depth_rejects=%u avoided_reads=%u lower_us=%llu cpu_us=%llu native_us=%llu replay_hits=%u replay_misses=%u replay_bytes=%u\n",
+            std::fprintf(log,"GPU HYBRID frames=%u native_draws=%u cpu_draws=%u color_handoffs=%u cpu_lowered=%u fast_clears=%u clip=%u alpha=%u msaa=%u metadata_pending=%u replayed=%u dropped=%u baked_views=%u bake_hits=%u dual_draws=%u triple_draws=%u unsupported=%u profile_rejects=%u depth_rejects=%u avoided_reads=%u lower_us=%llu cpu_us=%llu native_us=%llu replay_hits=%u replay_misses=%u replay_bytes=%u\n",
                 unsigned(frames),unsigned(native_draws),unsigned(cpu_draws),unsigned(transfers),unsigned(cpu_lowered),
                 unsigned(fast_clears),unsigned(clip_draws),unsigned(alpha_draws),unsigned(msaa_draws),
-                unsigned(shadow.deferred_metadata_count()),unsigned(shadow.metadata_replayed()),unsigned(shadow.metadata_dropped()),unsigned(texture_views.bake_count()),unsigned(texture_views.bake_hits()),unsigned(dual_draws),
+                unsigned(shadow.deferred_metadata_count()),unsigned(shadow.metadata_replayed()),unsigned(shadow.metadata_dropped()),unsigned(texture_views.bake_count()),unsigned(texture_views.bake_hits()),unsigned(dual_draws),unsigned(triple_draws),
                 unsigned(unsupported_draws),unsigned(profile_rejects),unsigned(depth_rejects),unsigned(avoided_reads),
                 (unsigned long long)lower_us,(unsigned long long)cpu_us,(unsigned long long)native_us,
                 unsigned(shadow.replay_hits()),unsigned(shadow.replay_misses()),unsigned(shadow.replay_bytes()));
@@ -974,7 +1011,7 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
     for(size_t i=0;i<frame.draws.size();++i){
         // Proven fixed-function equivalents remain valuable on the CPU
         // if a GXM profile is unavailable or preserved depth is nonuniform.
-        auto plan=lower_native_draw(frame,frame.draws[i],native,lowered[i],{true,true,true,true,true,true,14,true,true,14},&b.texture_views);
+        auto plan=lower_native_draw(frame,frame.draws[i],native,lowered[i],{true,true,true,true,true,true,30,true,true,30},&b.texture_views);
         plans.push_back(plan);
         const auto& d=lowered[i];
         bool wide=false;
@@ -985,6 +1022,15 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
             float w=native.vertices[native.indices[d.first]].w;
             bool same=true;for(uint32_t j=d.first;j<d.first+d.count;++j)same&=native.vertices[native.indices[j]].w==w;
             if(same)combine_mask|=caps.texture_combine_flat_mask;
+            uint8_t point_mask=caps.texture_combine_point_mask;
+            if(same)point_mask|=caps.texture_combine_point_flat_mask;
+            const bool all_point=d.filter==Filter::point&&d.second_filter==Filter::point&&
+                (d.texture_combine!=TextureCombine::triple_poly||d.third_filter==Filter::point);
+            const bool all_linear=d.filter==Filter::linear&&d.second_filter==Filter::linear&&
+                (d.texture_combine!=TextureCombine::triple_poly||d.third_filter==Filter::linear);
+            if(all_point)combine_mask=point_mask;
+            else if(!all_linear)combine_mask&=point_mask; // require both filtering profiles for mixed use
+
         }
         if(plan==NativeLower::supported&&((wide&&!(d.clip_position?caps.clip_affine_wide:caps.affine_wide))||(d.float_color&&!caps.float_color)||(d.affine_texture&&!(d.clip_position?caps.clip_affine_texture:caps.affine_texture))||(d.clip_position&&!d.float_color&&d.texture_combine==TextureCombine::none&&!caps.clip_uv)||
            (d.texture_combine!=TextureCombine::none&&!(combine_mask&(1u<<unsigned(d.texture_combine))))||
@@ -1044,6 +1090,7 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
             for(auto& d:batch.draws)if(d.material==Material::texture){
                 bind_slot(d.texture_slot);
                 if(d.texture_combine!=TextureCombine::none)bind_slot(d.second_texture_slot);
+                if(d.texture_combine==TextureCombine::triple_poly)bind_slot(d.third_texture_slot);
             }
             bool cold=existing==b.native_targets.end();
             if(cold){
@@ -1065,7 +1112,7 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
             if(!b.native_draws&&log_){std::fprintf(log_,"AOT GRAPHICS HYBRID NATIVE GXM DRAW\n");std::fflush(log_);}
             b.native_draws+=batch.draws.size();
             if(spec.samples_log2)b.msaa_draws+=batch.draws.size();
-            for(const auto& draw:batch.draws){b.clip_draws+=draw.clip_position;b.alpha_draws+=bool(draw.alpha_test);b.dual_draws+=draw.texture_combine!=TextureCombine::none;}
+            for(const auto& draw:batch.draws){b.clip_draws+=draw.clip_position;b.alpha_draws+=bool(draw.alpha_test);b.dual_draws+=draw.texture_combine!=TextureCombine::none&&draw.texture_combine!=TextureCombine::triple_poly;b.triple_draws+=draw.texture_combine==TextureCombine::triple_poly;}
         }else{
             PerfTimer timer{b.cpu_us};
             cpu.draws.clear();

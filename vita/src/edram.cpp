@@ -428,7 +428,7 @@ void ReferenceTargetRenderer::defer_metadata(const TargetSpec& t,const Frame& f)
                 // Preserve actual alpha textures only when kill may occur.
                 if(!d.alpha_test){
                     pending.texture=Texture{1,1,{0xffffffff}};d.texture_slot=0;
-                    d.texture_combine=TextureCombine::none;d.second_texture_slot=0;
+                    d.texture_combine=TextureCombine::none;d.second_texture_slot=0;d.third_texture_slot=0;
                 }else{
                     std::shared_ptr<const Texture> image=d.texture_slot?f.textures.at(d.texture_slot-1):
                         std::make_shared<const Texture>(f.texture);

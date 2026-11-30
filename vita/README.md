@@ -1798,3 +1798,56 @@ ARM hard-float package 5,495,056 bytes, SHA-256
 9b6e42f6f4e3d0f8b8ce984aebc9628c1afa0186ad6ece121450efa65bf984b0.
 VPK integrity and ELF32 header verified; 45 unchanged owner-local AOT
 objects, 17 explicit fail-closed imports. No title content is committed.
+
+## M39 — specialized fragments and native three-texture composition
+
+M38 owner test (`probe(3).log`) confirms that a repeat-screen speedup was
+not representative of gameplay. At frame 90 wall time was 1,532,161 us;
+at frame 480 it was 1,678,821 us, including 1,538,581 us average submit
+and 16,649 us explicit wait. During the repeated black transition
+(frames 180–450) exact replay did work (one hit/frame), with wall intervals
+around 110–129 ms, but a later changing screen caused frequent misses.
+At frame 480 cumulative CPU raster was 223,432,437 us vs 2,135,219 us
+native submission. Native clip-UV and linear dual profiles still failed
+their independent probes. The log identifies 43-op/9-fetch conditional
+postprocessing and 12-op/3-fetch composition as high-value targets.
+
+* Compile dynamic predicate clauses and conditional texture fetches into
+  guarded DAG operations. A false fetch predicate does not sample a
+  resource and preserves its original destination lanes. Specialize
+  absent and invariant interpolator lanes plus verified immutable,
+  uniform normalized sampler resources with finite coordinate bounds.
+  Preserve nonuniform textures, ordinary per-lane interpolation,
+  conditional updates and unsupported interpreter fallbacks.
+* Recognize bounded opaque quadratic combinations of three independent
+  texture fetches. Support per-channel coefficient uniforms and channel
+  remaps; reject dependent coordinates, mixed-source channels, discard,
+  nonopaque blending, unsupported address modes and unproven intermediates.
+  Independently authored generic GXP vertex and fragment programs use
+  three UV pairs and three samplers; CPU lowering remains available if a
+  hardware probe or nonuniform preserved depth rejects native execution.
+* Probe point and linear filtering separately for flat and perspective
+  interpolation and expose `combine_point`, `combine_point_flat` and
+  `triple_draws` in the existing diagnostics. Mixed filtering requires
+  both relevant probe results. Do not bypass failed GXM checks.
+* Skip constant 2x2 bilinear footprints and interpolate only the live
+  fragment lanes. Preserve exact constant interpolants. The optional
+  `VITA_HOT_OPT=3` build/test switch applies to hot renderer translation
+  units; release defaults to `2`, without unsafe fast-math. This is not
+  an automatic 50x compiler optimization or a change to title AOT.
+* Synthetic 640x480 fixtures cover guarded fetches, three-texture output
+  parity across color/depth/stencil/write planes, and a nine-tap shader
+  that specializes only when the actual texture is uniform. Changing
+  nine-tap textures retain every fetch. The generated shader header was
+  reproduced byte-for-byte with the recovered independently authored
+  generator. No guest shader bytecode or title data is committed.
+
+The preceding 503/503 graphics fixture run with -O2 measured
+94,168 us oracle / 22,099 us lowered for a triple composite (~4.3x);
+243,466 us oracle / 6,803 us lowered for a uniform nine-tap fixture
+(~35.8x). These are isolated Linux CPU draws, not end-to-end frame rates
+or a verified GXM speedup. Changing nine-tap effects and complex
+unrecognized three-texture expressions may still use compiled CPU
+fallback. Native GXM point/mixed/linear eligibility must be checked
+in Vita3K. Keep the owner-local AOT and original-disc verification flow
+unchanged.

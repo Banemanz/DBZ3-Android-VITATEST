@@ -70,6 +70,8 @@ OBJECTS=()
 mkdir -p "$OUT/runtime-objects"
 JOBS="${VITA_BUILD_JOBS:-1}"
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] && (( JOBS <= 16 )) || { echo "Invalid VITA_BUILD_JOBS" >&2; exit 1; }
+HOT_OPT="${VITA_HOT_OPT:-2}"
+[[ "$HOT_OPT" == 2 || "$HOT_OPT" == 3 ]] || { echo "VITA_HOT_OPT must be 2 or 3" >&2; exit 1; }
 PIDS=()
 drain() {
     local failed=0 p
@@ -81,7 +83,12 @@ for src in "${SOURCES[@]}"; do
     if [[ "$src" == *.o ]]; then OBJECTS+=("$src"); continue; fi
     obj="$OUT/runtime-objects/$(printf '%03d' "${#OBJECTS[@]}")-$(basename "$src").o"
     OBJECTS+=("$obj")
-    "$BIN/arm-vita-eabi-g++" "${CXX_FLAGS[@]}" -c "$src" -o "$obj" &
+    HOT_FLAGS=()
+    case "$(basename "$src")" in
+        render_core.cpp|xenos_program.cpp|native_lower.cpp|edram.cpp|xenos_draw.cpp|xenos_fetch.cpp|graphics_device.cpp|gxm_renderer.cpp)
+            HOT_FLAGS=(-O"$HOT_OPT");;
+    esac
+    "$BIN/arm-vita-eabi-g++" "${CXX_FLAGS[@]}" "${HOT_FLAGS[@]}" -c "$src" -o "$obj" &
     PIDS+=("$!")
     if (( ${#PIDS[@]} >= JOBS )); then drain; fi
 done

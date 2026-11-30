@@ -63,16 +63,27 @@ struct FragmentPlan {
     };
     struct Fetch {
         uint8_t slot,mag,min;bool unnormalized;float ox,oy;
+        uint16_t guard=UINT16_MAX; // optional compiled predicate controlling the fetch
     };
     std::vector<Node> nodes;
     std::vector<Fetch> fetches;
     std::array<uint16_t,4> color{};
     uint16_t inputs=0;
+    uint64_t input_lanes=0;
     uint8_t color_mask=0;
     bool may_discard=false;
     // Scratch is allocated once per draw, and only live slots are written.
     ShaderVec evaluate(const ShaderBindings&,const ShaderVaryings&,std::vector<float>& scratch,bool* discarded=nullptr)const;
 };
-std::optional<FragmentPlan> prepare_fragment(const ShaderProgram&,const ShaderUniforms&);
+// Optional specialization of validated immutable draw inputs. Bounds
+// are conservative absolute maxima over the entire primitive.
+struct FragmentSpecialization {
+    uint64_t constant_mask=0;
+    ShaderVaryings constants{};
+    ShaderVaryings input_bounds{};
+    std::array<std::optional<ShaderVec>,32> solid_samplers{};
+};
+std::optional<FragmentPlan> prepare_fragment(const ShaderProgram&,const ShaderUniforms&,
+                                            const FragmentSpecialization* =nullptr);
 
 }

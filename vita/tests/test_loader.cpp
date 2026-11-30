@@ -1909,6 +1909,33 @@ int main(int argc,char** argv){
             write_export|mask|retain,0,maxv|(3u<<30)}),false,error);
         check(constant_program&&constant_program->input_read_mask==0&&varying_program&&
               varying_program->input_read_mask==1,"pixel register dependency analysis distinguishes constant/varying exports");
+        // Predicated fetch and dynamic predicated clause: both preserve
+        // the prior destination and must not invoke a disabled resource.
+        for(bool clause_guard:{false,true}){
+            ShaderProgram guard;guard.input_read_mask=1;guard.texture_mask=1;
+            guard.ops={{2u|mask|retain,0,maxv,false},
+                {29u<<26,0,1u<<29,false},
+                {1u|(2u<<12)|(1u<<19)|(1u<<28),0x0002f688u|(clause_guard?0u:1u<<31),
+                    0x4000u|(clause_guard?0u:1u<<31),true},
+                {write_export|mask|retain,0,(2u<<16)|(2u<<8)|maxv|(3u<<30),false}};
+            if(clause_guard)guard.clauses={{0,2,0,0,false},{2,1,0,6,false},{3,1,0,0,true}};
+            else guard.clauses={{0,4,0,0,true}};
+            ShaderUniforms uniforms{};uniforms.values[0]={.2f,.3f,.4f,.5f};
+            auto plan=prepare_fragment(guard,uniforms);
+            check(plan&&plan->fetches.size()==1&&plan->fetches[0].guard!=UINT16_MAX,"M39 dynamic predicate/conditional clause compiles to a guarded fetch");
+            if(plan){
+                unsigned calls=0;
+                ShaderBindings bindings{&uniforms,&calls,nullptr,[](const void* ctx,unsigned,float,float,int,int,bool,float,float){
+                    ++*const_cast<unsigned*>(static_cast<const unsigned*>(ctx));return ShaderVec{.6f,.7f,.8f,.9f};}};
+                ShaderVaryings input{};std::vector<float> scratch;
+                for(float w:{-1.f,1.f}){
+                    input[0][3]=w;calls=0;auto want=execute_program(guard,bindings,0,&input);
+                    unsigned expected=calls;calls=0;
+                    auto got=plan->evaluate(bindings,input,scratch);
+                    check(got==want.color&&calls==expected&&calls==unsigned(w>0),"M39 disabled dynamic fetch skipped; prior lane and output preserved");
+                }
+            }
+        }
         if(varying_program){
             auto f=clear_frame(0xff191919);auto p=std::make_shared<ProgrammableDraw>();
             p->pixel=varying_program;p->varying_mask=1;p->first_vertex=uint32_t(f.vertices.size());
@@ -2425,6 +2452,74 @@ int main(int argc,char** argv){
                 reference_submit(native,fast,96,64,false,true);
                 check(matches(oracle,fast),"M37 nonlinear post-filter square matches interpreter");
             }
+            // Three independent texture fetches and a quadratic composite.
+            auto make_fetch=[](unsigned slot,unsigned dest,unsigned coord=0){
+                return ShaderProgram::Op{1u|(coord<<5)|(dest<<12)|(1u<<19)|(slot<<20)|(1u<<28),
+                    0x0002f688u|(3u<<12)|(3u<<14),0x4000u,true};
+            };
+            auto tri=std::make_shared<ShaderProgram>();tri->input_read_mask=3;tri->texture_mask=7;
+            tri->ops={make_fetch(0,2),make_fetch(1,3,1),make_fetch(2,4),
+                {5u|mask|retain,0,(2u<<16)|(3u<<8)|(1u<<24)|(3u<<30),false},
+                {write_export|mask|retain,0,(5u<<16)|(4u<<8)|(3u<<30),false}};
+            tri->clauses={{0,5,0,0,true}};
+            const auto third=std::make_shared<const Texture>(Texture{2,2,{0xff102030,0x50102040,0xff304050,0x30302010}});
+            p->pixel=tri;p->samplers[2]={third,Filter::point,Address::clamp,Address::clamp};f.textures.push_back(third);
+            NativeCapabilities triple_profiles{};triple_profiles.texture_combine_mask=16;
+            Frame triple=f;Draw triple_draw;
+            auto triple_plan=lower_native_draw(f,d,triple,triple_draw,triple_profiles,&views);
+            check(triple_plan==NativeLower::supported&&triple_draw.texture_combine==TextureCombine::triple_poly&&
+                triple_draw.third_texture_slot==3&&triple_draw.texture_poly[5][0]==1&&triple_draw.texture_poly[3][0]==1,
+                "M39 three-texture quadratic lowering and independent samplers");
+            if(triple_plan==NativeLower::supported){
+                triple.draws.back()=triple_draw;ReferenceSurface oracle,fast;
+                auto start=std::chrono::steady_clock::now();
+                reference_submit(f,oracle,640,480,false,true,false,false,false,1);
+                auto slow=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
+                start=std::chrono::steady_clock::now();
+                reference_submit(triple,fast,640,480,false,true);
+                auto quick=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
+                check(matches(oracle,fast),"M39 triple composite matches interpreter color/depth/stencil/writes");
+                std::printf("BENCH M39 three-texture oracle=%lld us lowered=%lld us\n",(long long)slow,(long long)quick);
+                if(argc>1){
+                    std::ofstream ppm(std::string(argv[1])+".m39-triple.ppm",std::ios::binary);
+                    ppm<<"P6\n640 480\n255\n";for(auto c:fast.color.rgba){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}
+                    check(bool(ppm),"M39 synthetic triple-composite image");
+                }
+            }
+            f.textures.pop_back();p->samplers[2]={};
+            // Nine actual shader fetches. The solid resource proof may
+            // eliminate them, but a nonuniform resource must retain them.
+            auto nine=std::make_shared<ShaderProgram>();nine->input_read_mask=1;nine->texture_mask=1;
+            for(unsigned i=0;i<9;++i){
+                auto fetch=make_fetch(0,2+i);
+                fetch.c|=((i%3)&31)<<16;fetch.c|=((i/3)&31)<<21;nine->ops.push_back(fetch);
+            }
+            for(unsigned i=0;i<8;++i)nine->ops.push_back({20u|mask|retain,0,
+                ((i?20u:2u)<<16)|((3u+i)<<8)|(3u<<30),false});
+            nine->ops.push_back({write_export|mask|retain,0,(20u<<16)|(1u<<8)|(1u<<24)|(1u<<31),false});
+            for(unsigned i=0;i<nine->ops.size();i+=6)nine->clauses.push_back({uint16_t(i),uint8_t(std::min<size_t>(6,nine->ops.size()-i)),0,0,i+6>=nine->ops.size()});
+            p->pixel=nine;p->uniforms.values[1]={1.f/9,1.f/9,1.f/9,1.f/9};
+            auto nonuniform=prepare_draw_fragment(*p);
+            check(nonuniform&&nonuniform->fetches.size()==9,"M39 changing nine-tap texture retains all nine samples");
+            auto solid=std::make_shared<const Texture>(Texture{640,480,std::vector<uint32_t>(640*480,0xff306090)});
+            p->samplers[0].texture=solid;f.textures.push_back(solid);
+            auto uniform_plan=prepare_draw_fragment(*p);
+            check(uniform_plan&&uniform_plan->fetches.empty()&&!uniform_plan->inputs,"M39 proved uniform nine-tap texture reduces to a constant");
+            Frame uniform_draw=f;Draw constant_draw;
+            auto uniform_lower=lower_native_draw(f,d,uniform_draw,constant_draw,{},&views);
+            check(uniform_lower==NativeLower::supported&&!constant_draw.programmable,"M39 uniform nine-tap shader lowers to native color");
+            if(uniform_lower==NativeLower::supported){
+                uniform_draw.draws.back()=constant_draw;ReferenceSurface oracle,fast;
+                auto start=std::chrono::steady_clock::now();
+                reference_submit(f,oracle,640,480,false,true,false,false,false,1);
+                auto slow=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
+                start=std::chrono::steady_clock::now();
+                reference_submit(uniform_draw,fast,640,480,false,true);
+                auto quick=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
+                check(matches(oracle,fast),"M39 nine-tap constant path matches interpreter across all planes");
+                std::printf("BENCH M39 nine-tap uniform oracle=%lld us lowered=%lld us\n",(long long)slow,(long long)quick);
+            }
+            f.textures.pop_back();p->samplers[0].texture=a;p->pixel=squared;
             // Exact replay of a shader that is not assumed native-capable.
             Frame repeat=f;repeat.draws={d};ReferenceDrawCache cache;
             ReferenceSurface initial,actual,expected;

@@ -620,7 +620,7 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
     auto edge=[](const P& a,const P& b,float x,float y){return (x-a.x)*(b.y-a.y)-(y-a.y)*(b.x-a.x);};
     // Constant fragment output depends only on immutable per-draw bindings,
     // not screen position. It can be evaluated once, including discard.
-    struct ConstantFragment {bool eligible=false,ready=false,discarded=false;Pixel color{};ShaderVaryings input{};std::shared_ptr<const FragmentPlan> plan;std::vector<float> scratch;};
+    struct ConstantFragment {bool eligible=false,ready=false,discarded=false;Pixel color{};ShaderVaryings input{};std::shared_ptr<const FragmentPlan> plan;std::vector<float> scratch;std::vector<ShaderVec> batch_scratch;};
     auto triangle=[&](P a,P b,P c,const Draw& d,const Texture* tex,const Texture* tex2,const Texture* tex3,ConstantFragment& constant,int top,int bottom){
         float area=edge(a,b,c.x,c.y);if(std::abs(area)<1e-6f)return;
         // Screen-space clockwise gives a negative edge area (Y down).
@@ -651,6 +651,14 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                         constant_lanes|=uint64_t(1)<<(4*j+k);
                 }
         }
+        // Only batch pixels where no early test can suppress a texture
+        // read and no fragment may discard. The four lanes remain covered
+        // by the same triangle and ordinary raster writes stay in order.
+        const bool batch=constant.plan&&!constant.eligible&&!constant.plan->may_discard&&
+            constant.plan->nodes.size()>=32&&d.depth==Depth::always&&st.test==Depth::always&&!d.alpha_test;
+        std::array<ShaderVec,4> batch_colors{};
+        std::array<uint8_t,4> batch_masks{};
+        int batch_x=-4,batch_y=-1;
         for(int y=miny;y<=maxy;++y)for(int x=minx;x<=maxx;++x){
             float aa=edge(b,c,x+.5f,y+.5f),bb=edge(c,a,x+.5f,y+.5f),cc=edge(a,b,x+.5f,y+.5f);
             if(!inside(aa,b,c)||!inside(bb,c,a)||!inside(cc,a,b))continue;
@@ -699,37 +707,59 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                         if(constant.discarded)continue;
                         src=constant.color;
                     }else{
-                        ShaderVaryings varying;
-                        const auto reads=constant.plan?constant.plan->inputs:p.pixel->input_read_mask;
-                        if(!constant.eligible)for(unsigned j=0;j<16;++j)if(reads&(1u<<j)){
-                            if(p.varying_mask&(1u<<j))for(unsigned k=0;k<4;++k){
-                                if(constant.plan&&!(constant.plan->input_lanes&(uint64_t(1)<<(4*j+k))))continue;
-                                const float x=a.varying[j][k],y=b.varying[j][k],z=c.varying[j][k];
-                                // Exact constant interpolation, including
-                                // predicates comparing an invariant lane.
-                                varying[j][k]=(constant_lanes&(uint64_t(1)<<(4*j+k)))?
-                                    x:wa*x+wb*y+wc*z;
+                        auto interpolate=[&](ShaderVaryings& varying,float wa,float wb,float wc){
+                            const auto reads=constant.plan?constant.plan->inputs:p.pixel->input_read_mask;
+                            for(unsigned j=0;j<16;++j)if(reads&(1u<<j)){
+                                if(p.varying_mask&(1u<<j))for(unsigned k=0;k<4;++k){
+                                    if(constant.plan&&!(constant.plan->input_lanes&(uint64_t(1)<<(4*j+k))))continue;
+                                    const float x=a.varying[j][k],y=b.varying[j][k],z=c.varying[j][k];
+                                    varying[j][k]=(constant_lanes&(uint64_t(1)<<(4*j+k)))?
+                                        x:wa*x+wb*y+wc*z;
+                                }else varying[j]={};
                             }
-                            else varying[j]={};
-                        }
+                        };
                         ShaderBindings bindings{&p.uniforms,&p,nullptr,program_sample};
-                        const auto& input=constant.eligible?constant.input:varying;
                         ShaderVec color;uint8_t color_mask;
-                        if(constant.plan){
-                            bool discarded=false;
-                            color=constant.plan->evaluate(bindings,input,constant.scratch,&discarded);
-                            if(discarded){
-                                if(constant.eligible){constant.ready=true;constant.discarded=true;}
-                                continue;
-                            }
-                            color_mask=constant.plan->color_mask;
+                        if(batch&&batch_y==y&&x>=batch_x&&x<batch_x+4){
+                            color=batch_colors[x-batch_x];color_mask=batch_masks[x-batch_x];
                         }else{
-                            auto r=execute_program(*p.pixel,bindings,0,&input);
-                            if(r.discarded){
-                                if(constant.eligible){constant.ready=true;constant.discarded=true;}
-                                continue;
+                            bool covered=batch&&x+3<=maxx;
+                            std::array<ShaderVaryings,4> inputs;
+                            if(covered){
+                                interpolate(inputs[0],wa,wb,wc);
+                                for(unsigned k=1;k<4;++k){
+                                    float ea=edge(b,c,x+k+.5f,y+.5f),eb=edge(c,a,x+k+.5f,y+.5f),ec=edge(a,b,x+k+.5f,y+.5f);
+                                    if(!inside(ea,b,c)||!inside(eb,c,a)||!inside(ec,a,b)){covered=false;break;}
+                                    ea/=area;eb/=area;ec/=area;
+                                    ea*=a.iw;eb*=b.iw;ec*=c.iw;
+                                    const float sum=ea+eb+ec;ea/=sum;eb/=sum;ec/=sum;
+                                    interpolate(inputs[k],ea,eb,ec);
+                                }
                             }
-                            color=r.color;color_mask=r.color_mask;
+                            if(covered){
+                                constant.plan->evaluate4(bindings,inputs,constant.batch_scratch,batch_colors,batch_masks);
+                                batch_x=x;batch_y=y;
+                                color=batch_colors[0];color_mask=batch_masks[0];
+                            }else{
+                                ShaderVaryings varying;
+                                if(!constant.eligible)interpolate(varying,wa,wb,wc);
+                                const auto& input=constant.eligible?constant.input:varying;
+                                if(constant.plan){
+                                    bool discarded=false;
+                                    color=constant.plan->evaluate(bindings,input,constant.scratch,&discarded,&color_mask);
+                                    if(discarded){
+                                        if(constant.eligible){constant.ready=true;constant.discarded=true;}
+                                        continue;
+                                    }
+                                }else{
+                                    auto r=execute_program(*p.pixel,bindings,0,&input);
+                                    if(r.discarded){
+                                        if(constant.eligible){constant.ready=true;constant.discarded=true;}
+                                        continue;
+                                    }
+                                    color=r.color;color_mask=r.color_mask;
+                                }
+                            }
                         }
                         if((color_mask&d.color_mask)!=d.color_mask)throw std::invalid_argument("fragment color export missing");
                         auto channel=[](float f){return std::isnan(f)?0.f:std::clamp(f,0.f,1.f)*255;};

@@ -883,19 +883,20 @@ struct GxmBackend::Impl {
     struct NativeState : HybridValidity {TargetSpec spec;};
     NativeTextureViews texture_views;
     std::vector<NativeState> native_targets;
-    size_t unsupported_draws=0,profile_rejects=0,depth_rejects=0,avoided_reads=0;
-    uint64_t lower_us=0,cpu_us=0,native_us=0;
+    size_t unsupported_draws=0,profile_rejects=0,depth_rejects=0,avoided_reads=0,lattice_draws=0,depth_write_only=0;
+    uint64_t lower_us=0,cpu_us=0,native_us=0,preview_us=0;
+    unsigned preview_factor=0;size_t preview_draws=0;
     size_t native_draws=0,cpu_draws=0,transfers=0,frames=0,dual_draws=0,triple_draws=0,cpu_lowered=0,fast_clears=0,clip_draws=0,alpha_draws=0,msaa_draws=0;
     std::vector<uint64_t> reported_shapes;
-    void describe_fallback(FILE* log,const TargetSpec& spec,const Draw& d){
+    void describe_fallback(FILE* log,const TargetSpec& spec,const Draw& d,unsigned reason,const Draw* native=nullptr){
         if(!log||!d.programmable||reported_shapes.size()>=32)return;
         const auto& p=*d.programmable;
         if(!p.pixel){
-            uint64_t id=0x8000000000000000ull|uint64_t(d.count)<<16|uint64_t(d.depth);
+            uint64_t id=0x8000000000000000ull|uint64_t(d.count)<<16|uint64_t(d.depth)|uint64_t(reason)<<40;
             if(std::find(reported_shapes.begin(),reported_shapes.end(),id)==reported_shapes.end()){
                 reported_shapes.push_back(id);
-                std::fprintf(log,"GPU FALLBACK DEPTH target=%ux%u indices=%u vertices=%u test=%u write=%u clamp=%u\n",
-                    spec.width,spec.height,d.count,unsigned(p.vertices.size()),unsigned(d.depth),unsigned(d.depth_write),unsigned(d.depth_clamp));
+                std::fprintf(log,"GPU FALLBACK DEPTH reason=%u target=%ux%u indices=%u vertices=%u test=%u write=%u clamp=%u\n",
+                    reason,spec.width,spec.height,d.count,unsigned(p.vertices.size()),unsigned(d.depth),unsigned(d.depth_write),unsigned(d.depth_clamp));
                 std::fflush(log);
             }
             return;
@@ -911,15 +912,19 @@ struct GxmBackend::Impl {
         }
         for(const auto& c:ps.clauses){mix(c.kind);mix(c.condition);mix(c.count);mix(c.end);clause_pred+=(c.kind&3)==2;}
         const auto shader_id=sig;
-        mix(d.count);mix(d.color_mask);mix(effective_blend_word(d));mix(unsigned(d.depth));mix(d.depth_write);mix(d.alpha_test?unsigned(*d.alpha_test)+1:0);
+        mix(reason);mix(d.count);mix(d.color_mask);mix(effective_blend_word(d));mix(unsigned(d.depth));mix(d.depth_write);mix(d.alpha_test?unsigned(*d.alpha_test)+1:0);
         if(std::find(reported_shapes.begin(),reported_shapes.end(),sig)!=reported_shapes.end())return;
         reported_shapes.push_back(sig);
         const auto graph=prepare_draw_fragment(p);
         const auto sc=effective_scissor(d,spec.width,spec.height);
-        std::fprintf(log,"GPU FALLBACK SHAPE id=%016llx target=%ux%u indices=%u vertices=%u ops=%u clauses=%u fetch=%u graph=%u nodes=%u pred=%u pred_clause=%u kill=%u inputs=%04x varying=%04x samplers=%08x vops=%08x sops=%016llx blend=%08x mask=%x depth=%u write=%u stencil=%u/%u alpha=%u cull=%u sc=%u,%u,%u,%u\n",
-            (unsigned long long)shader_id,spec.width,spec.height,d.count,unsigned(p.vertices.size()),unsigned(ps.ops.size()),unsigned(ps.clauses.size()),fetches,unsigned(bool(graph)),unsigned(graph?graph->nodes.size():0),pred,clause_pred,unsigned(ps.may_discard),
+        std::fprintf(log,"GPU FALLBACK SHAPE id=%016llx reason=%u target=%ux%u indices=%u vertices=%u ops=%u clauses=%u fetch=%u graph=%u nodes=%u pred=%u pred_clause=%u kill=%u inputs=%04x varying=%04x samplers=%08x vops=%08x sops=%016llx blend=%08x mask=%x depth=%u write=%u stencil=%u/%u alpha=%u cull=%u sc=%u,%u,%u,%u\n",
+            (unsigned long long)shader_id,reason,spec.width,spec.height,d.count,unsigned(p.vertices.size()),unsigned(ps.ops.size()),unsigned(ps.clauses.size()),fetches,unsigned(bool(graph)),unsigned(graph?graph->nodes.size():0),pred,clause_pred,unsigned(ps.may_discard),
             unsigned(ps.input_read_mask),unsigned(p.varying_mask),ps.texture_mask,vops,(unsigned long long)sops,effective_blend_word(d),unsigned(d.color_mask),unsigned(d.depth),unsigned(d.depth_write),
             unsigned(d.stencil_front.test),unsigned(d.stencil_back.test),d.alpha_test?unsigned(*d.alpha_test)+1:0,unsigned(d.cull),sc.left,sc.top,sc.right,sc.bottom);
+        if(native)std::fprintf(log,"GPU FALLBACK LOWERED id=%016llx material=%u clip=%u affine=%u float=%u combine=%u filter=%u/%u/%u reads_depth=%u writes_depth=%u\n",
+            (unsigned long long)shader_id,unsigned(native->material),unsigned(native->clip_position),unsigned(native->affine_texture),
+            unsigned(native->float_color),unsigned(native->texture_combine),unsigned(native->filter),unsigned(native->second_filter),unsigned(native->third_filter),
+            unsigned(native_reads_depth(*native)),unsigned(native_writes_depth(*native)));
         for(unsigned j=0;j<32;++j)if(ps.texture_mask&(1u<<j)){
             const auto& a=p.samplers[j];if(a.texture)std::fprintf(log,"GPU FALLBACK SAMPLER id=%016llx slot=%u size=%ux%u filter=%u min=%u u=%u v=%u depth=%u\n",
                 (unsigned long long)shader_id,j,a.texture->width,a.texture->height,unsigned(a.filter),unsigned(a.min_filter.value_or(a.filter)),unsigned(a.u),unsigned(a.v),unsigned(a.texture->depth24));
@@ -946,17 +951,27 @@ struct GxmBackend::Impl {
     void report(FILE* log){
         ++frames;
         if(log&&(frames<=3||frames%30==0)){
-            std::fprintf(log,"GPU HYBRID frames=%u native_draws=%u cpu_draws=%u color_handoffs=%u cpu_lowered=%u fast_clears=%u clip=%u alpha=%u msaa=%u metadata_pending=%u replayed=%u dropped=%u baked_views=%u bake_hits=%u dual_draws=%u triple_draws=%u unsupported=%u profile_rejects=%u depth_rejects=%u avoided_reads=%u lower_us=%llu cpu_us=%llu native_us=%llu replay_hits=%u replay_misses=%u replay_bytes=%u\n",
+            std::fprintf(log,"GPU HYBRID frames=%u native_draws=%u cpu_draws=%u color_handoffs=%u cpu_lowered=%u fast_clears=%u clip=%u alpha=%u msaa=%u metadata_pending=%u replayed=%u dropped=%u baked_views=%u bake_hits=%u dual_draws=%u triple_draws=%u unsupported=%u profile_rejects=%u depth_rejects=%u avoided_reads=%u lower_us=%llu cpu_us=%llu native_us=%llu replay_hits=%u replay_misses=%u replay_bytes=%u lattice_draws=%u depth_write_only=%u preview_factor=%u preview_draws=%u preview_us=%llu\n",
                 unsigned(frames),unsigned(native_draws),unsigned(cpu_draws),unsigned(transfers),unsigned(cpu_lowered),
                 unsigned(fast_clears),unsigned(clip_draws),unsigned(alpha_draws),unsigned(msaa_draws),
                 unsigned(shadow.deferred_metadata_count()),unsigned(shadow.metadata_replayed()),unsigned(shadow.metadata_dropped()),unsigned(texture_views.bake_count()),unsigned(texture_views.bake_hits()),unsigned(dual_draws),unsigned(triple_draws),
                 unsigned(unsupported_draws),unsigned(profile_rejects),unsigned(depth_rejects),unsigned(avoided_reads),
                 (unsigned long long)lower_us,(unsigned long long)cpu_us,(unsigned long long)native_us,
-                unsigned(shadow.replay_hits()),unsigned(shadow.replay_misses()),unsigned(shadow.replay_bytes()));
+                unsigned(shadow.replay_hits()),unsigned(shadow.replay_misses()),unsigned(shadow.replay_bytes()),unsigned(lattice_draws),unsigned(depth_write_only),preview_factor,unsigned(preview_draws),(unsigned long long)preview_us);
             std::fflush(log);
         }
     }
-    explicit Impl(void* p,FILE* log):restore(p){if(!p)throw std::invalid_argument("restore framebuffer required");renderer.init(log);}
+    explicit Impl(void* p,FILE* log):restore(p){
+        if(!p)throw std::invalid_argument("restore framebuffer required");
+        // Explicit user-controlled test mode. Missing/malformed file is
+        // full-quality by default. This is never a silent speed hack.
+        if(auto* file=std::fopen("ux0:data/vita-recomp-probe/fast_postfx.txt","r")){
+            unsigned v=0;if(std::fscanf(file,"%u",&v)==1&&(v==2||v==4||v==8))preview_factor=v;
+            std::fclose(file);
+        }
+        if(log&&preview_factor){std::fprintf(log,"GPU APPROXIMATE POSTFX PREVIEW factor=%u (testing only)\n",preview_factor);std::fflush(log);}
+        renderer.init(log);
+    }
     ~Impl(){if(restore){try{renderer.finish_display();present_display(restore);}catch(...){}}}
 };
 GxmBackend::GxmBackend(void* restore,bool programmable,FILE* log):restore_(restore),programmable_(programmable),log_(log){if(!restore)throw std::invalid_argument("restore framebuffer required");}
@@ -1013,7 +1028,7 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
         // if a GXM profile is unavailable or preserved depth is nonuniform.
         auto plan=lower_native_draw(frame,frame.draws[i],native,lowered[i],{true,true,true,true,true,true,30,true,true,30},&b.texture_views);
         plans.push_back(plan);
-        const auto& d=lowered[i];
+        auto& d=lowered[i];
         bool wide=false;
         if(d.affine_texture)for(unsigned k=0;k<4;++k)
             wide|=d.texture_bias[k]<0||d.texture_bias[k]>1||d.texture_bias[k]+d.tint[k]<0||d.texture_bias[k]+d.tint[k]>1;
@@ -1030,6 +1045,11 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
                 (d.texture_combine!=TextureCombine::triple_poly||d.third_filter==Filter::linear);
             if(all_point)combine_mask=point_mask;
             else if(!all_linear)combine_mask&=point_mask; // require both filtering profiles for mixed use
+            const auto bit=1u<<unsigned(d.texture_combine);
+            if(!all_point&&!(combine_mask&bit)&&(point_mask&bit)&&same&&
+               native_point_lattice(native,d,spec.width,spec.height)){
+                combine_mask=point_mask;++b.lattice_draws;
+            }
 
         }
         if(plan==NativeLower::supported&&((wide&&!(d.clip_position?caps.clip_affine_wide:caps.affine_wide))||(d.float_color&&!caps.float_color)||(d.affine_texture&&!(d.clip_position?caps.clip_affine_texture:caps.affine_texture))||(d.clip_position&&!d.float_color&&d.texture_combine==TextureCombine::none&&!caps.clip_uv)||
@@ -1053,16 +1073,40 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
     size_t first=0;
     while(first<plans.size()){
         if(plans[first]==NativeLower::invisible){++first;continue;}
+        if(b.preview_factor&&executable[first]==NativeLower::unsupported){
+            uint32_t rw=0,rh=0;
+            if(auto reduced=postprocess_preview(frame,frame.draws[first],spec.width,spec.height,b.preview_factor,rw,rh)){
+                PerfTimer timer{b.preview_us};
+                ReferenceSurface small;
+                reference_submit(*reduced,small,rw,rh,false);
+                auto upsample=texture_frame(std::make_shared<const Texture>(std::move(small.color)));
+                upsample.draws.front().filter=Filter::linear;
+                auto state=b.find(spec);
+                if(state==b.native_targets.end()){
+                    b.renderer.submit(spec,upsample,false,{},true);
+                    b.native_targets.push_back({{false,true,false},spec});
+                }else{
+                    b.renderer.submit(spec,upsample,true,{},true);
+                    state->native_written(false);
+                }
+                // Full opaque color: no previous color or depth consumed.
+                if(spec.samples_log2)b.shadow.defer_metadata(spec,upsample);
+                ++b.preview_draws;++b.native_draws;
+                ++first;continue;
+            }
+        }
         bool gpu=executable[first]==NativeLower::supported;
         size_t end=first+1;
-        while(end<plans.size()&&(plans[end]==NativeLower::invisible||(executable[end]==NativeLower::supported)==gpu))++end;
+        while(end<plans.size()&&(plans[end]==NativeLower::invisible||
+            ((executable[end]==NativeLower::supported)==gpu&&
+             (!gpu||native_reads_depth(lowered[end])==native_reads_depth(lowered[first])))))++end;
         std::optional<std::pair<float,uint8_t>> seed;
         auto existing=b.find(spec);
         if(gpu){
             native.draws.clear();
-            bool needs_depth=false;
+            bool needs_depth=false,writes_depth=false;
             for(size_t i=first;i<end;++i)if(plans[i]==NativeLower::supported){
-                native.draws.push_back(lowered[i]);needs_depth|=native_needs_depth(lowered[i]);
+                native.draws.push_back(lowered[i]);needs_depth|=native_reads_depth(lowered[i]);writes_depth|=native_writes_depth(lowered[i]);
             }
             if(existing==b.native_targets.end()||!existing->depth_valid){
                 if(needs_depth){
@@ -1072,6 +1116,11 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
                     seed=fully_overwrites_depth_stencil(native)?std::optional<std::pair<float,uint8_t>>{{1.f,0}}:
                         b.shadow.uniform_depth(spec);
                     if(!seed)gpu=false; // preserve nonuniform depth via reference path
+                }else if(writes_depth){
+                    // Color does not consume the old depth/stencil. Shadow
+                    // metadata remains authoritative until a future read.
+                    if(fully_overwrites_depth_stencil(native))seed=std::make_pair(1.f,uint8_t(0));
+                    else ++b.depth_write_only;
                 }
             }
         }
@@ -1119,8 +1168,9 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
             for(size_t i=first;i<end;++i)if(plans[i]!=NativeLower::invisible){
                 if(plans[i]==NativeLower::supported){
                     cpu.draws.push_back(lowered[i]);++b.cpu_lowered;
-                    if(executable[i]==NativeLower::unsupported)++b.profile_rejects;else ++b.depth_rejects;
-                }else{cpu.draws.push_back(frame.draws[i]);++b.unsupported_draws;b.describe_fallback(log_,spec,frame.draws[i]);}
+                    if(executable[i]==NativeLower::unsupported){++b.profile_rejects;b.describe_fallback(log_,spec,frame.draws[i],1,&lowered[i]);}
+                    else{++b.depth_rejects;b.describe_fallback(log_,spec,frame.draws[i],2,&lowered[i]);}
+                }else{cpu.draws.push_back(frame.draws[i]);++b.unsupported_draws;b.describe_fallback(log_,spec,frame.draws[i],0);}
             }
             if(!b.cpu_draws&&log_){std::fprintf(log_,"AOT GRAPHICS HYBRID REFERENCE DRAW\n");std::fflush(log_);}
             bool color=std::any_of(cpu.draws.begin(),cpu.draws.end(),[](const Draw& d){return d.color_mask!=0;});

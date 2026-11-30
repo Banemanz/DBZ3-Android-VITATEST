@@ -1851,3 +1851,107 @@ unrecognized three-texture expressions may still use compiled CPU
 fallback. Native GXM point/mixed/linear eligibility must be checked
 in Vita3K. Keep the owner-local AOT and original-disc verification flow
 unchanged.
+
+## M40 — fragment graph coverage, SIMD and conservative GXM expansion
+
+The M39 owner logs are not evidence of playable frame rate. In
+`probe(5).log`, frames 630–660 average 1.554 s wall, 1.416 s submit,
+and approximately 1.412 s CPU raster per frame; native submission is
+about 3.1 ms/frame. The 110 ms black transition is not representative.
+Three recurring CPU draws per movie frame account for the growth:
+one unsupported shader, one native profile rejection, one depth rejection.
+No GXM multi-texture linear or varying-W profile passed in that log.
+
+Changes:
+* Compile path-local conditional EXEC_END and dynamically predicated
+  first exports. Track guaranteed and possible per-lane exports
+  separately and retain the actual export mask for the reference renderer.
+  Complementary guards and common pure subexpressions are consolidated;
+  resource accesses and discards still preserve their order.
+* Four-lane opaque reference fragment evaluation uses vector arithmetic
+  (NEON on ARMv7, SSE on Linux), preserving guarded fetches and per-lane
+  results. Only four contiguous pixels covered by the same triangle and
+  without early depth/stencil exclusion or discard are batched. Scalar
+  fallback remains available.
+* Split the dependency on the previous depth/stencil plane from writes
+  to it. Color-independent unconditional writes can use native GXM
+  without a nonuniform seed, retaining authoritative deferred shadow
+  metadata. Later depth-consuming draws still require valid native depth.
+* A failed linear multi-sample profile may use an independently validated
+  flat point profile only when projected affine UVs prove a texel-center
+  lattice on every linear query. Fractional phases, perspective and
+  unknown mappings retain their original filtering/fallback. Existing
+  GXM numerical probes are **not** relaxed.
+* Fallback diagnostics describe each distinct unsupported, profile and
+  depth shape (reason 0/1/2), including selected lowered state. Log
+  counters `lattice_draws`, `depth_write_only`, `preview_factor`,
+  `preview_draws`, `preview_us` are added.
+* Optional **approximate test mode**: create
+  `ux0:data/vita-recomp-probe/fast_postfx.txt` containing exactly
+  `2`, `4` or `8` (axis divisor); delete the file for full quality.
+  Only opaque, all-channel, no-discard, no-depth/stencil-dependency
+  programmable texture passes with proven full-target coverage qualify.
+  Shade the reduced image on the reference renderer and upscale with
+  GXM, retaining full-size target and guest data/state. This is not a
+  complete GPU shader translator or normal gameplay setting. The 4 and
+  8 divisors reduce qualifying shader pixel counts by 16x and 64x.
+  Logs explicitly identify approximate mode; do not treat its FPS as
+  equivalent to full-quality gameplay.
+
+Linux real SDK regression: 291/291 runtime, 519/519 loader/graphics,
+11 Python tests, 32138 legacy/new ALU differential cases, 124584 ARM math
+cases; native backing shim passed. Nonuniform synthetic nine-tap draw:
+281037 us scalar oracle, 61418 us four-lane/parallel full quality,
+11108 us quarter-axis approximation. These are host-only fixture timings.
+The 45 owner-local AOT objects were regenerated from the same pinned
+ReXGlue release, and link retained the same 17 explicit runtime traps.
+VPK ELF32 ARM EABI hard-float and archive integrity verified; real Vita
+and Vita3K speed/visual behavior remain unverified.
+
+### Next architecture milestone: D3D-level GXM
+
+Refer to `docs/PLANO_RENDER_NATIVO.md`, `docs/GUIA_PORT_XBOX360_ANDROID.md`,
+`docs/renut/HOOKMAP_BUDOKAI.md`, `patches/0077-renut-sdk-hooks.patch`,
+and `tools/renut-shaders.sh`. Android's Renut already provides D3D
+interception and owner-local offline shader translation. Its Vulkan
+backend cannot simply run on Vita: retain validated D3D device
+semantics and adapt them to GXM resource, sampler, state and draw
+interfaces. Prefer higher-level native D3D draw/resolve/swap hooks over
+recreating the full Vulkan Xenos emulation. Keep the current PM4 path
+as an independently tested fallback until native coverage is verified.
+
+ReXGlue v0.10 source audit:
+`src/graphics/pipeline/shader/{translator,spirv_translator,spirv_translator_alu,spirv_translator_fetch}.cpp`
+and corresponding headers separate decoded ALU/fetch/flow semantics
+from backend encoding. Its Vulkan command processor, shared memory,
+primitive processor, texture cache, render-target cache and pipeline
+cache demonstrate GPU-resident lifetime and state tracking. Do not port
+the Vulkan compute/EDRAM assumptions wholesale; use GXM render targets
+and resource aliases plus actual guest-visible writebacks as needed.
+
+Open-shacccg at the existing pinned revision accepts SPIR-V and has
+bank-aware Machine/Typed IR, GXP serialization, vector ALU, control-flow,
+and nondependent query profiles. It does **not** yet supply a general
+validated dependent sample emitter (the inspected pseudo-op emits zero
+words). Vita3K's public `shader/src/translator/texture.cpp` and
+`usse_translator_entry.cpp` decode SMP fields, and `gxp_parser.cpp`
+decodes dependent sampler tables. Next implement independently authored
+SMP and GXP sampler-table fixtures, verify point/linear + dependent ALU
+against the CPU oracle, then lower shader graphs with resource lifetimes,
+register allocation and runtime uniform bindings. Cache GXP programs
+by stable graph topology/state, not title-specific hardcoded outputs.
+General shader translation must also move vertex transforms, skinning,
+and interpolators off CPU; static templates that require fetch patches
+need the actual bound declaration and stream layout.
+
+Owner-local audit of the supplied executable with synthetic nonzero
+uniforms found 34 unique VS microcodes and 72 unique PS microcodes;
+72/72 PS graphs compile (max 583 nodes, 13 reads). Twenty use 12–13
+reads, and three have dependent coordinates. The exact recurring
+nine-fetch graph now compiles (265 nodes after CSE vs 308 before, four
+dependent reads; guaranteed RGBA). 36,864 synthetic fragment evaluations
+over the 72 static PS graphs matched the scalar interpreter. This
+does not establish shader registration coverage for runtime-generated
+programs, real draw uniforms, or GXM parity. The audit tool reports
+aggregate geometry only; no original shader words or data leave the
+owner-local workspace.

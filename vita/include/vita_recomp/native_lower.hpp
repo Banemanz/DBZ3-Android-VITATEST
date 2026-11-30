@@ -41,6 +41,15 @@ private:
 };
 NativeLower lower_native_draw(const Frame& source,const Draw&,Frame& destination,Draw& lowered,
                              NativeCapabilities caps={},NativeTextureViews* views=nullptr);
+// Color dependency, distinct from writes to a shadow-owned depth plane.
+bool native_reads_depth(const Draw&) noexcept;
 bool native_needs_depth(const Draw&) noexcept;
+// Replace linear queries by point queries only on a proven texel-center
+// lattice in flat projected geometry. Transactional: failure changes nothing.
+bool native_point_lattice(const Frame&,Draw&,uint32_t width,uint32_t height) noexcept;
+// Explicitly approximate testing mode: only proven full-color, depth-free
+// programmable postprocessing may be shaded at a lower resolution.
+std::optional<Frame> postprocess_preview(const Frame&,const Draw&,uint32_t width,uint32_t height,
+                                         unsigned factor,uint32_t& reduced_width,uint32_t& reduced_height);
 bool native_writes_depth(const Draw&) noexcept;
 }

@@ -1883,6 +1883,33 @@ int main(int argc,char** argv){
         float error=0;for(size_t i=0;i<fast.depth.size();++i)error=std::max(error,std::abs(fast.depth[i]-oracle.depth[i]));
         check(error<=1e-6f&&fast.stencil==oracle.stencil&&fast.writes==oracle.writes,"M38 bulk rectangular metadata preserves depth and stencil coverage");
     }
+    {
+        using namespace render;
+        Draw d{0,6,Material::color,Blend::opaque,true};d.depth=Depth::always;
+        check(native_writes_depth(d)&&!native_reads_depth(d)&&native_needs_depth(d),"M40 unconditional depth write cannot consume old depth");
+        d.stencil_front.test=Depth::equal;
+        check(native_reads_depth(d),"M40 stencil comparison still requires preserved depth/stencil");
+        Texture tex{32,32,std::vector<uint32_t>(1024)};
+        for(unsigned i=0;i<tex.rgba.size();++i)tex.rgba[i]=0xff000000u|(i*0x1723u&0xffffffu);
+        auto frame=texture_frame(tex);frame.textures.push_back(std::make_shared<const Texture>(tex));
+        auto& draw=frame.draws[0];draw.clip_position=true;draw.texture_combine=TextureCombine::multiply;
+        draw.second_texture_slot=1;draw.filter=draw.second_filter=Filter::linear;
+        for(auto& v:frame.vertices)v.float_rgba={v.u,v.v,v.u,v.v};
+        auto point=draw;
+        check(native_point_lattice(frame,point,32,32)&&point.filter==Filter::point&&point.second_filter==Filter::point,
+            "M40 texel-center lattice replaces two truly aligned bilinear queries with native point queries");
+        Frame converted=frame;converted.draws[0]=point;
+        auto want=reference_draw(frame,32,32),got=reference_draw(converted,32,32);
+        bool same=true;for(size_t i=0;i<want.size();++i)for(unsigned c=0;c<4;++c)
+            same&=std::abs(int((want[i]>>(8*c))&255)-int((got[i]>>(8*c))&255))<=1;
+        check(same,"M40 center-aligned filtering parity");
+        for(auto& v:frame.vertices)v.float_rgba[2]+=.25f/32;
+        point=draw;
+        check(!native_point_lattice(frame,point,32,32)&&point.filter==Filter::linear,
+            "M40 fractional-phase linear query retains exact fallback");
+        frame.vertices[2].w=2;
+        check(!native_point_lattice(frame,point,32,32),"M40 varying-W lattice declined");
+    }
     // Generic programmable pipeline: independently authored shaders exercising
     // paired ALU and scalar predicate, two interpolators, multiple samplers,
     // immutable vertex and texture data, clip W, and alpha rejection.
@@ -1934,6 +1961,41 @@ int main(int argc,char** argv){
                     auto got=plan->evaluate(bindings,input,scratch);
                     check(got==want.color&&calls==expected&&calls==unsigned(w>0),"M39 disabled dynamic fetch skipped; prior lane and output preserved");
                 }
+            }
+        }
+        // A conditional end with an initially undefined export and a
+        // guarded subsequent texture read: both control-flow paths must
+        // export and only the surviving path may access the resource.
+        {
+            ShaderProgram guard;guard.input_read_mask=1;guard.texture_mask=1;
+            guard.ops={{29u<<26,0,1u<<29,false},
+                {write_export|mask|retain,0,maxv,false},
+                {1u|(2u<<12)|(1u<<19)|(1u<<28),0x0002f688u,0x4000u,true},
+                {write_export|mask|retain,0,(2u<<16)|(2u<<8)|maxv|(3u<<30),false}};
+            guard.clauses={{0,1,0,0,false},{1,1,0,6,true},{2,2,0,0,true}};
+            ShaderUniforms uniforms{};uniforms.values[0]={.2f,.3f,.4f,.5f};
+            auto plan=prepare_fragment(guard,uniforms);
+            check(plan&&plan->color_mask==15&&plan->possible_color_mask==15,
+                "M40 complementary conditional exports are guaranteed");
+            unsigned calls=0;
+            ShaderBindings bindings{&uniforms,&calls,nullptr,[](const void* ctx,unsigned,float,float,int,int,bool,float,float){
+                ++*const_cast<unsigned*>(static_cast<const unsigned*>(ctx));return ShaderVec{.6f,.7f,.8f,.9f};}};
+            std::vector<float> scratch;ShaderVaryings in{};
+            if(plan)for(float w:{-1.f,1.f}){
+                in[0][3]=w;calls=0;auto want=execute_program(guard,bindings,0,&in);
+                unsigned expected=calls;calls=0;uint8_t exported=0;
+                auto got=plan->evaluate(bindings,in,scratch,nullptr,&exported);
+                check(got==want.color&&exported==want.color_mask&&expected==calls&&calls==unsigned(w<0),
+                    "M40 conditional end preserves exports and skips later fetches");
+            }
+            guard.clauses.pop_back();
+            plan=prepare_fragment(guard,uniforms);
+            check(plan&&plan->color_mask==0&&plan->possible_color_mask==15,
+                "M40 conditional-only output retains dynamic export mask");
+            if(plan)for(float w:{-1.f,1.f}){
+                in[0][3]=w;auto want=execute_program(guard,bindings,0,&in);
+                uint8_t exported=0;auto got=plan->evaluate(bindings,in,scratch,nullptr,&exported);
+                check(got==want.color&&exported==want.color_mask,"M40 conditional export mask matches scalar oracle");
             }
         }
         if(varying_program){
@@ -2501,6 +2563,33 @@ int main(int argc,char** argv){
             p->pixel=nine;p->uniforms.values[1]={1.f/9,1.f/9,1.f/9,1.f/9};
             auto nonuniform=prepare_draw_fragment(*p);
             check(nonuniform&&nonuniform->fetches.size()==9,"M39 changing nine-tap texture retains all nine samples");
+            {
+                // Test the nonuniform nine-fetch path (not the much
+                // cheaper constant case), lane batching and reduced preview.
+                Frame post=f;auto pd=d;pd.depth_write=false;post.draws={pd};
+                ReferenceSurface ref,fast;
+                auto start=std::chrono::steady_clock::now();
+                reference_submit(post,ref,640,480,false,true,false,false,false,1);
+                auto slow=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
+                start=std::chrono::steady_clock::now();
+                reference_submit(post,fast,640,480,false,true);
+                auto quick=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
+                check(matches(ref,fast),"M40 four-lane nonuniform nine-tap raster matches interpreter");
+                uint32_t rw=0,rh=0;
+                auto reduced=postprocess_preview(post,pd,640,480,4,rw,rh);
+                check(reduced&&rw==160&&rh==120,"M40 explicit quarter-axis preview accepts depth-independent opaque full-screen shader");
+                if(reduced){
+                    start=std::chrono::steady_clock::now();
+                    auto pixels=reference_draw(*reduced,rw,rh);
+                    auto small=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
+                    std::printf("BENCH M40 nine-tap nonuniform oracle=%lld us batch=%lld us reduced=%lld us\n",(long long)slow,(long long)quick,(long long)small);
+                    if(argc>1){std::ofstream ppm(std::string(argv[1])+".m40-preview.ppm",std::ios::binary);
+                        ppm<<"P6\n"<<rw<<" "<<rh<<"\n255\n";for(auto c:pixels){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}}
+                }
+                check(!postprocess_preview(post,d,640,480,4,rw,rh),"M40 preview rejects depth writes");
+                pd.scissor=Scissor{0,0,639,480};
+                check(!postprocess_preview(post,pd,640,480,4,rw,rh),"M40 preview rejects partial coverage");
+            }
             auto solid=std::make_shared<const Texture>(Texture{640,480,std::vector<uint32_t>(640*480,0xff306090)});
             p->samplers[0].texture=solid;f.textures.push_back(solid);
             auto uniform_plan=prepare_draw_fragment(*p);

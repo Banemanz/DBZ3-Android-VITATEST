@@ -1994,3 +1994,54 @@ Private package `VitaRecomp-M39-Local-AOT.vpk`, 5,508,415 bytes, SHA-256
 `044af5d9f03d2c27cedb0dbdabdbd60997a8dbd0125dfe6b40dffcaac238af5d`.
 Synthetic reference `VitaRecomp-M39-Reference.png`, not gameplay.
 M39 source-only PR update: ba004d34f6f5d6328c835dc08d7329a3dfc05071.
+
+## M40 — GPU architecture and opening-movie bottleneck
+
+M39 log `probe(5).log` extends through frame 687, still opening movie.
+At frame 660: wall 1553808 us, submit 1415691 us; three recurring CPU
+draws/frame (unsupported/profile/depth), CPU delta frames 630–660
+42346823 us / 30 ≈ 1.412 s/frame. Point/flat multi-sample profile mask
+30, linear and perspective masks 0. Native submit delta ≈ 3.1 ms/frame.
+If all submit work vanished, ~138 ms wall cost would remain; 50x needs
+about 31 ms total, 100x about 16 ms. Do not infer playable FPS from the
+black transition.
+
+M40 changes and proof boundaries are in vita/README.md. The exact
+private nine-fetch shader is now compiled to a graph with 265 nodes,
+4 dependent reads. Private audit 72/72 static pixel graphs compiled
+with synthetic uniforms, 36864 synthetic fragment comparisons passed.
+New general graph conditional-end/first-export semantics, CSE, 4-lane
+opaque SIMD, depth-write-only native eligibility, aligned point profile
+substitution, reason-specific logs. New explicit testing option:
+`ux0:data/vita-recomp-probe/fast_postfx.txt` contents 2/4/8; delete for
+normal quality. Only proven full-screen opaque independent color
+passes qualify. This uses smaller CPU shader execution + GPU upscale,
+not a completed GPU translation. No depth tests/writes or shader kills
+are bypassed. Check preview_draws, preview_us, lattice_draws,
+depth_write_only and each fallback reason in the next Vita3K log.
+
+Recommended next large pass: use Android Renut's D3D hook map and
+offline XenosRecomp approach, compare ReXGlue's parsed shader
+translator/ALU/fetch stages, emit GXP using open-shacccg and implement
+independently validated USSE SMP plus sampler tables. See vita/README
+M40 architecture section. Source dependencies used in this recovery:
+ReXGlue v0.10 f5337cdc947ff6d4c4196737e2c807a48f2a1fc2,
+upstream B3 1dad0c628153ec9b68659a8cf26f6f28ee88e60f,
+Vita3K source inspection ba1e77e529da011638e421e5093e61e10361a08a,
+libvita2d a8f15ab09d5233f0a4e4ad0e8f6ade0da888cbed,
+open-shacccg 26da8ebc44717147d002c60d4a80cd6604aace7f.
+The pinned ReXGlue and VitaSDK release archives were restored, verified
+SHA256 0388edb3f8fb1444f1b0ad5d440cb02d9690ac20a76b04fd6b7dcc19f59328a6
+and 42f47e9905efb26a8bea1cc62aba7dbd33aa300ccd63906b2b3db1bce2534647
+respectively. Rebuilt codegen via ReXGlue release, prepare_codegen,
+instrument_codegen, compile-generated-audit (45 objects, 17 traps at
+link). Private build at out/vita/m40-release; tests out/vita/m40-final-host.
+Do not publish generated code, game inputs, shader binaries, private
+object cache, or VPK. Public PR stays source/docs/tests only.
+
+Private M40 VPK: VitaRecomp-M40-Local-AOT.vpk, 5525486 bytes,
+SHA256 a5ab0dafac986aed840c895b81cf40702dfc92d6f61e384691c44b67db41e0a0.
+Runtime 291/291, graphics 519/519, Python 11, legacy ALU 32138,
+ARM math 124584 and native backing shim passed. ARM ELF32 hard-float,
+archive verified. Linux synthetic 9-tap 281037→61418 us exact,
+11108 us 4x-axis preview. These are not measured emulator FPS.

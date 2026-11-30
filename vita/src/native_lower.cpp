@@ -379,9 +379,104 @@ bool native_writes_depth(const Draw& d) noexcept{
         (s.fail!=StencilOp::keep||s.pass!=StencilOp::keep||s.depth_fail!=StencilOp::keep);};
     return d.depth_write||writes(d.stencil_front)||writes(d.stencil_back);
 }
+bool native_reads_depth(const Draw& d) noexcept{
+    auto reads=[](Depth v){return v!=Depth::always&&v!=Depth::never;};
+    return reads(d.depth)||reads(d.stencil_front.test)||reads(d.stencil_back.test);
+}
 bool native_needs_depth(const Draw& d) noexcept{
     return native_writes_depth(d)||d.depth!=Depth::always||
            d.stencil_front.test!=Depth::always||d.stencil_back.test!=Depth::always;
+}
+bool native_point_lattice(const Frame& f,Draw& d,uint32_t width,uint32_t height) noexcept {
+    if(!width||!height||d.programmable||d.texture_combine==TextureCombine::none||
+       !d.clip_position||d.transform!=identity||d.count%3||!d.count||
+       uint64_t(d.first)+d.count>f.indices.size())return false;
+    auto tex=[&](uint16_t slot)->const Texture* {
+        if(!slot)return &f.texture;
+        return slot<=f.textures.size()?f.textures[slot-1].get():nullptr;
+    };
+    const auto vp=d.viewport.value_or(Viewport{width*.5f,width*.5f,-float(height)*.5f,height*.5f,1,0});
+    if(vp.xs<=0||vp.ys>=0)return false;
+    auto aligned=[&](unsigned channel,uint16_t slot){
+        const auto* t=tex(slot);
+        if(!t||!t->width||!t->height||t->depth24)return false;
+        float common_w=0;
+        for(unsigned i=d.first;i<d.first+d.count;i+=3){
+            double x[3],y[3],u[3],v[3];
+            for(unsigned j=0;j<3;++j){
+                if(f.indices[i+j]>=f.vertices.size())return false;
+                const auto& p=f.vertices[f.indices[i+j]];
+                if(!(p.w>=1e-5f)||p.x<-p.w||p.x>p.w||p.y<-p.w||p.y>p.w||
+                   p.z<0||p.z>p.w)return false;
+                if(!common_w)common_w=p.w;
+                if(p.w!=common_w)return false;
+                const float iw=1.f/p.w;
+                x[j]=p.x*iw*vp.xs+vp.xo;y[j]=p.y*iw*vp.ys+vp.yo;
+                if(std::abs(x[j])>4096||std::abs(y[j])>4096||
+                   x[j]*2!=std::round(x[j]*2)||y[j]*2!=std::round(y[j]*2))return false;
+                const float a=channel==0?p.u:channel==1?p.float_rgba[2]:p.aux_uv[0];
+                const float b=channel==0?p.v:channel==1?p.float_rgba[3]:p.aux_uv[1];
+                if(!std::isfinite(a)||!std::isfinite(b)||std::abs(a)>2||std::abs(b)>2)return false;
+                u[j]=double(a)*t->width;v[j]=double(b)*t->height;
+            }
+            const double dx1=x[1]-x[0],dx2=x[2]-x[0],dy1=y[1]-y[0],dy2=y[2]-y[0];
+            const double det=dx1*dy2-dx2*dy1;
+            if(std::abs(det)<1)return false;
+            auto lattice=[&](const double* q){
+                const double sx=((q[1]-q[0])*dy2-(q[2]-q[0])*dy1)/det;
+                const double sy=(dx1*(q[2]-q[0])-dx2*(q[1]-q[0]))/det;
+                const double base=q[0]+sx*(.5-x[0])+sy*(.5-y[0]);
+                // Bound accumulated drift across the entire target. At a
+                // center, linear and point footprints differ by at most
+                // this sub-texel rounding error, not by a whole sample.
+                return std::abs(base-.5-std::round(base-.5))+
+                    std::abs(sx-std::round(sx))*width+
+                    std::abs(sy-std::round(sy))*height<=1e-4;
+            };
+            if(!lattice(u)||!lattice(v))return false;
+        }
+        return true;
+    };
+    // The native point profile is only proved for a single common W.
+    if(d.filter==Filter::linear&&!aligned(0,d.texture_slot))return false;
+    if(d.second_filter==Filter::linear&&!aligned(1,d.second_texture_slot))return false;
+    if(d.texture_combine==TextureCombine::triple_poly&&d.third_filter==Filter::linear&&!aligned(2,d.third_texture_slot))return false;
+    d.filter=d.second_filter=Filter::point;
+    if(d.texture_combine==TextureCombine::triple_poly)d.third_filter=Filter::point;
+    return true;
+}
+std::optional<Frame> postprocess_preview(const Frame& source,const Draw& d,uint32_t w,uint32_t h,
+                                         unsigned factor,uint32_t& rw,uint32_t& rh){
+    if((factor!=2&&factor!=4&&factor!=8)||!d.programmable||!d.programmable->pixel||
+       d.programmable->pixel->may_discard||d.alpha_test||d.count!=6||d.color_mask!=15||
+       native_needs_depth(d)||d.cull!=Cull::none||
+       effective_blend_word(d)!=0x00010001||w<factor||h<factor||
+       uint64_t(d.first)+d.count>source.indices.size())return {};
+    const auto& p=*d.programmable;auto graph=prepare_draw_fragment(p,false);
+    if(!graph||graph->may_discard||graph->color_mask!=15||graph->fetches.empty())return {};
+    // Prove the real guest positions cover the full target. Never rely on
+    // a bounding box or on a shader signature. No depth/coverage effects.
+    Frame coverage;Draw c=d;c.programmable.reset();c.material=Material::color;c.transform=identity;
+    c.first=0;c.texture_slot=0;c.depth_clamp=false;c.clip_position=false;c.float_color=false;
+    coverage.draws.push_back(c);
+    for(unsigned i=0;i<6;++i){
+        auto ix=source.indices[d.first+i];
+        if(ix<p.first_vertex||size_t(ix-p.first_vertex)>=p.vertices.size())return {};
+        const auto& q=p.vertices[ix-p.first_vertex].position;
+        if(!(q[3]>=1e-5f)||q[2]<0||q[2]>q[3])return {};
+        coverage.indices.push_back(uint16_t(coverage.vertices.size()));
+        coverage.vertices.push_back(Vertex{q[0]/q[3],q[1]/q[3],q[2]/q[3],0xffffffff,0,0,1});
+    }
+    if(!fully_overwrites_target(coverage,w,h))return {};
+    uint32_t a=(w+factor-1)/factor,b=(h+factor-1)/factor;
+    Frame result=source;result.draws={d};auto& out=result.draws.front();
+    // Reduced preview deliberately uses its own full viewport; coverage
+    // was proved at the real dimensions above. Preserve depth range.
+    if(out.viewport){const auto vp=*out.viewport;out.viewport=Viewport{a*.5f,a*.5f,-float(b)*.5f,b*.5f,vp.zs,vp.zo};}
+    out.scissor=Scissor{0,0,a,b};
+    coverage.draws.front().viewport=out.viewport;coverage.draws.front().scissor=out.scissor;
+    if(!fully_overwrites_target(coverage,a,b))return {};
+    rw=a;rh=b;return result;
 }
 std::optional<uint32_t> NativeTextureViews::constant_color(const std::shared_ptr<const Texture>& src){
     if(!src||src->depth24||src->rgba.empty())return {};
@@ -422,7 +517,7 @@ std::shared_ptr<const Texture> NativeTextureViews::get(const std::shared_ptr<con
     entries_.push_back({src,channels,image});bytes_+=bytes;return image;
 }
 std::shared_ptr<const Texture> NativeTextureViews::bake_point(const std::shared_ptr<const Texture>& src,const FragmentPlan& plan){
-    if(!src||src->depth24||src->rgba.size()>65536||plan.may_discard||plan.fetches.size()!=1)return {};
+    if(!src||src->depth24||src->rgba.size()>65536||plan.may_discard||plan.fetches.size()!=1||plan.possible_color_mask!=plan.color_mask)return {};
     auto same_plan=[](const FragmentPlan& a,const FragmentPlan& b){
         if(a.color!=b.color||a.color_mask!=b.color_mask||a.nodes.size()!=b.nodes.size())return false;
         // Fetch coordinates are not used by the baked evaluation; matching

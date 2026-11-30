@@ -68,12 +68,20 @@ struct FragmentPlan {
     std::vector<Node> nodes;
     std::vector<Fetch> fetches;
     std::array<uint16_t,4> color{};
+    // Per-lane export predicates; guaranteed mask is kept separately for native lowering.
+    std::array<uint16_t,4> written{};
+    uint8_t possible_color_mask=0;
     uint16_t inputs=0;
     uint64_t input_lanes=0;
     uint8_t color_mask=0;
     bool may_discard=false;
     // Scratch is allocated once per draw, and only live slots are written.
-    ShaderVec evaluate(const ShaderBindings&,const ShaderVaryings&,std::vector<float>& scratch,bool* discarded=nullptr)const;
+    ShaderVec evaluate(const ShaderBindings&,const ShaderVaryings&,std::vector<float>& scratch,bool* discarded=nullptr,uint8_t* exported=nullptr)const;
+    // Four independent opaque fragments share one DAG dispatch. Each
+    // resource callback retains its order within a lane. No kills allowed.
+    void evaluate4(const ShaderBindings&,const std::array<ShaderVaryings,4>&,
+                   std::vector<ShaderVec>& scratch,std::array<ShaderVec,4>& colors,
+                   std::array<uint8_t,4>& exported)const;
 };
 // Optional specialization of validated immutable draw inputs. Bounds
 // are conservative absolute maxima over the entire primitive.

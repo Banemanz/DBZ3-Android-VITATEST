@@ -465,6 +465,42 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
             bool stale=false;try{gpu.pump();}catch(const std::invalid_argument&){stale=true;}
             t.expect("freed physical ring backing cannot be consumed",stale);
         }
+        // Startup GPU ABI and ME initialization, independent synthetic packet.
+        {
+            auto gm=std::make_unique<GuestMemory>(512*1024);
+            KernelAbi k(*gm);XexLayout l{};l.stack_size=8192;l.tls_slots=64;k.bootstrap(l);
+            struct Sink:GpuRing::DrawSink{
+                bool ready=false;
+                bool draw(const GpuRing&,const GpuRing::DrawPacket&)override{return false;}
+                bool complete()const noexcept override{return ready;}
+            } sink;
+            auto call=[&](uint16_t id,KernelArgs a){KernelAbi::Result r;
+                if(!k.invoke(id,a,r))throw std::runtime_error("GPU startup fixture import");
+                return r.value;};
+            auto v=call(0xba,{0,4096,4,0,0xffffffff,0}),p=call(0xbe,{v});
+            auto& gpu=k.gpu();sink.ready=true;gpu.set_draw_sink(&sink);
+            t.expect("GPU engines and HSIO require real sink",call(0x1c2,{})==1&&call(0x1c6,{})==1);
+            call(0x1c3,{p,3});call(0x1b6,{p+128,2});
+            t.expect("virtual micro-engine program counter initial value",
+                gm->mm_load<uint32_t>(GpuRing::mmio_base+4*0x44b)==0);
+            gm->store<uint32_t>(v,0xc0014800);gm->store<uint32_t>(v+4,0x1234);gm->store<uint32_t>(v+8,0x5678);
+            t.expect("ME init verifier checks packet framing",
+                call(0x1df,{v,3})==0&&call(0x1df,{v,2})==0xc000000d);
+            sink.ready=false;gpu.submit(3);
+            t.expect("ME init waits for backend and does not consume early",
+                gpu.pump().state==GpuRing::State::blocked&&gpu.read_pointer()==0&&gpu.micro_engine_config().empty());
+            sink.ready=true;
+            t.expect("ME init retains actual payload and acknowledges ring",
+                gpu.pump().state==GpuRing::State::idle&&gpu.micro_engine_config()==std::vector<uint32_t>{0x1234,0x5678}
+                &&gm->load<uint32_t>(v+128)==3);
+            t.expect("virtual 960x544 viewport status",gm->mm_load<uint32_t>(GpuRing::mmio_base+4*0x1961)==((960u<<16)|544));
+            gpu.set_vblank(true);
+            t.expect("vblank status is latched only during display IRQ",gm->mm_load<uint32_t>(GpuRing::mmio_base+4*0x1951)==1);
+            gpu.set_vblank(false);
+            t.expect("vblank status clears after display IRQ",gm->mm_load<uint32_t>(GpuRing::mmio_base+4*0x1951)==0);
+            call(0x1dc,{});
+            t.expect("GPU shutdown clears initialization",!gpu.active()&&gpu.micro_engine_config().empty());
+        }
         // Reservation and per-thread TLS semantics needed by actual imports.
         auto vm_mem=std::make_unique<GuestMemory>(4*p);
         VirtualArena arena(*vm_mem,0x10000,0x50000);
@@ -494,6 +530,11 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
             KernelAbi kernel(*km);
             auto th=kernel.bootstrap(layout);
             PPCContext kc{};kernel.bind(kc);
+#ifdef VITA_RECOMP_REAL_CONTEXT
+            auto expected_csr=kc.fpscr.getcsr();
+            PPCFPSCRRegister::Platform::InitHostExceptions(expected_csr);
+            t.expect("fresh guest context seeds host FP policy",kc.fpscr.csr==expected_csr);
+#endif
             t.expect("PPC r13 PCR and stack binding",kc.r13.u64==th.pcr&&kc.r1.u64==th.stack.sp&&!(kc.r1.u64&15));
             t.expect("PCR and KTHREAD guest pointers",km->load<uint32_t>(th.pcr)==th.tls&&
                 km->load<uint32_t>(th.pcr+0x100)==th.kthread&&km->load<uint32_t>(th.kthread+0x68)==th.dynamic_tls&&
@@ -585,6 +626,27 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
             t.expect("NtFreeVirtualMemory decommit",call(0xdc,bp,sp,0x4000)==0&&km->committed_bytes()==before);
             km->store<uint32_t>(sp,0);
             t.expect("NtFreeVirtualMemory release",call(0xdc,bp,sp,0x8000)==0&&km->load<uint32_t>(sp)==65536);
+            km->store<uint32_t>(bp,0);km->store<uint32_t>(sp,1024*1024);
+            t.expect("CRT heap large-page reserve",call(0xcc,bp,sp,0x60002000,4)==0&&
+                km->load<uint32_t>(bp)>=0x40000000&&km->load<uint32_t>(bp)<0x60000000&&
+                km->load<uint32_t>(sp)==1024*1024&&km->committed_bytes()==before);
+            auto heap=km->load<uint32_t>(bp);
+            km->store<uint32_t>(sp,4096);
+            t.expect("CRT heap large-page commit",call(0xcc,bp,sp,0x60001000,4)==0&&
+                km->load<uint32_t>(sp)==65536&&km->committed_bytes()==before+65536&&km->load<uint32_t>(heap+65532)==0);
+            km->store<uint32_t>(heap+32768,0xdeadbeef);
+            km->store<uint32_t>(bp,heap+32768);km->store<uint32_t>(sp,4);
+            t.expect("fixed heap commit follows address page size and preserves contents",call(0xcc,bp,sp,0x1000,4)==0&&
+                km->load<uint32_t>(bp)==heap&&km->load<uint32_t>(sp)==65536&&km->load<uint32_t>(heap+32768)==0xdeadbeef);
+            t.expect("large heap extent query",call(0xee,heap+32768,scratch+64,0)==0&&
+                km->load<uint32_t>(scratch+64)==heap&&km->load<uint32_t>(scratch+76)==65536&&
+                km->load<uint32_t>(scratch+80)==0x1000&&call(0xc5,heap)==1024*1024);
+            km->store<uint32_t>(bp,heap+32768);km->store<uint32_t>(sp,4);
+            t.expect("large heap partial decommit rounds full page",call(0xdc,bp,sp,0x4000)==0&&
+                km->load<uint32_t>(bp)==heap&&km->load<uint32_t>(sp)==65536&&km->committed_bytes()==before);
+            km->store<uint32_t>(sp,0);
+            t.expect("release CRT heap reservation",call(0xdc,bp,sp,0x8000)==0&&
+                km->load<uint32_t>(sp)==1024*1024&&km->committed_bytes()==before);
             uint32_t pa=call(0xba,0,p,4,0,0xffffffff,0);
             uint32_t phys=call(0xbe,pa);
             t.expect("MmAllocatePhysicalMemoryEx physical translation",pa>=0xe0000000&&phys==pa-0xe0000000+4096&&call(0xc5,pa)==p);
@@ -672,6 +734,12 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
             t.expect("XAM packet stable when unchanged",xam(0x191,{0,1,input})&&km->load<uint32_t>(input)==packet);
             gp.buttons=0x2000;
             t.expect("XAM packet changes on input",xam(0x191,{0,1,input})&&km->load<uint32_t>(input)==packet+1);
+            km->store<uint32_t>(scratch+0x990,0xaabbccdd);
+            t.expect("Winsock offline startup negotiates BE 2.0 and preserves vendor field",
+                kernel.invoke_xam(1,{1,2,scratch+0x800},xr)&&xr.value==0&&km->load<uint16_t>(scratch+0x800)==2&&
+                km->load<uint16_t>(scratch+0x802)==0x202&&km->load<uint32_t>(scratch+0x990)==0xaabbccdd);
+            t.expect("Winsock offline cleanup balances startup",
+                kernel.invoke_xam(2,{1},xr)&&xr.value==0&&kernel.invoke_xam(2,{1},xr)&&xr.value==10093);
             t.expect("no implicit live account",kernel.invoke_xam(0x210,{0},xr)&&xr.value==0);
             kernel.platform().offline_profile(0x1000000000001234ull,"LocalPlayer");
             t.expect("local offline profile serialized",kernel.invoke_xam(0x227,{0,0,scratch+880},xr)&&xr.value==0&&

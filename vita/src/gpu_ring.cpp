@@ -1,6 +1,7 @@
 #include "vita_recomp/gpu_ring.hpp"
 #include <algorithm>
 #include <stdexcept>
+#include <cstdio>
 
 namespace vita_recomp {
 namespace {
@@ -43,7 +44,7 @@ std::array<uint32_t,64> GpuRing::swap_commands(std::array<uint32_t,6> f,uint32_t
 void GpuRing::shutdown(){
     if(pending()||(sink_&&!sink_->complete()))throw std::runtime_error("GPU shutdown with pending work");
     if(installed_){memory_.set_mmio({});installed_=false;}
-    regs_.reset();indirect_.clear();shaders_={};shader_cache_={};
+    vblank_=false;regs_.reset();indirect_.clear();me_init_.clear();shaders_={};shader_cache_={};
     address_=capacity_=read_=write_=writeback_=frequency_=since_writeback_=0;
 }
 void GpuRing::initialize(uint32_t physical,uint32_t log2){
@@ -53,9 +54,15 @@ void GpuRing::initialize(uint32_t physical,uint32_t log2){
     if(pending()||(sink_&&!sink_->complete()))throw std::runtime_error("GPU ring reinitialize with pending work");
     auto regs=std::make_unique<Registers>();
     auto init=[&](uint32_t i,uint32_t v){regs->value[i]=v;regs->valid[i]=true;};
+    // The host CP does not execute Xenos microcode, so its hardware PC is zero.
+    init(0x044b,0);
+    // Virtual power-management registers are shadow-only: RMWs never alter
+    // Vita clocks. The native backend does not expose Xenos power state.
+    init(0x2293,0); // visibility query reset (disabled)
+    init(0x0080,0);init(0x0081,0);init(0x0082,0);init(0x0086,0);
     init(reg_base,physical);init(reg_control,log2);init(reg_read,0);init(reg_write,0);init(reg_readback,0);
     regs_=std::move(regs);address_=address;capacity_=bytes/4;read_=write_=writeback_=frequency_=since_writeback_=0;
-    indirect_.clear();shaders_={};shader_cache_={};
+    indirect_.clear();me_init_.clear();shaders_={};shader_cache_={};
 }
 void GpuRing::enable_writeback(uint32_t physical,uint32_t block){
     if(!active()||block<2||block>19)throw std::invalid_argument("GPU read pointer writeback");
@@ -81,7 +88,12 @@ bool GpuRing::valid_shadow(uint32_t i){
 }
 void GpuRing::store_register(uint32_t i,uint32_t v){regs_->value[i]=v;regs_->valid[i]=true;}
 bool GpuRing::read_register(uint32_t i,uint32_t& v)const{
-    if(!active()||i>=register_count||!regs_->valid[i])return false;
+    if(!active()||i>=register_count)return false;
+    // Vblank status is asserted during the serialized 60 Hz guest ISR,
+    // not permanently high. Native scanout dimensions define the viewport.
+    if(i==0x1951){v=vblank_?1:0;return true;}
+    if(i==0x1961){v=(960u<<16)|544;return true;}
+    if(!regs_->valid[i])return false;
     v=regs_->value[i];return true;
 }
 bool GpuRing::write_register(uint32_t i,uint32_t v){
@@ -192,6 +204,15 @@ void GpuRing::writeback(bool force){
         since_writeback_=0;
     }
 }
+std::string GpuRing::pending_packet()const{
+    if(!pending())return "none";
+    std::string info;char buf[32];
+    const auto n=std::min(available(),9u);
+    for(uint32_t i=0;i<n;++i){
+        std::snprintf(buf,sizeof(buf),"%s%08x",i?" ":"",unsigned(word(i)));info+=buf;
+    }
+    return info;
+}
 GpuRing::Progress GpuRing::pump(uint32_t budget){
     if(!active())return {State::idle,0,0};
     if(!budget||budget>262144)throw std::invalid_argument("GPU pump budget");
@@ -227,6 +248,20 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
             if(header&1)return unsupported();
             uint32_t op=(header>>8)&0x7f;
             if(op==0x10){ /* documented NOP payload */ }
+            else if(op==0x3b){ // INVALIDATE_STATE: no hardware state pointers.
+                // A draw snapshots register and shader state, while texture
+                // cache hits revalidate guest contents. Retire queued work
+                // before acknowledging the guest's invalidation barrier.
+                if(count!=1||!sink_)return unsupported();
+                if(!sink_->synchronize()){writeback(false);return {State::blocked,consumed,header};}
+            }
+            else if(op==0x48){ // ME_INIT: retain virtual CP configuration.
+                if(count>63||!sink_)return unsupported();
+                if(!sink_->synchronize()){writeback(false);return {State::blocked,consumed,header};}
+                std::vector<uint32_t> init(count);
+                for(uint32_t i=0;i<count;++i)init[i]=word(i+1);
+                me_init_=std::move(init);
+            }
             else if(op==0x3f||op==0x37){
                 if(count!=2||indirect_.size()>=8)return unsupported();
                 uint32_t p=word(1),n=word(2);
@@ -354,7 +389,7 @@ bool GpuRing::mm_write(void* p,uint32_t addr,unsigned size,uint64_t value){
     auto reg=(addr-mmio_base)/4;
     if(!ring.write_register(reg,uint32_t(value)))return false;
     if(reg==reg_write){
-        auto r=ring.pump();if(r.state==State::unsupported)throw std::runtime_error("unsupported GPU packet "+std::to_string(r.header));
+        auto r=ring.pump();if(r.state==State::unsupported)throw std::runtime_error("unsupported GPU packet "+ring.pending_packet());
     }
     return true;
 }

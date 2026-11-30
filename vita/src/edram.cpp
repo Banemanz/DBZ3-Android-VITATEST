@@ -110,6 +110,15 @@ bool EdramBridge::draw(const GpuRing& r,const GpuRing::DrawPacket& packet){
         auto mode=need(r,0x2208);
         if(mode==6)return resolve(r,packet);
         if(mode!=4)return false;
+        // GPU warm-up commonly issues point draws with all color, depth
+        // and stencil writes masked. With no occlusion query or memory
+        // export, these have no observable raster effects. Prove both
+        // shaders memory-export-free before eliding, never skip visible draws.
+        uint32_t mask=0,z=0,query=0;
+        if(r.read_register(0x2104,mask)&&!mask&&r.read_register(0x2200,z)&&!z&&
+           r.read_register(0x2293,query)&&!query&&
+           shader_no_memory_export(r.shader(0))&&shader_no_memory_export(r.shader(1)))
+            return true;
         auto spec=target(r);
         auto entry=find(spec);
         if(!entry){

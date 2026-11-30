@@ -43,7 +43,7 @@ void KernelModule::load(const XexLayout& layout,const std::string& name){
         std::vector<VariableImport> v{{"xboxkrnl.exe",0x193,module+0x100},
              {"xboxkrnl.exe",0x1ae,module+0x200},{"xboxkrnl.exe",0x156,module+0x110},
              {"xboxkrnl.exe",0x1b,module+0x140},{"xboxkrnl.exe",0xe,module+0x160},
-             {"xboxkrnl.exe",0x17,module+0x180},{"xboxkrnl.exe",0x59,module+0x104},
+             {"xboxkrnl.exe",0x17,module+0x180},{"xboxkrnl.exe",0x59,module+0x104},{"xboxkrnl.exe",0x266,module+0x108},
              {"xboxkrnl.exe",0x1be,module+0x1a0},{"xboxkrnl.exe",0x1bf,module+0x1a4},
              {"xboxkrnl.exe",0x1c1,module+0x1b0},
              {"xboxkrnl.exe",0xad,module+0x500},{"xboxkrnl.exe",0x1c0,module+0x518}};
@@ -51,7 +51,7 @@ void KernelModule::load(const XexLayout& layout,const std::string& name){
         memory_.store<uint32_t>(module+0x140+0x18,0x54687264); // Thrd
         memory_.store<uint32_t>(module+0x160+0x18,0x45766e74); // Evnt
         memory_.store<uint32_t>(module+0x180+0x18,0x53656d61); // Sema
-        // Debug monitor pointer is null because none is attached. The two
+        // Debug and certification monitor pointers are null because neither is attached. The two
         // video globals are writable pointer slots, initially no D3D devices.
         uint32_t lock=module+0x1b0;
         memory_.store<uint8_t>(lock,1);memory_.store<uint8_t>(lock+1,40);

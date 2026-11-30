@@ -8,14 +8,14 @@ namespace {
 constexpr uint32_t page=GuestMemory::page_size, granularity=65536;
 uint64_t align_up(uint64_t n,uint32_t a){return (n+a-1)&~uint64_t(a-1);}
 }
-VirtualArena::VirtualArena(GuestMemory& m,uint32_t start,uint32_t end)
-    :memory_(m),begin_(start),end_(end){
-    if(!start||end<=start||start%granularity||end%granularity||
+VirtualArena::VirtualArena(GuestMemory& m,uint32_t start,uint32_t end,uint32_t unit)
+    :memory_(m),begin_(start),end_(end),unit_(unit){
+    if((unit!=page&&unit!=granularity)||!start||end<=start||start%granularity||end%granularity||
        (start<GuestMemory::mmio_end&&end>GuestMemory::mmio_begin))
         throw std::invalid_argument("invalid guest virtual arena");
 }
 VirtualArena::Areas::const_iterator VirtualArena::containing(uint32_t addr,uint32_t bytes)const {
-    if(!bytes||addr%page||bytes%page||addr<begin_||uint64_t(addr)+bytes>end_)return areas_.end();
+    if(!bytes||addr%unit_||bytes%unit_||addr<begin_||uint64_t(addr)+bytes>end_)return areas_.end();
     auto it=areas_.upper_bound(addr);
     if(it==areas_.begin())return areas_.end();
     --it;
@@ -27,11 +27,11 @@ VirtualArena::Areas::iterator VirtualArena::containing(uint32_t a,uint32_t bytes
     return it==areas_.end()?areas_.end():areas_.find(it->first);
 }
 uint32_t VirtualArena::reserve(uint32_t bytes,uint32_t fixed,bool top_down,uint32_t protection){
-    uint64_t length=align_up(bytes,granularity);
+    uint64_t length=align_up(bytes,fixed?unit_:granularity);
     if(!bytes||length>uint64_t(end_)-begin_)return 0;
     uint64_t chosen=0;
     if(fixed){
-        if(fixed%granularity||fixed<begin_||uint64_t(fixed)+length>end_)return 0;
+        if(fixed%unit_||fixed<begin_||uint64_t(fixed)+length>end_)return 0;
         auto next=areas_.lower_bound(fixed);
         if(next!=areas_.end()&&uint64_t(fixed)+length>next->first)return 0;
         if(next!=areas_.begin()){
@@ -43,15 +43,15 @@ uint32_t VirtualArena::reserve(uint32_t bytes,uint32_t fixed,bool top_down,uint3
         uint64_t end=end_;
         for(auto it=areas_.rbegin();it!=areas_.rend();++it){
             uint64_t after=uint64_t(it->first)+it->second.pages.size()*page;
-            if(end>=after+length){chosen=end-length;break;}
+            if(end>=length){auto candidate=(end-length)&~uint64_t(granularity-1);if(candidate>=after){chosen=candidate;break;}}
             end=it->first;
         }
-        if(!chosen&&end>=begin_+length)chosen=end-length;
+        if(!chosen&&end>=begin_+length)chosen=(end-length)&~uint64_t(granularity-1);
     }else{
         uint64_t begin=begin_;
         for(const auto& a:areas_){
             if(begin+length<=a.first){chosen=begin;break;}
-            begin=uint64_t(a.first)+a.second.pages.size()*page;
+            begin=align_up(uint64_t(a.first)+a.second.pages.size()*page,granularity);
         }
         if(!chosen&&begin+length<=end_)chosen=begin;
     }
@@ -111,8 +111,8 @@ bool VirtualArena::release(uint32_t base){
     areas_.erase(it);return true;
 }
 bool VirtualArena::query(uint32_t addr,Query& result)const {
-    uint32_t aligned=addr&~(page-1);
-    auto it=containing(aligned,page);
+    uint32_t aligned=addr&~(unit_-1);
+    auto it=containing(aligned,unit_);
     if(it==areas_.end())return false;
     const auto& states=it->second.pages;
     size_t start=(aligned-it->first)/page,end=start+1;
@@ -123,7 +123,7 @@ bool VirtualArena::query(uint32_t addr,Query& result)const {
     return true;
 }
 uint32_t VirtualArena::allocation_size(uint32_t a)const {
-    auto it=containing(a&~(page-1),page);
+    auto it=containing(a&~(unit_-1),unit_);
     return it==areas_.end()?0:uint32_t(it->second.pages.size()*page);
 }
 uint32_t PhysicalArena::allocate(uint32_t bytes,uint32_t protect,uint32_t min,uint32_t max,uint32_t alignment){

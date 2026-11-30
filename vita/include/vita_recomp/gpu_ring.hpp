@@ -34,6 +34,7 @@ public:
     // Enqueue an ordered guest IRQ; never call into generated code under
     // the scheduler's pump lock. False means the consumer is backpressured.
     void set_interrupt_sink(std::function<bool(uint32_t)> sink){irq_=std::move(sink);}
+    const std::vector<uint32_t>& micro_engine_config()const noexcept{return me_init_;}
     Shader shader(unsigned stage)const{return stage<2?shaders_[stage]:Shader{};}
     const uint8_t* physical_read(uint32_t address,uint32_t bytes)const;
     // Guarded write span: rejects overlap with command and writeback memory.
@@ -50,11 +51,13 @@ public:
                                          uint32_t format,uint32_t colorspace,uint32_t w,uint32_t h)const;
     bool has_sink()const noexcept{return sink_!=nullptr;}
     uint64_t presented_frames()const noexcept{return presented_frames_;}
+    void set_vblank(bool active)noexcept{vblank_=active;}
     void shutdown();
     void initialize(uint32_t physical,uint32_t size_log2);
     void enable_writeback(uint32_t physical,uint32_t block_log2);
     void submit(uint32_t wptr);
     Progress pump(uint32_t budget=32768);
+    std::string pending_packet()const;
     bool active()const noexcept{return bool(regs_);}
     bool pending()const noexcept{return active()&&(read_!=write_||!indirect_.empty());}
     uint32_t read_pointer()const noexcept{return read_;}
@@ -69,12 +72,13 @@ private:
     GuestMemory& memory_;PhysicalArena& physical_;
     std::unique_ptr<Registers> regs_;
     std::vector<Stream> indirect_;
+    std::vector<uint32_t> me_init_;
     std::array<Shader,2> shaders_{};
     std::array<std::vector<Shader>,2> shader_cache_{};
     DrawSink* sink_=nullptr;
     std::function<bool(uint32_t)> irq_;
     uint32_t address_=0,capacity_=0,read_=0,write_=0,writeback_=0,frequency_=0,since_writeback_=0;
-    bool installed_=false;
+    bool installed_=false,vblank_=false;
     uint64_t presented_frames_=0;
     uint32_t mapped(uint32_t p,uint32_t bytes,bool writable)const;
     uint32_t available()const;

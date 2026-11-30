@@ -141,6 +141,10 @@ int main(int argc,char** argv){
         auto thread=kernel.bootstrap(meta);kernel.load_module(meta,"fixture.xex");
         auto h=kernel.module().module_handle(0),p=gm.load<uint32_t>(h+0x58);
         check(h&&gm.load<uint32_t>(h+0x1c)==meta.image.base&&gm.load<uint32_t>(h+0x3c)==meta.image.entry,"guest loader module descriptor");
+        auto cert=std::find_if(kernel.module().variables().begin(),kernel.module().variables().end(),
+            [](const VariableImport& v){return v.ordinal==0x266&&v.library=="xboxkrnl.exe";});
+        check(cert!=kernel.module().variables().end()&&gm.load<uint32_t>(cert->guest_address)==0,
+            "certification monitor variable is readable null when unattached");
         check(kernel.module().header_field(p,0x30000)==0x40&&kernel.module().privilege(6)==1&&kernel.module().privilege(7)==0,"original XEX header scalar and privilege");
         check(gm.load<uint32_t>(kernel.module().header_field(p,0x50001))==123,"XEX immediate pointer field");
         rejects([&]{gm.store<uint32_t>(p,0);},"guest header remains read-only");
@@ -529,6 +533,12 @@ int main(int argc,char** argv){
         rejects([&]{validate_draw(bad);},"tint cannot attach to unrelated shader");
         auto invalid=std::make_shared<const std::vector<uint32_t>>(std::initializer_list<uint32_t>{0,0,0});
         check(!specialize_shader(invalid,invalid),"shader without EXEC_END is not rendered with substitute");
+        auto noexport=std::make_shared<const std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            0x00001001,0x00002000,0,0x000f803e,0,0});
+        auto memexport=std::make_shared<const std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            0x00001001,0x00002000,0,0x000f8021,0,0});
+        check(shader_no_memory_export(noexport)&&!shader_no_memory_export(memexport)&&!shader_no_memory_export(invalid),
+              "masked draw elimination requires proven memory-export-free shaders");
     }
     // Per-draw viewport and exact arbitrary scissors, with native
     // homogeneous geometry lowering compared to the independent raster.

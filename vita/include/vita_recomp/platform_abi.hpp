@@ -23,6 +23,7 @@ private:
     GuestMemory& memory_;
     Provider provider_=nullptr;void* user_=nullptr;
     uint64_t offline_id_=0;std::string offline_name_;uint32_t language_=1;
+    uint32_t winsock_refs_=0;
     GamepadState previous_{};uint32_t packet_=0;bool connected_=false;
     void write_gamepad(uint32_t address,const GamepadState&);
 };

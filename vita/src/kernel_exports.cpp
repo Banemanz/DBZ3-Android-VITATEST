@@ -4,8 +4,10 @@
 #define VITA_KERNEL_IMPORT(ordinal,name) \
 extern "C" void __imp__##name(PPCContext& ctx,uint8_t* token){ \
     auto& exec=vita_recomp::Execution<PPCContext>::from(token); \
-    if(!exec.kernel||!exec.kernel->dispatch(ordinal,ctx)) \
-        throw std::runtime_error("kernel import not initialized: " #name); \
+    if(!exec.kernel)throw std::runtime_error("kernel import not initialized: " #name); \
+    auto ticket=exec.kernel->trace_begin(#name,uint32_t(ctx.lr),{ctx.r3.u32,ctx.r4.u32,ctx.r5.u32,ctx.r6.u32,ctx.r7.u32}); \
+    if(!exec.kernel->dispatch(ordinal,ctx,ordinal==0x1d4?std::optional<double>(ctx.f1.f64):std::nullopt))throw std::runtime_error("kernel import not initialized: " #name); \
+    exec.kernel->trace_end(ticket,ctx.r3.u32); \
 }
 #include "vita_recomp/kernel_imports.def"
 #undef VITA_KERNEL_IMPORT
@@ -22,8 +24,10 @@ vita_recomp::Execution<PPCContext>::Function vita_recomp::kernel_export(uint16_t
 #define VITA_XAM_IMPORT(ordinal,name) \
 extern "C" void __imp__##name(PPCContext& ctx,uint8_t* token){ \
     auto& exec=vita_recomp::Execution<PPCContext>::from(token); \
-    if(!exec.kernel||!exec.kernel->dispatch_xam(ordinal,ctx)) \
-        throw std::runtime_error("XAM import not initialized: " #name); \
+    if(!exec.kernel)throw std::runtime_error("XAM import not initialized: " #name); \
+    auto ticket=exec.kernel->trace_begin(#name,uint32_t(ctx.lr),{ctx.r3.u32,ctx.r4.u32,ctx.r5.u32,ctx.r6.u32,ctx.r7.u32}); \
+    if(!exec.kernel->dispatch_xam(ordinal,ctx))throw std::runtime_error("XAM import not initialized: " #name); \
+    exec.kernel->trace_end(ticket,ctx.r3.u32); \
 }
 #include "vita_recomp/xam_imports.def"
 #undef VITA_XAM_IMPORT

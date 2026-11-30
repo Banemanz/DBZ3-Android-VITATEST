@@ -8,8 +8,8 @@ namespace vita_recomp {
 namespace {
 std::string describe(FaultCode code, uint32_t address, size_t size) {
     char buf[100];
-    std::snprintf(buf, sizeof(buf), "guest fault %u at %#010x (%zu bytes)",
-                  unsigned(code), unsigned(address), size);
+    std::snprintf(buf, sizeof(buf), "guest fault %u at %#010x (%u bytes)",
+                  unsigned(code), unsigned(address), unsigned(size));
     return buf;
 }
 }

@@ -14,14 +14,15 @@
 #include <array>
 #include <deque>
 #include <set>
+#include <cstdio>
 
 namespace vita_recomp {
 // Guest kernel with a serialized cooperative execution scheduler.
 // Native worker stacks retain compiled call frames across blocking imports.
 class KernelAbi {
 public:
-    struct Thread { GuestStack stack{}; uint32_t pcr=0,kthread=0,tls=0,dynamic_tls=0,slots=0,state_size=0,id=0; };
-    explicit KernelAbi(GuestMemory& memory):memory_(memory),arena_(memory,0x10000000,0x60000000),physical_(memory),gpu_(memory,physical_),objects_(memory),pool_(memory),platform_(memory),content_(memory,objects_,platform_),module_(memory),rtl_(memory,pool_),format_(memory),deferred_(memory){}
+    struct Thread { GuestStack stack{}; uint32_t pcr=0,kthread=0,tls=0,dynamic_tls=0,slots=0,state_size=0,id=0,active_cpu=0; };
+    explicit KernelAbi(GuestMemory& memory):memory_(memory),arena_(memory,0x10000000,0x40000000),large_arena_(memory,0x40000000,0x60000000,65536),physical_(memory),gpu_(memory,physical_),objects_(memory),pool_(memory),platform_(memory),content_(memory,objects_,platform_),module_(memory),rtl_(memory,pool_),format_(memory),deferred_(memory){}
     ~KernelAbi(){scheduler_.stop();}
     Thread bootstrap(const XexLayout& layout,uint32_t stack_base=0x70000000,
                      uint32_t state_base=0x6f000000);
@@ -49,6 +50,16 @@ public:
     AudioTransport& audio(){return audio_;}
     GpuRing& gpu(){return gpu_;}
     void checkpoint();
+    // Bounded pre-failure import history. Enabled only during private AOT
+    // bring-up; no per-call disk writes or fabricated success returns.
+    void trace_imports(bool enabled) noexcept {trace_enabled_=enabled;}
+    uint32_t trace_begin(const char* name,uint32_t lr,const std::array<uint32_t,5>& arguments);
+    void trace_end(uint32_t ticket,uint32_t r3) noexcept;
+    void dump_import_trace(FILE*)const noexcept;
+#ifndef __vita__
+    // Private host bring-up may stop before opening any disc-dependent file.
+    void import_observer(std::function<void(const char*)> fn){observer_=std::move(fn);}
+#endif
     // Explicit adapter for any independent generated-code execution.
     void thread_runner(std::function<bool(uint32_t)> lookup,
                        std::function<uint32_t(uint32_t,const std::array<uint32_t,4>&)> run){
@@ -58,6 +69,9 @@ public:
         auto& t=thread();
         if(!t.pcr)throw std::logic_error("guest thread not initialized");
         ctx.r1.u64=t.stack.sp;ctx.r13.u64=t.pcr;
+        // A new guest context must inherit initialized host FP exception
+        // policy on its actual worker thread before any VMX instruction.
+        initialize_fpscr(ctx,0);
     }
     template<class C> void attach(Execution<C>& execution) {
         if(&execution.memory!=&memory_)throw std::logic_error("kernel attached to wrong memory");
@@ -77,7 +91,7 @@ public:
     // false WITHOUT mutating inputs or fabricating a success status.
     static bool supports(uint16_t ordinal) noexcept;
     struct Result { uint32_t value=0; bool writes_r3=true; };
-    bool invoke(uint16_t ordinal,const KernelArgs& args,Result& result,std::optional<uint64_t> wide_r4={});
+    bool invoke(uint16_t ordinal,const KernelArgs& args,Result& result,std::optional<uint64_t> wide_r4={},std::optional<double> f1={});
     bool invoke_xam(uint16_t,const KernelArgs&,KernelObjects::Result&,
                     std::optional<uint64_t> wide_r3={},std::optional<uint64_t> wide_r10={});
     template<class C> bool dispatch_xam(uint16_t ordinal,C& c) {
@@ -92,7 +106,7 @@ public:
         if(r.writes_r3)c.r3.u64=r.value;
         return true;
     }
-    template<class C> bool dispatch(uint16_t ordinal,C& c) {
+    template<class C> bool dispatch(uint16_t ordinal,C& c,std::optional<double> f1={}) {
         if(KernelFormat::supports(ordinal)){
             uint32_t value=format_.invoke(ordinal,{c.r3.u64,c.r4.u64,c.r5.u64,c.r6.u64,c.r7.u64,c.r8.u64,c.r9.u64,c.r10.u64},uint32_t(c.r1.u64));
             c.r3.u64=uint64_t(int64_t(int32_t(value)));
@@ -110,7 +124,7 @@ public:
             if(slot+4>GuestMemory::address_limit)throw Fault(FaultCode::range,uint32_t(slot),4);
             args[8+i]=memory_.load<uint32_t>(uint32_t(slot));
         }
-        if(!invoke(ordinal,args,r,c.r4.u64))return false;
+        if(!invoke(ordinal,args,r,c.r4.u64,f1))return false;
         if(r.value==0xc0&&(ordinal==0x5a||ordinal==0xb0||ordinal==0xaf||ordinal==0xfd||ordinal==0xfe)){
             auto apc=take_apc();
             if(!apc_call_)throw std::runtime_error("no guest APC dispatcher");
@@ -127,8 +141,22 @@ public:
         return true;
     }
 private:
+    template<class C> static auto initialize_fpscr(C& c,int)->decltype(c.fpscr.InitHost(),void()){c.fpscr.InitHost();}
+    template<class C> static void initialize_fpscr(C&,long){}
+    struct ImportRecord {
+        const char* name=nullptr;uint32_t sequence=0,lr=0,thread=0,result=0;
+        std::array<uint32_t,5> arguments{};
+        bool returned=false;
+    };
+    std::array<ImportRecord,32> import_trace_{};
+    uint32_t trace_sequence_=0;
+    bool trace_enabled_=false;
+#ifndef __vita__
+    std::function<void(const char*)> observer_;
+#endif
     GuestMemory& memory_;
-    VirtualArena arena_;
+    VirtualArena arena_,large_arena_;
+    VirtualArena& virtual_arena(uint32_t address)noexcept{return address>=0x40000000?large_arena_:arena_;}
     PhysicalArena physical_;
     GpuRing gpu_;
     KernelObjects objects_;
@@ -141,6 +169,11 @@ private:
     KernelDeferred deferred_;
     AudioTransport audio_;
     bool dpc_worker_=false,video_engines_=false,video_irq_worker_=false;
+    bool video_clock_gating_=true;
+    uint32_t video_identifier_=0,video_system_buffer_=0,video_system_buffer_size_=0;
+    std::array<uint16_t,4> video_scaling_{};
+    std::vector<std::pair<uint32_t,uint32_t>> title_notifications_;
+
     uint32_t video_irq_=0,video_irq_data_=0,video_irq_pending_=0;
     void graphics_interrupt(uint32_t routine,uint32_t data);
     Thread thread_{};

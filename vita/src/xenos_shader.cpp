@@ -52,6 +52,20 @@ bool alu(const Instruction& i,uint32_t& dst,uint32_t& mask,uint32_t& opcode,uint
     return mask&&(!t1||s1<64)&&(!t2||s2<64)&&((i.a>>26)==50);
 }
 }
+bool shader_no_memory_export(const GpuRing::Shader& shader){
+    if(!shader)return false;
+    std::vector<Instruction> ops;
+    if(!instructions(*shader,ops))return false; // also rejects memory allocations/unknown flow
+    for(const auto& i:ops){
+        if(i.fetch)continue;
+        if(i.a&(1u<<15)){
+            // Export writes select vector_dest regardless of scalar opcode.
+            auto dest=i.a&63;
+            if(dest>=32&&dest<=37)return false;
+        }
+    }
+    return true;
+}
 std::optional<NativeShaderPlan> specialize_shader(const GpuRing::Shader& vs,const GpuRing::Shader& ps){
     if(!vs||!ps)return {};
     std::vector<Instruction> vi,pi;

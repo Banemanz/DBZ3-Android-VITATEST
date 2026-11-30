@@ -22,7 +22,7 @@ for p in ("kernel_imports.def","xam_imports.def"):
 missing=sorted(x for x in (undefined-defined) if x.startswith("__imp__"))
 if any(not re.fullmatch(r"__imp__\w+",x) for x in missing): raise SystemExit("invalid import name")
 with open(out,"w") as f:
-    f.write("#include <rex/ppc/context.h>\n#include <stdexcept>\n#include <cstdio>\n")
+    f.write("#include <rex/ppc/context.h>\n#include <stdexcept>\n#include <cstdio>\n#include \"vita_recomp/kernel_abi.hpp\"\n")
     for x in missing:
-        f.write(f'extern "C" void {x}(PPCContext&,uint8_t*) {{ throw std::runtime_error("UNSUPPORTED IMPORT: {x[7:]}"); }}\n')
+        f.write(f'extern "C" void {x}(PPCContext& c,uint8_t* token) {{ auto& e=vita_recomp::Execution<PPCContext>::from(token); if(e.kernel)e.kernel->trace_begin("{x[7:]}",uint32_t(c.lr),{{c.r3.u32,c.r4.u32,c.r5.u32,c.r6.u32,c.r7.u32}}); throw std::runtime_error("UNSUPPORTED IMPORT: {x[7:]}"); }}\n')
 print(f"Local AOT link: {len(objects)} objects, {len(missing)} fail-closed runtime imports")

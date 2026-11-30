@@ -47,12 +47,13 @@ void run_local_aot(const std::string& root,const std::string& destination,render
     bind_xex_variables(layout,imports,kernel.module().variables(),exec->memory,&guards);
     if(log){
         for(const auto& v:guards)std::fprintf(log,"UNIMPLEMENTED VARIABLE %s:%04x guard=%08x\n",v.library.c_str(),v.ordinal,v.guest_address);
-        std::fprintf(log,"AOT ENTRY %08x mappings=%zu guest_backing=%zu stack=%08x\n",
-            layout.image.entry,mappings.size(),exec->memory.committed_bytes(),thread.stack.sp);
+        std::fprintf(log,"AOT ENTRY %08x mappings=%u guest_backing=%u stack=%08x\n",
+            layout.image.entry,unsigned(mappings.size()),unsigned(exec->memory.committed_bytes()),thread.stack.sp);
         std::fflush(log);
     }
-    PPCContext ctx{};kernel.bind(ctx);
-    call_entry(*exec,layout.image,thread.stack,ctx);
+    PPCContext ctx{};kernel.bind(ctx);kernel.trace_imports(log!=nullptr);
+    try{call_entry(*exec,layout.image,thread.stack,ctx);}
+    catch(...){kernel.dump_import_trace(log);throw;}
     if(log){std::fprintf(log,"AOT ENTRY RETURNED %08x\n",uint32_t(ctx.r3.u64));std::fflush(log);}
 }
 }

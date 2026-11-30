@@ -1,5 +1,6 @@
 // Xbox kernel public ABI names and ordinals; independent of any title.
 // Define VITA_KERNEL_IMPORT(ordinal,name) before including.
+VITA_KERNEL_IMPORT(0x028,HalReturnToFirmware)
 VITA_KERNEL_IMPORT(0x066,KeGetCurrentProcessType)
 VITA_KERNEL_IMPORT(0x083,KeQueryPerformanceFrequency)
 VITA_KERNEL_IMPORT(0x084,KeQuerySystemTime)
@@ -131,3 +132,14 @@ VITA_KERNEL_IMPORT(0x1d3,VdSetDisplayMode)
 VITA_KERNEL_IMPORT(0x1dc,VdShutdownEngines)
 VITA_KERNEL_IMPORT(0x25b,VdSwap)
 VITA_KERNEL_IMPORT(0x1d5,VdSetGraphicsInterruptCallback)
+
+VITA_KERNEL_IMPORT(0x015,ExRegisterTitleTerminateNotification)
+VITA_KERNEL_IMPORT(0x1b1,VdCallGraphicsNotificationRoutines)
+VITA_KERNEL_IMPORT(0x1b4,VdEnableDisableClockGating)
+VITA_KERNEL_IMPORT(0x1c6,VdIsHSIOTrainingSucceeded)
+VITA_KERNEL_IMPORT(0x1c7,VdPersistDisplay)
+VITA_KERNEL_IMPORT(0x1d4,VdSetDisplayModeOverride)
+VITA_KERNEL_IMPORT(0x1d9,VdSetSystemCommandBufferGpuIdentifierAddress)
+VITA_KERNEL_IMPORT(0x269,VdRetrainEDRAM)
+VITA_KERNEL_IMPORT(0x26a,VdRetrainEDRAMWorker)
+VITA_KERNEL_IMPORT(0x1df,KiApcNormalRoutineNop)

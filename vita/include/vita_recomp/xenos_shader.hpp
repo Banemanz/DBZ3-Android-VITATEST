@@ -26,5 +26,7 @@ struct NativeShaderPlan {
     std::array<std::array<uint8_t,4>,4> matrix_components{};
     std::array<uint8_t,4> tint_components{0,1,2,3};
 };
+// True only if bounded straight-line control flow proves no memory export.
+bool shader_no_memory_export(const GpuRing::Shader&);
 std::optional<NativeShaderPlan> specialize_shader(const GpuRing::Shader& vertex,const GpuRing::Shader& pixel);
 }

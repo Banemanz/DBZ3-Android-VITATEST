@@ -10,7 +10,8 @@ class VirtualArena {
 public:
     enum class PageState : uint8_t { reserved, read_only, read_write };
     struct Query { uint32_t allocation_base, base, bytes; PageState state; uint32_t allocation_protect; };
-    VirtualArena(GuestMemory& memory,uint32_t begin,uint32_t end);
+    VirtualArena(GuestMemory& memory,uint32_t begin,uint32_t end,uint32_t allocation_page=GuestMemory::page_size);
+    uint32_t page_size()const noexcept{return unit_;}
     VirtualArena(const VirtualArena&)=delete;
     VirtualArena& operator=(const VirtualArena&)=delete;
     uint32_t reserve(uint32_t bytes,uint32_t fixed=0,bool top_down=false,uint32_t protection=4);
@@ -23,7 +24,7 @@ private:
     struct Area { std::vector<PageState> pages; uint32_t protection; };
     using Areas=std::map<uint32_t,Area>;
     GuestMemory& memory_;
-    uint32_t begin_,end_;
+    uint32_t begin_,end_,unit_;
     Areas areas_;
     Areas::iterator containing(uint32_t,uint32_t);
     Areas::const_iterator containing(uint32_t,uint32_t) const;

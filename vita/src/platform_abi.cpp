@@ -64,6 +64,52 @@ void PlatformAbi::write_gamepad(uint32_t p,const GamepadState& g){
 bool PlatformAbi::invoke(uint16_t id,const KernelArgs& a,KernelObjects::Result& r){
     if(!supports(id))return false;
     r={};
+    if(id==1){
+        // Offline Winsock initialization contract only. No sockets or
+        // external networking are enabled by this port. WSADATA 2.0/2.2
+        // uses the Xbox BE layout; old max-sockets fields are obsolete.
+        const auto version=uint16_t(a[1]);
+        if((version&255)!=2||(version>>8)>2){r.value=10092;return true;}
+        if(!a[2]){r.value=10014;return true;}
+        if(winsock_refs_==UINT32_MAX){r.value=10091;return true;}
+        memory_.raw_write(a[2],0x194,4);
+        // Leave vendor_info_ptr untouched, as in the Xbox ABI.
+        std::array<uint8_t,0x190> bytes{};
+        memory_.write(a[2],bytes.data(),bytes.size());
+        memory_.store<uint16_t>(a[2],version);
+        memory_.store<uint16_t>(a[2]+2,0x0202);
+        constexpr char desc[]="Vita offline Winsock compatibility";
+        constexpr char status[]="Offline";
+        memory_.write(a[2]+4,desc,sizeof(desc));
+        memory_.write(a[2]+261,status,sizeof(status));
+        ++winsock_refs_;return true;
+    }
+    if(id==2){
+        if(!winsock_refs_)r.value=10093;
+        else --winsock_refs_;
+        return true;
+    }
+    if(id==0x1f4){
+        // Minimal local XLIVEBASE application service. A logon generation
+        // token is not a signed-in profile or network authentication.
+        if(a[0]!=0xfc){r.value=1168;return true;}
+        switch(a[1]){
+            case 0x58004:
+                if(!a[2]||(a[3]&&a[3]!=4)){r.value=0x80070057;break;}
+                memory_.store<uint32_t>(a[2],1);break; // stable local generation
+            case 0x58046:
+                // Local service initialization accepts an input descriptor;
+                // no sign-in state is changed or online account created.
+                // This message's fourth argument is a descriptor POINTER,
+                // unlike the length used by the logon-ID query.
+                if(!a[2]||!a[3]){r.value=0x80070057;break;}
+                memory_.raw_read(a[2],4,4);memory_.raw_read(a[3],4,4);
+                break;
+            case 0x58007:r.value=0x80151802;break; // no connection
+            default:r.value=0x80004005;break;
+        }
+        return true;
+    }
     if(id==0x210){r.value=a[0]==0&&offline_id_?1:0;return true;}
     if(id==0x20a||id==0x227){
         if(!a[2]||a[0]>=4||(id==0x20a&&a[1]!=1&&a[1]!=2&&a[1]!=3&&a[1]!=4&&a[1]!=7)){r.value=0x80070057;return true;}

@@ -914,3 +914,65 @@ commands, exact toolchain/SDK pins, limitations and milestones.
 - Native private package was rebuilt from all 45 supplied local AOT objects; ELF32 ARM EABI5 hard-float, PPCFuncMappings/PPCImageConfig/run_local_aot present, VPK CRC verified. 45 unresolved import traps remain, including several Vd services. Artifact and generated title code remain local/private: do not add to Git. Public-source build does not link them by default. No ISO or Vita3K/hardware execution available here, so actual title boot is not established.
 - Host runtime 209/209; loader & graphics 257/257; overlay 7/7; ARMv7 math 124,584 cases. New end-to-end PM4 fixture tests swizzled DP4 matrix equivalence, swizzled MAD UV values, swizzled fragment tint; tests all five packed formats across linear/tiled + four endian modes, validates independent clear preservation in reference backend. Host 960x544 shader reference image is synthetic, not title/emulator output.
 - Private test VPK uses TITLE_ID VRTP00001 (same install location as earlier). Copy original ISO to ux0:data/vita-recomp-probe/disc.iso, import with Cross once if not already installed, then Square launches AOT. If stuck or stopped, probe.log last meaningful line and error identify the next real blocker.
+
+## M18 — verified guest startup to first media access
+
+This is a real startup pass, rather than another synthetic GPU snapshot. Preserve the
+original ISO requirement and exact XEX receipt/hash validation. The private ARM
+AOT object set and the supplied executable remain local; do not track generated
+code, game data, private build artifacts, or the private preflight harness.
+
+- Reproduced the early firmware-return path from actual guest CRT heap creation.
+  The guest uses MEM_HEAP | MEM_LARGE_PAGES with reserve and commit in separate
+  requests (0x60002000 / 0x60001000). The kernel now distinguishes 4-KiB and
+  64-KiB virtual arenas, rounds fixed addresses by their page size, and
+  keeps reserved pages separate from committed backing. Query / protect /
+  release / decommit use the owning arena. MEM_NOZERO permits zeroed fresh
+  backing. Firmware return is explicitly nonreturning and reports its routine.
+- Bind the public KeCertMonitorData variable to the local null monitor slot
+  consistent with the pinned runtime. Fix Vita printf size-field rendering.
+  Retain a bounded 32-import history and PM4 failing-packet preview rather
+  than repeatedly writing disk logs on every imported function.
+- Implement title-termination callback registration (retention/removal, no
+  callback invocation on shutdown yet), system command-buffer GPU identifier,
+  graphics notification state, virtual clock/HSIO policy, bounded ME_INIT
+  verification/transport, and native fixed-display override semantics.
+  EdRAM retraining produces no commands on the virtual GPU. The display
+  persistence path remains conditional on actual presentation.
+- Handle real D3D startup's CP_PROG_COUNTER, virtual shadow clock-control
+  registers with RMW, INVALIDATE_STATE synchronization, and vblank/viewport
+  register reads. Vblank status is latched during the serialized 60 Hz guest
+  interrupt, not a permanently asserted bit.
+- Avoid useless masked warm-up rasterization only when color/depth/stencil
+  and visibility-query writes are disabled and straight-line shader
+  control flow proves neither shader exports guest memory. Visible draws
+  are not skipped. Unknown/malformed PM4 and unsupported shader side
+  effects still stop rather than falsely complete.
+- Record valid six-logical-CPU guest affinity as scheduler metadata (no
+  physical-core affinity claims on Vita). Add the offline WSA startup/
+  cleanup contract and minimal XLIVEBASE local service initialization;
+  no online account, authentication, sockets or remote access are provided.
+- Seed host floating-point exception policy when binding every newly
+  created context, including guest worker threads and interrupt callbacks.
+  The host AOT originally trapped executing a VMX floating-point operation
+  because a freshly zeroed x86 MXCSR shadow could unmask exceptions.
+- Local AOT builds explicitly reserve a 192 MiB Vita newlib heap for the
+  160 MiB guest backing budget and runtime metadata, with GXM allocations
+  using separate memblocks. Probe-only builds retain SDK defaults.
+
+**Actual private preflight:** all 45 generated translation units were compiled
+for x86-64 and called through the real kernel/runtime and independent reference
+renderer. The supplied, hash-verified XEX initialized the CRT, D3D engines,
+GPU ring and readback, startup PM4, GPU worker/interrupts, background threads,
+network ABI and local XAM service, then reached its first NtOpenFile. This is
+the intentional host stop before accessing any absent original game assets.
+The final guest backing was approximately 96 MiB. This is not proof of
+native Vita execution, first rendered frame, gameplay, or performance.
+No disc or proprietary assets were included in the host tests or repository.
+
+**Next emulator round:** install the new private VPK over VRTP00001.
+Retain the existing verified install and original disc at
+`ux0:data/vita-recomp-probe/disc.iso`. Press Square to launch. Capture the
+tail of `ux0:data/vita-recomp-probe/probe.log` if it stops; the import trace
+and failing packet operands will help target the next media/render path.
+Native scanout remains 960x544; there is no measured frame rate yet.

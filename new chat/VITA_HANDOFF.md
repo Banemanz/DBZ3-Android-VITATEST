@@ -1380,3 +1380,59 @@ AOT or title data in Git.
 **Private M25 VPK:** 5,373,273 bytes, SHA256
 `b2858c583e12b929f7030468f5cff53684042fd0c7320af858219ce1ea9510ad`.
 Install over VRTP00001 preserving verified media.
+
+## M26 — live clear pair, hardware contract audit and target ownership
+
+User M25 run reaches RB_MODECONTROL=4, rectangle, no VM allocation
+failure, but reports shader specialization. Actual 27-dword VS and
+9-dword PS logs privately reproduce two decoder defects: shader mini
+vfetch is allowed to write r0 after the full vfetch has computed
+vertex address; zero-write arithmetic + scalar RETAIN_PREV can be
+scheduled without an observable result. The decoder tracks r0.x
+liveness and rejects later full fetch if vertex ID overwritten;
+no-op only for safe unwritten operations. The public test uses a
+different authored shader with the same instruction patterns, rather
+than copying the owner's captured pair. Actual pair privately replayed
+with synthetic stream values under the owner's draw state.
+
+Cross-platform differences and changes are in vita/README.md M26.
+Full conversion coverage for the 15 enumerated vertex formats
+(including signed normalized, packed normals, integer 32-bit and
+exponent bias) per pinned ReXGlue ucode.h/xenos.h and translators.
+Batched PM4 draws retire native scenes on geometry/draw/texture capacity
+pressure, retry without guest packet progress until accepted; no
+unbounded scene growth. EDRAM mapping lifetime is now tracked with a
+2048-bit history, safe full-plane overwrite proof, retirement + discard
+of aliased native objects, and immutable resolved textures. Previously
+used but unrepresented bytes must not be read as undefined initial black.
+For the D3D 4x clear followed by a wider/taller 1x binding, carry a
+proven uniform color, depth and stencil (including depth-only uniform
+updates) if the physical sample grid and both bases are identical.
+Partial/nonuniform writes invalidate that proof; arbitrary transfers
+remain fail-closed.
+
+Android ESTADO.md 0041 identifies the XDK clear shader, 0042 documents
+the direct 1x workaround; 0045-0047 identify full-size color/depth
+restores, 512x512 intermediate targets, and multi-tap post effects.
+D3D_MAP.md has confirmed draw, clear, resolve, swap/resource
+entrypoints and D3D device register shadow locations. This is valuable
+for a planned shader-inventory/native GXM path. Merely mapping every
+PM4 opcode cannot translate Xenos programmable shaders or aliasing.
+Remaining work: general alias/format/depth resolve transfers, alpha
+test, actual complex vertex/pixel shader compilation and multiple
+samplers/varyings, GPU-local resolves, scene and resource budget tuning.
+Do not disable the original-disc gate or discard meaningful draws.
+Target 544p native presentation, not a promise of 60 FPS.
+
+Validation: 281/281 runtime checks, 324/324 public loader/graphics
+checks (+17), separate 324/324 private actual-shader replay using
+synthetic vertices. Tooling 11/11, ARMv7 124,584 cases plus rounding
+mode, native backing shim all checks. Native ELF32 ARM hard-float and
+ZIP passed; 45 local AOT objects and 17 unresolved fail-closed imports
+unchanged. No game ISO available in this workspace; no in-game
+presentation or native runtime speed measured. Source branch contains
+only runtime, original fixtures and documentation.
+
+**Private M26 VPK:** 5,378,687 bytes, SHA256
+`9efe6ce48f77e0271def58b37f3b2784b946f0fc878fedef6f9dd185a844b685`.
+Install over VRTP00001; preserve verified disc data.

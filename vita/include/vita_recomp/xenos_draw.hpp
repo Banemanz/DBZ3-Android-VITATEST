@@ -12,6 +12,9 @@ public:
     void begin(uint32_t clear=0xff16101a,uint32_t w=width,uint32_t h=height,bool seed=true);
     bool draw(const GpuRing&,const GpuRing::DrawPacket&) override;
     Frame finish();
+    bool needs_retire()const noexcept{return needs_retire_;}
+    bool can_replace_target() const noexcept{return fully_overwrites_planes(frame_);}
+    void cancel() noexcept{frame_={};frame_bytes_=0;recording_=false;}
     void retire() noexcept {in_flight_=false;}
     bool complete()const noexcept override{return !in_flight_&&frame_.draws.empty();}
     const char* failure_detail()const noexcept override{return error_.c_str();}
@@ -27,7 +30,7 @@ private:
     struct TextureCache {TextureFetch desc;std::vector<uint8_t> bytes;std::shared_ptr<const Texture> texture;bool resolved=false;};
     Frame frame_;
     std::string error_;
-    bool recording_=false,in_flight_=false;
+    bool recording_=false,in_flight_=false,needs_retire_=false;
     uint32_t width_=width,height_=height;
     struct PlanCache {GpuRing::Shader vs,ps;std::optional<NativeShaderPlan> plan;bool depth_only;};
     std::vector<PlanCache> plans_;

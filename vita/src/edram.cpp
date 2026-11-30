@@ -9,6 +9,12 @@ uint32_t need(const GpuRing& r,uint32_t n){
     uint32_t value;if(!r.read_register(n,value))throw std::invalid_argument("missing EDRAM register");return value;
 }
 struct Rect {uint32_t x0,y0,x1,y1;};
+bool same_sample_layout(const TargetSpec& a,const TargetSpec& b){
+    return a.color_base==b.color_base&&a.depth_base==b.depth_base&&
+        (a.pitch<<(a.samples_log2==2))==(b.pitch<<(b.samples_log2==2))&&
+        (a.width<<(a.samples_log2==2))==(b.width<<(b.samples_log2==2))&&
+        (a.height<<(a.samples_log2!=0))==(b.height<<(b.samples_log2!=0));
+}
 uint32_t surface_pitch(const GpuRing& r){
     auto surface=need(r,0x2000);
     // HiZ pitch is an optimization hint, not the color/depth row pitch.
@@ -122,6 +128,22 @@ void ReferenceTargetRenderer::clear_depth(const TargetSpec& t,float depth,uint8_
     }
     throw std::invalid_argument("unknown reference depth target");
 }
+void ReferenceTargetRenderer::discard(const TargetSpec& t){
+    auto it=std::find_if(targets_.begin(),targets_.end(),[&](const auto& e){return e.spec==t;});
+    if(it==targets_.end())throw std::invalid_argument("unknown reference discard");
+    targets_.erase(it);
+}
+bool EdramBridge::tiles_used(const TargetSpec& spec) const{
+    auto count=target_tiles(spec);
+    for(auto base:{spec.color_base,spec.depth_base})
+        for(uint32_t i=0;i<count;++i)if(used_tiles_[base+i])return true;
+    return false;
+}
+void EdramBridge::mark_tiles(const TargetSpec& spec){
+    auto count=target_tiles(spec);
+    for(auto base:{spec.color_base,spec.depth_base})
+        for(uint32_t i=0;i<count;++i)used_tiles_.set(base+i);
+}
 Texture ReferenceTargetRenderer::snapshot(const TargetSpec& t){
     for(const auto& entry:targets_)if(entry.spec==t)return entry.surface.color;
     throw std::invalid_argument("unknown reference target");
@@ -142,7 +164,7 @@ bool EdramBridge::synchronize(){
     // unsupported packet or green-screen substitute.
     try{backend_.submit(entry->spec,frame,entry->initialized);}
     catch(const std::exception& e){throw std::runtime_error(std::string("target submission: ")+e.what());}
-    entry->initialized=true;++submissions_;
+    entry->initialized=true;entry->clear=uniform_plane_clear(frame,entry->clear);++submissions_;
     pending_.retire();pending_.begin(0,entry->spec.width,entry->spec.height,false);
     return true;
 }
@@ -179,16 +201,62 @@ bool EdramBridge::draw(const GpuRing& r,const GpuRing::DrawPacket& packet){
             spec=existing.spec;break;
         }
         auto entry=find(spec);
+        // Xenos binds address ranges, not independent framebuffer objects.
+        // GXM needs explicit objects. For previously used tiles, only
+        // replace the mapping after proving all represented planes are
+        // overwritten; otherwise a real EDRAM ownership transfer is needed.
+        const bool replacement=!entry&&tiles_used(spec);
+        size_t overlaps=0;
         if(!entry){
-            if(targets_.size()>=max_targets)return false;
-            for(const auto& old:targets_)if(targets_overlap(spec,old.spec))return false;
+            for(const auto& old:targets_)if(targets_overlap(spec,old.spec))++overlaps;
+            if(targets_.size()-overlaps>=max_targets){error_="EDRAM native target budget";return false;}
         }
         if(!active_||!(*active_==spec)){
             synchronize();
             pending_.begin(0,spec.width,spec.height,false);active_=spec;
         }
-        if(!pending_.draw(r,packet)){error_=pending_.failure_detail();return false;}
-        if(!entry)targets_.push_back({spec,false});
+        if(!pending_.draw(r,packet)){
+            // The Xbox ring can contain more draws/resources than one
+            // bounded Vita scene. Retry once after retiring the old batch,
+            // without consuming the guest packet or dropping its target.
+            if(!entry||!pending_.needs_retire()||!synchronize()||!pending_.draw(r,packet)){
+                error_=pending_.failure_detail();return false;
+            }
+        }
+        if(!entry){
+            std::optional<PlaneClear> seed;
+            if(replacement&&!pending_.can_replace_target()){
+                // The D3D clear may be followed by a bind of the same
+                // physical sample grid as a larger single-sample target.
+                // Transfer a proven constant color/depth/stencil using
+                // native clears, not per-pixel GPU readback or swizzling.
+                for(const auto& old:targets_)
+                    if(old.clear&&same_sample_layout(old.spec,spec))seed=old.clear;
+                if(!seed){pending_.cancel();active_.reset();error_="EDRAM alias requires preserved planes";return false;}
+            }
+            if(replacement){
+                // Prior work was retired before recording the new mapping.
+                // Immutable captured textures survive through shared storage.
+                for(auto it=targets_.begin();it!=targets_.end();){
+                    if(targets_overlap(spec,it->spec)){
+                        try{backend_.discard(it->spec);}
+                        catch(const std::exception& e){throw std::runtime_error(std::string("target discard: ")+e.what());}
+                        it=targets_.erase(it);
+                    }
+                    else ++it;
+                }
+                ++replacements_;
+            }
+            if(seed){
+                try{
+                    backend_.submit(spec,clear_frame(seed->rgba),false);++submissions_;
+                    if(seed->depth!=1.f||seed->stencil){
+                        backend_.clear_depth(spec,seed->depth,seed->stencil);++submissions_;
+                    }
+                }catch(const std::exception& e){throw std::runtime_error(std::string("target carry: ")+e.what());}
+            }
+            targets_.push_back({spec,bool(seed),seed});mark_tiles(spec);
+        }
         return true;
     }catch(const std::invalid_argument& e){error_=e.what();return false;}
 }
@@ -215,10 +283,8 @@ bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
     }
     if(rect.x1>spec.width||rect.y1>spec.height)throw std::invalid_argument("resolve outside target");
     auto entry=find(spec);
-    if(!entry){
-        for(const auto& old:targets_)if(targets_overlap(spec,old.spec))
-            throw std::invalid_argument("resolve aliases existing EDRAM");
-    }
+    if(!entry&&tiles_used(spec))
+        throw std::invalid_argument("resolve aliases previously used EDRAM");
     const auto flags=control&0x300u;
     uint32_t clear=0;float clear_depth=1.f;uint8_t clear_stencil=0;
     if(flags){
@@ -302,7 +368,8 @@ bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
             if(!entry){
                 backend_.submit(spec,clear_frame((flags&0x100)?clear:0xff000000u),false);++submissions_;
                 if((flags&0x200)&&(clear_depth!=1.f||clear_stencil)){backend_.clear_depth(spec,clear_depth,clear_stencil);++submissions_;}
-                targets_.push_back({spec,true});
+                targets_.push_back({spec,true});mark_tiles(spec);
+                entry=find(spec);
             }else if(flags==0x300&&clear_depth==1.f&&!clear_stencil){backend_.submit(spec,clear_frame(clear),false);++submissions_;}
             else{
                 if(flags&0x100){backend_.submit(spec,clear_frame(clear),true);++submissions_;}
@@ -310,6 +377,8 @@ bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
             }
         }
         catch(const std::exception& e){throw std::runtime_error(std::string("target clear: ")+e.what());}
+        if(flags==0x300)entry->clear=PlaneClear{clear,clear_depth,clear_stencil};
+        else entry->clear.reset();
     }
     return true;
 }

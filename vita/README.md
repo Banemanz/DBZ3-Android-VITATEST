@@ -987,3 +987,64 @@ rather than returning fake black for previously used EDRAM. Shader
 translation remains a subset. D3D-level interception and native shader
 pipeline remain the intended broader performance direction, and
 60 FPS is still unmeasured.
+
+### M26 — Xenos vertex fetch contract, scene budgets, EDRAM ownership
+
+The owner's new log is now a live, small VS/PS capture. The pinned
+Xenos instruction fields and the Android fork's ESTADO.md (0041)
+identify the XDK Clear shader structure: position and color from
+a 28-byte interleaved stream, position export and color export.
+The full vfetch writes position to r1; the mini vfetch writes color
+to r0, overwriting the original vertex index *after* address creation.
+A scheduled ALU slot with neither write mask set is inert for safe
+vector arithmetic and scalar RETAIN_PREV. The M25 specialization
+incorrectly rejected those two cases. A local-only replay using the
+owner's captured pair with independently generated vertex data passes
+the reference rectangle, stencil, resolve and binding tests. Raw
+captured microcode stays out of git.
+
+This is a contract audit, not a new PM4 opcode bypass. Hardware/backend
+differences driving the implementation:
+
+| Guest Xenos contract | Native Vita/GXM implementation | Outstanding |
+| --- | --- | --- |
+| Full/mini vfetch address reuse, temporary lifetime | Preserve last validated index-derived address; track whether r0.x still contains index; allow r0 destinations and write-free safe ALU scheduling slots | Relative/index expression/predicated fetch, memory exports |
+| 15 vertex formats (pinned Xenos VertexFormat) | Byte-order aware packed 8/10/11/16/32-bit unsigned/signed integer, UNORM, SNORM, alternate signed fraction, f16/f32, exponent adjustment; zero unavailable components and apply literals after conversion | General vertex ISA, arbitrary W/multiple varyings and native GPU-side geometry translation |
+| 2048 addressable EDRAM tiles, real aliasing across targets | Historical tile ledger, retire before replacing, prove full color/depth/stencil coverage; preserve resolved immutable textures even when native target is freed | General byte-for-byte ownership transfers for partially written/overlapping/differently formatted surfaces |
+| 4x Clear then 1x target reinterpretation | Transfer uniform planes via native clear when both views share exactly the same physical sample grid and bases, including separate depth-only clear; a partial or nonuniform update invalidates proof | General transfer of per-sample geometry, mixed color/depth bases, 64bpp/MRT, depth copy |
+| Large ordered ring and heterogeneous draws | Bounded native scenes; retire and retry one accepted draw on capacity pressure without advancing unaccepted guest packet or losing depth/color/stencil | A single oversized draw, asynchronous native command submission and resource upload optimization |
+| Unified programmable guest shaders | Existing bounded expression vertex path + generic GXM color, texture and tinted pixel pipelines | General scalar/vector predicates, kill/alpha test, multiple samplers, texture-dependent postprocessing and full shader translator |
+| Xenos tiled textures and render-to-texture | Existing checked tiled/endian conversions, BC decode, immutable resolved image/native alias cache | More formats/mips/cube, true GPU-local resolves and compressed native textures |
+| 512 MB unified Xbox allocation vs split Vita memory | Existing measured guest arena limits, single-sample native targets and caps on target count, surfaces and batch memory | Real hardware memory and fill-rate profiling; guest virtual heap tuning and further scene/pipeline reduction |
+
+Audit sources: pinned ReXGlue graphics/format/ucode.h,
+graphics/xenos.h (VertexFormat, SignedRepeatingFractionMode),
+pipeline/shader/{interpreter.cpp,spirv_translator_fetch.cpp};
+VitaSDK psp2/gxm.h; Xenia src/xenia/gpu/{ucode.h,xenos.h,
+draw_util.cc,dxbc_shader_translator_fetch.cc}; Android docs
+D3D_MAP.md and ESTADO.md (0041–0047). The latter already identifies
+the 4x clear -> 1x transition and later depth/color restore chain,
+~33 shaders observed in one profiling run, and costly multiread
+postprocessing. Never skip those draws merely because their shaders
+or state are not supported. A dedicated offline shader compiler and
+higher-level GXM path using known D3D draw/resource entrypoints are
+the structural way to address that remaining inventory; the current
+runtime only specializes a subset.
+
+Use single-sample native surfaces at this stage, with 960x544 output.
+The physical sample-grid carry is exact only for proven uniform
+planes under matching sample-space dimensions; do not substitute
+black for stale EDRAM or approximate nonuniform transfers as clears.
+Neither a 60 Hz output nor the game originally being PS2 ensures
+16.67 ms presentation on real Vita hardware. No timing claim until
+there are real frames and hardware measurements.
+
+Validation: 281/281 host runtime checks, 324/324 public loader and
+graphics checks (+17), and separate 324/324 private replay with the
+owner's exact VS/PS pair substituted into the original fixture.
+Tooling 11/11, 124,584 ARMv7 arithmetic cases including rounding
+mode check, native backing shim all passed. Cortex-A9 hard-float
+ELF/ZIP checked; same 45 local AOT objects, same 17 unresolved import
+traps. ISO verification and installation paths unchanged. Game boot
+and native scene execution cannot be verified here without the
+owner's ISO in Vita3K.

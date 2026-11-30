@@ -229,10 +229,8 @@ Pixel sample(const Texture& t,float u,float v,const Draw& d){
     return {f(p.r,q.r,r.r,s.r),f(p.g,q.g,r.g,s.g),f(p.b,q.b,r.b,s.b),f(p.a,q.a,r.a,s.a)};
 }
 }
-bool fully_overwrites_target(const Frame& f) noexcept{
-    if(f.draws.empty())return false;
-    const auto& d=f.draws.front();
-    if(d.count!=6||uint64_t(d.first)+6>f.indices.size()||effective_blend_word(d)!=0x00010001||d.color_mask!=15||
+static bool full_quad(const Frame& f,const Draw& d) noexcept{
+    if(d.count!=6||uint64_t(d.first)+6>f.indices.size()||
        d.cull!=Cull::none||d.depth!=Depth::always||d.stencil_front.test!=Depth::always||d.stencil_back.test!=Depth::always||d.viewport||d.scissor)return false;
     unsigned masks[2]={};
     for(unsigned i=0;i<6;++i){
@@ -248,6 +246,60 @@ bool fully_overwrites_target(const Frame& f) noexcept{
     // Opposite corners of the NDC rectangle must form the shared edge.
     auto shared=masks[0]&masks[1];
     return (masks[0]|masks[1])==15&&(shared==6||shared==9);
+}
+bool fully_overwrites_target(const Frame& f) noexcept{
+    if(f.draws.empty())return false;
+    const auto& d=f.draws.front();
+    return d.color_mask==15&&effective_blend_word(d)==0x00010001&&full_quad(f,d);
+}
+bool fully_overwrites_planes(const Frame& f) noexcept{
+    if(!fully_overwrites_target(f))return false;
+    const auto& d=f.draws.front();
+    auto overwrite=[](const StencilFace& s){
+        return s.write_mask==255&&(s.pass==StencilOp::zero||s.pass==StencilOp::replace);
+    };
+    return d.depth_write&&overwrite(d.stencil_front)&&overwrite(d.stencil_back);
+}
+std::optional<PlaneClear> uniform_plane_clear(const Frame& f,std::optional<PlaneClear> prior) noexcept{
+    PlaneClear value=prior.value_or(PlaneClear{0,0,0});
+    unsigned known=prior?7u:0u;
+    for(const auto& d:f.draws){
+        const bool writes_stencil=d.stencil_front.write_mask||d.stencil_back.write_mask;
+        if(!d.color_mask&&!d.depth_write&&!writes_stencil)continue;
+        if(!full_quad(f,d)){
+            if(d.color_mask)known&=~1u;
+            if(d.depth_write)known&=~2u;
+            if(writes_stencil)known&=~4u;
+            continue;
+        }
+        const auto& v=f.vertices[f.indices[d.first]];
+        auto p=transform(v,d.transform);
+        const float z=p.z/p.w;
+        bool uniform_color=true,uniform_depth=true;
+        for(unsigned i=1;i<6;++i){
+            const auto& v2=f.vertices[f.indices[d.first+i]];auto p2=transform(v2,d.transform);
+            uniform_color&=v2.rgba==v.rgba;uniform_depth&=p2.z/p2.w==z;
+        }
+        if(d.color_mask){
+            if(d.color_mask==15&&effective_blend_word(d)==0x00010001&&d.material==Material::color&&uniform_color){value.rgba=v.rgba;known|=1u;}
+            else known&=~1u;
+        }
+        if(d.depth_write){
+            if(uniform_depth){value.depth=z;known|=2u;}else known&=~2u;
+        }
+        if(writes_stencil){
+            auto replacement=[](const StencilFace& s)->std::optional<uint8_t>{
+                if(s.write_mask!=255)return {};
+                if(s.pass==StencilOp::zero)return uint8_t(0);
+                if(s.pass==StencilOp::replace)return s.reference;
+                return {};
+            };
+            auto a=replacement(d.stencil_front),b=replacement(d.stencil_back);
+            if(a&&b&&a==b){value.stencil=*a;known|=4u;}else known&=~4u;
+        }
+    }
+    if(known!=7u)return {};
+    return value;
 }
 void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32_t h,bool preserve){
     validate(f);if(!bounded_surface(w,h))throw std::invalid_argument("invalid reference target");

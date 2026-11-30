@@ -166,7 +166,9 @@ const std::optional<NativeShaderPlan>& XenosDrawBridge::cached_plan(const GpuRin
     return plans_.back().plan;
 }
 bool XenosDrawBridge::draw(const GpuRing& ring,const GpuRing::DrawPacket& packet){
+    needs_retire_=false;
     error_="primitive/index/batch bounds";
+    auto batch_full=[&]{needs_retire_=!frame_.draws.empty();error_="native draw batch budget";return false;};
     if(!recording_||packet.count<3||packet.count>max_indices||
        (packet.primitive!=4&&packet.primitive!=5&&packet.primitive!=6&&packet.primitive!=8&&packet.primitive!=13)||
        ((packet.primitive==4||packet.primitive==8)&&packet.count%3)||
@@ -228,7 +230,7 @@ bool XenosDrawBridge::draw(const GpuRing& ring,const GpuRing::DrawPacket& packet
                 if(!p.attributes.empty()){
                     for(size_t i=0;i<streams.size();++i){
                         const auto& f=p.attribute_fetches[i];const auto& stream=streams[i];
-                        fetched[i]=read_vertex_fetch_bytes(stream.bytes,stream.fetch,index,f.stride,f.offset,f.format,f.swizzle);
+                        fetched[i]=read_vertex_fetch_bytes(stream.bytes,stream.fetch,index,f.stride,f.offset,f.format,f.swizzle,f.conversion,f.exponent);
                     }
                     for(size_t i=0;i<p.attributes.size();++i){
                         const auto& n=p.attributes[i];
@@ -244,7 +246,7 @@ bool XenosDrawBridge::draw(const GpuRing& ring,const GpuRing::DrawPacket& packet
                     }
                 }
                 if(p.position_expression){for(unsigned c=0;c<4;++c)xyz[c]=values[p.position_outputs[c]];}
-                else xyz=read_vertex_fetch_bytes(pos_bytes,pos,index,p.position.stride,p.position.offset,p.position.format,p.position.swizzle);
+                else xyz=read_vertex_fetch_bytes(pos_bytes,pos,index,p.position.stride,p.position.offset,p.position.format,p.position.swizzle,p.position.conversion,p.position.exponent);
                 if(!p.matrix&&xyz[3]!=1.f)throw std::invalid_argument("unsupported non-unit vertex W");
                 if(screen){
                     // XY/Z are already divided by W. Unit W preserves
@@ -301,7 +303,7 @@ bool XenosDrawBridge::draw(const GpuRing& ring,const GpuRing::DrawPacket& packet
                     if(channel<0||channel>255)return false;
                     fourth.rgba|=uint32_t(channel)<<(8*k);
                 }
-                if(verts.size()>=max_vertices-frame_.vertices.size())return false;
+                if(verts.size()>=max_vertices-frame_.vertices.size())return batch_full();
                 uint32_t id=uint32_t(frame_.vertices.size()+verts.size());verts.push_back(fourth);
                 expanded.insert(expanded.end(),{indices[i+corner],indices[i+a],indices[i+b],indices[i+b],indices[i+a],id});
             }
@@ -311,7 +313,7 @@ bool XenosDrawBridge::draw(const GpuRing& ring,const GpuRing::DrawPacket& packet
                 expanded.insert(expanded.end(),{indices[i],indices[i+1],indices[i+2],indices[i],indices[i+2],indices[i+3]});
         }
         uint32_t index_count=expanded.empty()?(packet.primitive==4?packet.count:3*(packet.count-2)):uint32_t(expanded.size());
-        if(verts.size()>max_vertices-frame_.vertices.size()||index_count>max_indices-frame_.indices.size()||frame_.draws.size()>=max_draws)return false;
+        if(verts.size()>max_vertices-frame_.vertices.size()||index_count>max_indices-frame_.indices.size()||frame_.draws.size()>=max_draws)return batch_full();
         std::shared_ptr<const Texture> tex;bool add_texture=false;size_t bytes=0;
         if(p.textured){
             auto desc=texture_fetch(ring,p.texture_slot);
@@ -322,7 +324,7 @@ bool XenosDrawBridge::draw(const GpuRing& ring,const GpuRing::DrawPacket& packet
             d.texture_slot=uint16_t(it-frame_.textures.begin()+1);
             d.filter=desc.filter;d.address_u=desc.address_u;d.address_v=desc.address_v;
             add_texture=it==frame_.textures.end();bytes=texture_storage(*tex);
-            if(add_texture&&(frame_.textures.size()>=max_frame_textures||frame_bytes_+bytes>max_texture_bytes))return false;
+            if(add_texture&&(frame_.textures.size()>=max_frame_textures||frame_bytes_+bytes>max_texture_bytes))return batch_full();
         }
         d.first=frame_.indices.size();d.count=index_count;
         validate_draw(d);

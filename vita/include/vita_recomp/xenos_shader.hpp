@@ -7,6 +7,8 @@ namespace vita_recomp::render {
 struct FetchOp {
     uint32_t slot=0,stride=0,format=0,swizzle=0;
     int32_t offset=0;
+    uint8_t conversion=0; // signed, integer, alternate signed fraction
+    int8_t exponent=0;
 };
 struct AttributeOp {
     enum Kind:uint8_t {fetch,constant,add,mul,mad,literal,min,max} kind=fetch;

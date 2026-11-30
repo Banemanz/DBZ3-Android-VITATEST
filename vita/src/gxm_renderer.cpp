@@ -517,6 +517,13 @@ public:
         for(const auto& old:targets)if(targets_overlap(spec,old->spec))throw std::invalid_argument("native target alias");
         auto t=std::make_unique<NativeTarget>(spec);t->init();auto ptr=t.get();targets.push_back(std::move(t));return *ptr;
     }
+    void discard(const TargetSpec& spec){
+        auto it=std::find_if(targets.begin(),targets.end(),[&](const auto& p){return p->spec==spec;});
+        if(it==targets.end())throw std::invalid_argument("unknown native discard");
+        // All prior scenes are retired; captured color Blocks are shared
+        // with aliases and remain valid independently of the render target.
+        sceGxmFinish(ctx);targets.erase(it);prune_aliases();
+    }
     void submit(const TargetSpec& spec,const Frame& f,bool preserve){
         prune_aliases();
         auto& t=ensure(spec,preserve);
@@ -593,6 +600,7 @@ GxmBackend::Impl& GxmBackend::ensure(){
 GxmBackend::~GxmBackend()=default;
 void GxmBackend::draw(const Frame& frame){ensure().renderer.draw(frame);}
 void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve){ensure().renderer.submit(spec,frame,preserve);}
+void GxmBackend::discard(const TargetSpec& spec){ensure().renderer.discard(spec);}
 void GxmBackend::clear_depth(const TargetSpec& spec,float value,uint8_t stencil){ensure().renderer.clear_depth(spec,value,stencil);}
 Texture GxmBackend::snapshot(const TargetSpec& spec){return ensure().renderer.snapshot(spec);}
 std::shared_ptr<const Texture> GxmBackend::capture(const TargetSpec& spec){return ensure().renderer.capture(spec);}

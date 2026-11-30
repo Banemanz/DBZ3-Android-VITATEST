@@ -27,7 +27,7 @@ uint32_t word_le(const uint8_t* raw,unsigned endian){
 #endif
 }
 uint32_t format_bytes(uint32_t format){
-    switch(format){case 6:case 7:case 25:case 31:case 36:return 4;case 26:case 32:case 37:return 8;case 57:return 12;case 38:return 16;default:throw std::invalid_argument("unsupported vertex format");}
+    switch(format){case 6:case 7:case 16:case 17:case 25:case 31:case 33:case 36:return 4;case 26:case 32:case 34:case 37:return 8;case 57:return 12;case 35:case 38:return 16;default:throw std::invalid_argument("unsupported vertex format");}
 }
 float half_float(uint16_t h){
     unsigned exp=(h>>10)&31,frac=h&1023;
@@ -51,33 +51,51 @@ VertexFetch vertex_fetch(const GpuRing& ring,unsigned slot){
     return {a&~3u,bytes,b&3};
 }
 std::array<float,4> read_vertex_fetch_bytes(const uint8_t* raw,const VertexFetch& f,uint32_t index,
-                                      uint32_t stride,int32_t offset,uint32_t format,uint32_t swizzle){
+                                      uint32_t stride,int32_t offset,uint32_t format,uint32_t swizzle,uint8_t conversion,int8_t exponent){
     uint32_t bytes=format_bytes(format);
     int64_t start=int64_t(index)*stride+offset;
     if(f.endian>3||start<0||uint64_t(start)+bytes>f.bytes||start%4||uint64_t(f.physical)+start+bytes>0x20000000)
         throw std::invalid_argument("vertex fetch bounds/alignment");
     if(!raw)throw std::invalid_argument("missing vertex backing");
     auto data=raw+start;
-    std::array<float,4> v{0,0,0,1},out{};
-    if(format==6){
-        auto raw=word_le(data,f.endian);
-        for(unsigned i=0;i<4;++i)v[i]=float((raw>>(i*8))&255)/255.f;
-    }else if(format==7){
+    if(conversion>7||exponent < -32||exponent>31)throw std::invalid_argument("vertex fetch conversion");
+    // Unspecified source components are zero; swizzle literals are
+    // applied after exponent adjustment. All packed formats use the
+    // same conversion, including 32-bit normalized and integer inputs.
+    std::array<float,4> v{},out{};
+    auto convert=[&](uint32_t raw,unsigned bits){
+        const uint64_t max=(uint64_t(1)<<bits)-1;
+        uint32_t n=uint32_t(raw&max);
+        if(conversion&1){
+            int64_t signed_value=int64_t(n)-((n&(uint32_t(1)<<(bits-1)))?(int64_t(1)<<bits):0);
+            if(conversion&2)return float(signed_value);
+            if(conversion&4)return (float(signed_value)+.5f)/(float(max)*.5f);
+            return std::max(-1.f,float(signed_value)/float(max>>1));
+        }
+        return (conversion&2)?float(n):float(n)/float(max);
+    };
+    if(format==6||format==7||format==16||format==17){
+        const unsigned widths[][4]={{8,8,8,8},{10,10,10,2},{11,11,10,0},{10,11,11,0}};
         auto w=word_le(data,f.endian);
-        for(unsigned i=0;i<3;++i)v[i]=float((w>>(10*i))&1023)/1023.f;
-        v[3]=float(w>>30)/3.f;
+        const auto& widths_for=widths[format==6?0:format==7?1:format==16?2:3];
+        unsigned shift=0;
+        for(unsigned c=0;c<4&&widths_for[c];++c){v[c]=convert(w>>shift,widths_for[c]);shift+=widths_for[c];}
     }else if(format==25||format==26||format==31||format==32){
         for(unsigned i=0;i<bytes/4;++i){
             auto w=word_le(data+i*4,f.endian);
             for(unsigned j=0;j<2;++j){
                 auto h=uint16_t(w>>(j*16));
-                v[2*i+j]=(format==31||format==32)?half_float(h):float(h)/65535.f;
+                v[2*i+j]=(format==31||format==32)?half_float(h):convert(h,16);
             }
         }
     }else for(unsigned i=0;i<bytes/4;++i){
         uint32_t raw=word_le(data+i*4,f.endian);
-        std::memcpy(&v[i],&raw,4);
-        if(!std::isfinite(v[i]))throw std::invalid_argument("nonfinite vertex fetch");
+        if(format>=33&&format<=35)v[i]=convert(raw,32);
+        else std::memcpy(&v[i],&raw,4);
+    }
+    for(auto& x:v){
+        if(exponent)x=std::ldexp(x,exponent);
+        if(!std::isfinite(x))throw std::invalid_argument("nonfinite vertex fetch");
     }
     for(unsigned i=0;i<4;++i){
         unsigned c=(swizzle>>(3*i))&7;
@@ -88,8 +106,8 @@ std::array<float,4> read_vertex_fetch_bytes(const uint8_t* raw,const VertexFetch
     return out;
 }
 std::array<float,4> read_vertex_fetch(const GpuRing& ring,const VertexFetch& f,uint32_t index,
-                                     uint32_t stride,int32_t offset,uint32_t format,uint32_t swizzle){
-    return read_vertex_fetch_bytes(ring.physical_read(f.physical,f.bytes),f,index,stride,offset,format,swizzle);
+                                     uint32_t stride,int32_t offset,uint32_t format,uint32_t swizzle,uint8_t conversion,int8_t exponent){
+    return read_vertex_fetch_bytes(ring.physical_read(f.physical,f.bytes),f,index,stride,offset,format,swizzle,conversion,exponent);
 }
 TextureFetch texture_fetch(const GpuRing& ring,unsigned slot){
     if(slot>=32)throw std::invalid_argument("texture fetch slot");

@@ -32,7 +32,7 @@ bool decode_fetch(const Instruction& i,FetchOp& f,uint32_t& dst,const std::optio
     // index source. Integer vertex IDs make floor/round equivalent.
     const bool mini=(i.b&(1u<<30))!=0;
     if(!i.fetch||(i.a&31)||(i.a&0x40000u)||!(i.a&(1u<<19))||
-       (i.b&0xbfc00000u)||(i.c>>31))return false;
+       (i.b&0x80c00000u)||(i.c>>31))return false;
     if(mini){
         if(!last)return false;
         f.slot=last->slot;f.stride=last->stride;
@@ -46,8 +46,18 @@ bool decode_fetch(const Instruction& i,FetchOp& f,uint32_t& dst,const std::optio
     f.offset*=4;f.format=(i.b>>16)&63;f.swizzle=i.b&4095;
     dst=(i.a>>12)&63;
     bool floating=f.format==31||f.format==32||f.format==36||f.format==37||f.format==38||f.format==57;
-    if(!floating&&(i.b&0x7000u))return false; // signed/integer conversion not yet supported
-    return f.stride&&dst!=0&&(floating||f.format==6||f.format==7||f.format==25||f.format==26);
+    f.conversion=(i.b>>12)&7;
+    unsigned exp=(i.b>>24)&63;f.exponent=int8_t(int(exp)-(exp&32?64:0));
+    return f.stride&&(floating||f.format==6||f.format==7||f.format==16||f.format==17||
+        f.format==25||f.format==26||(f.format>=33&&f.format<=35));
+}
+// Xenos schedules ALU slots even when neither unit writes. An
+// unwritten MAX/RETAIN_PREV is a scheduling NOP, not an unsupported
+// shader instruction. Do not skip predicate, kill, or address writes.
+bool alu_nop(const Instruction& i){
+    if(i.fetch||(i.a&(1u<<15))||(i.a&0x00ff0000u)||(i.b&0xff000000u))return false;
+    const unsigned scalar=i.a>>26,vector=(i.c>>24)&31;
+    return scalar==50&&vector<=16;
 }
 bool alu(const Instruction& i,uint32_t& dst,uint32_t& mask,uint32_t& opcode,uint32_t& s1,uint32_t& s2,bool& t1,bool& t2,bool& exp){
     if(i.fetch||(i.a&0x03ff40c0u)&~0x00ff4000u||(i.b&0xff000000u))return false;
@@ -96,6 +106,7 @@ std::optional<NativeShaderPlan> specialize_shader(const GpuRing::Shader& vs,cons
     // The native path emits a harmless color under a zero color mask.
     if(depth_only)result={Pixel::uniform,0,0};
     for(auto& i:pi){
+        if(alu_nop(i))continue;
         if(i.fetch){
             if(got_texture||result.kind!=Pixel::undefined||(i.a&31)!=1||(i.a&((1u<<11)|(1u<<18)|(1u<<25)))||
                (i.a>>26)!=4||(i.b&4095)!=identity_swizzle||
@@ -156,11 +167,20 @@ std::optional<NativeShaderPlan> specialize_shader(const GpuRing::Shader& vs,cons
             push({Node::constant,0,0,0,uint8_t(reg),uint8_t(lane(sw,c))});
         return v;
     };
+    // r0.x initially holds the vertex index. A full fetch may read it
+    // and overwrite it; a mini fetch reuses the previously computed
+    // address even if its destination is r0. Never interpret a later
+    // full fetch as vertex ID if that lane has been overwritten.
+    bool vertex_id=true;
     for(auto& i:vi){
+        if(alu_nop(i))continue;
         if(i.fetch){
             FetchOp f;uint32_t dst;
+            const bool mini=(i.b&0x40000000u)!=0;
+            if(!mini&&!vertex_id)return {};
             if(!decode_fetch(i,f,dst,last_full))return {};
-            if(!(i.b&0x40000000u))last_full=f;
+            if(!mini)last_full=f;
+            if(!dst&&(f.swizzle&7)!=7)vertex_id=false;
             uint32_t swizzle=f.swizzle;
             // Keep-swizzle channels consume no newly fetched component.
             for(unsigned c=0;c<4;++c){
@@ -207,6 +227,7 @@ std::optional<NativeShaderPlan> specialize_shader(const GpuRing::Shader& vs,cons
             auto& target=exp?(dst==62?position:attribute):slots[dst];
             for(unsigned c=0;c<4;++c)if((ones|zeros)&(1u<<c))val[c]=literal((ones>>c)&1);
             mask|=zeros;
+            if(!exp&&!dst&&(mask&1))vertex_id=false;
             for(unsigned c=0;c<4;++c)if(mask&(1u<<c)){
                 if(!val[c]||(exp&&target[c]))return {};
                 target[c]=val[c];

@@ -1,11 +1,13 @@
 #pragma once
 #include "xenos_draw.hpp"
+#include <bitset>
 namespace vita_recomp::render {
 // CPU oracle for independent tests, not used for GPU rendering on Vita.
 class ReferenceTargetRenderer final:public TargetRenderer {
 public:
     void submit(const TargetSpec&,const Frame&,bool preserve) override;
     Texture snapshot(const TargetSpec&) override;
+    void discard(const TargetSpec&) override;
     void clear_depth(const TargetSpec&,float,uint8_t stencil=0) override;
     bool present(std::shared_ptr<const Texture> image) override{
         last_presented_=std::move(image);++presents_;return true;
@@ -33,17 +35,24 @@ public:
     size_t submissions()const noexcept{return submissions_;}
     size_t resolves()const noexcept{return resolves_;}
     size_t target_count()const noexcept{return targets_.size();}
+    size_t target_replacements()const noexcept{return replacements_;}
     size_t shader_translations()const noexcept{return pending_.shader_translations();}
     size_t texture_decodes()const noexcept{return pending_.texture_decodes();}
     size_t resolved_texture_hits()const noexcept{return pending_.resolved_texture_hits();}
 private:
-    struct Entry {TargetSpec spec;bool initialized=false;};
+    struct Entry {TargetSpec spec;bool initialized=false;std::optional<PlaneClear> clear{};};
     TargetRenderer& backend_;
     XenosDrawBridge pending_;
     std::vector<Entry> targets_;
     std::optional<TargetSpec> active_;
     std::string error_;
     size_t submissions_=0,resolves_=0,presents_=0;
+    // Keep history even after dropping a mapping. Unrepresented old
+    // tiles are not treated as never-written EDRAM on future binds.
+    std::bitset<2048> used_tiles_;
+    size_t replacements_=0;
+    bool tiles_used(const TargetSpec&) const;
+    void mark_tiles(const TargetSpec&);
     Entry* find(const TargetSpec&);
     bool resolve(const GpuRing&,const GpuRing::DrawPacket&);
 };

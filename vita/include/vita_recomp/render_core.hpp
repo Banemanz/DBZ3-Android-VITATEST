@@ -97,6 +97,7 @@ public:
     virtual Texture snapshot(const TargetSpec&)=0;
     virtual void clear_depth(const TargetSpec&,float,uint8_t=0){throw std::logic_error("backend depth clear unavailable");}
     virtual bool present(std::shared_ptr<const Texture>){return false;}
+    virtual void discard(const TargetSpec&){throw std::logic_error("backend target discard unavailable");}
     // Optional backend association with the immutable captured CPU image.
     // Guest-visible bytes remain authoritative; backends may discard the
     // association and fall back to uploading the CPU image at any time.
@@ -113,6 +114,12 @@ void reference_submit(const Frame&,ReferenceSurface&,uint32_t w,uint32_t h,bool 
 Frame clear_frame(uint32_t rgba);
 // Proof for the leading two triangles: can skip preservation of prior color.
 bool fully_overwrites_target(const Frame&) noexcept;
+// Stronger proof for replacing an aliased logical EDRAM mapping.
+bool fully_overwrites_planes(const Frame&) noexcept;
+struct PlaneClear {uint32_t rgba;float depth;uint8_t stencil;};
+// Track uniform color/depth/stencil through full-plane writes (including
+// separate depth-only clear draws) without copying EDRAM.
+std::optional<PlaneClear> uniform_plane_clear(const Frame&,std::optional<PlaneClear> prior={}) noexcept;
 Frame texture_frame(Texture image);
 Frame texture_frame(std::shared_ptr<const Texture> image);
 uint32_t texture_pitch(uint32_t width);
@@ -138,6 +145,7 @@ public:
     GxmBackend& operator=(const GxmBackend&)=delete;
     void draw(const Frame&);
     void submit(const TargetSpec&,const Frame&,bool preserve) override;
+    void discard(const TargetSpec&) override;
     Texture snapshot(const TargetSpec&) override;
     void clear_depth(const TargetSpec&,float,uint8_t stencil=0) override;
     std::shared_ptr<const Texture> capture(const TargetSpec&) override;

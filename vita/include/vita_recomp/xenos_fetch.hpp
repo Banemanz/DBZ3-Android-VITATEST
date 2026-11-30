@@ -19,7 +19,9 @@ uint32_t xenos_tiled_offset(uint32_t x,uint32_t y,uint32_t pitch_blocks,uint32_t
 uint32_t texture_extent(const TextureFetch&);
 Texture read_texture(const GpuRing&,const TextureFetch&);
 std::array<float,4> read_vertex_fetch_bytes(const uint8_t* data,const VertexFetch&,uint32_t index,
-                                           uint32_t stride,int32_t offset,uint32_t format,uint32_t swizzle);
+                                           uint32_t stride,int32_t offset,uint32_t format,uint32_t swizzle,
+                                           uint8_t conversion=0,int8_t exponent=0);
 std::array<float,4> read_vertex_fetch(const GpuRing&,const VertexFetch&,uint32_t index,
-                                     uint32_t stride,int32_t offset,uint32_t format,uint32_t swizzle);
+                                     uint32_t stride,int32_t offset,uint32_t format,uint32_t swizzle,
+                                           uint8_t conversion=0,int8_t exponent=0);
 }

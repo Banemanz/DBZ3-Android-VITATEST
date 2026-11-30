@@ -567,6 +567,23 @@ int main(int argc,char** argv){
         check(n[0]==1&&n[1]==32768.f/65535.f,"UNORM16x2 exact normalization");
         auto q=read_vertex_fetch_bytes(data.data(),raw,0,4,12,7,0x688);
         check(q[0]==1&&q[1]==0&&q[2]==0&&q[3]==1,"packed 10/10/10/2 lane decoding");
+        // All numerical conversions occur before the Xenos output swizzle.
+        auto signed8=read_vertex_fetch_bytes(data.data(),raw,0,4,8,6,0x688,1);
+        check(signed8[0]==-1.f/127&&signed8[1]==-1.f/127&&signed8[2]==0&&signed8[3]==-1,
+              "SNORM8 negative extrema clamp to -1");
+        auto alternate=read_vertex_fetch_bytes(data.data(),raw,0,4,8,6,0x688,5);
+        check(alternate[0]==-.5f/127.5f&&alternate[2]==.5f/127.5f&&alternate[3]==-1,
+              "alternate signed fraction has no zero representation");
+        auto signed16=read_vertex_fetch_bytes(data.data(),raw,0,4,8,25,0x688,3,-1);
+        check(signed16[0]==-.5f&&signed16[1]==-16384&&signed16[2]==0&&signed16[3]==0,
+              "signed integer 16-bit fetch and exponent bias, missing lanes are zero");
+        auto u32=read_vertex_fetch_bytes(data.data(),raw,0,4,8,33,0xa88,2);
+        check(u32[0]==float(0x8000ffffu)&&u32[1]==0&&u32[3]==1,
+              "UINT32 and literal-one output swizzle");
+        auto p16=read_vertex_fetch_bytes(data.data(),raw,0,4,12,16,0x688,2);
+        auto p17=read_vertex_fetch_bytes(data.data(),raw,0,4,12,17,0x688,2);
+        check(p16[0]==1023&&p16[1]==0&&p16[2]==768&&p17[0]==1023&&p17[1]==0&&p17[2]==1536,
+              "both packed 11/11/10 and 10/11/11 layouts");
         data[0]=0;data[1]=0x7c;
         rejects([&]{(void)read_vertex_fetch_bytes(data.data(),raw,0,4,0,31,0x688);},"nonfinite half is rejected");
         Draw bad=frame.draws[2];bad.tint[1]=-1;
@@ -744,16 +761,16 @@ int main(int argc,char** argv){
         auto bits=[](float f){uint32_t b;std::memcpy(&b,&f,4);return b;};
         // 27 dwords. Full pos fetch, mini color fetch with inherited
         // slot/stride, arithmetic position with explicit literal W,
-        // multiple exports and an unused arithmetic temporary.
+        // multiple exports and an unwritten scheduled arithmetic slot.
         const uint32_t vs[]={
             2u|(6u<<12)|(5u<<16), (1u<<12)|((8u|(1u<<12))<<16), (2u<<28),
             0,0,0,
             (1u<<12)|(1u<<19),0xa88u|(57u<<16)|(1u<<13),7,
-            (2u<<12)|(1u<<19),0x688u|(38u<<16)|(1u<<30),(3u<<8),
+            (1u<<19),0x688u|(38u<<16)|(1u<<30),(3u<<8),
             3u|(7u<<16)|(50u<<26),0,(1u<<16)|(1u<<31),
             62u|(1u<<15)|(15u<<16)|(8u<<20)|(50u<<26),0,(3u<<16)|(3u<<8)|(2u<<24)|(3u<<30),
-            4u|(15u<<16)|(50u<<26),0,(2u<<16)|(2u<<8)|(2u<<24)|(3u<<30),
-            5u|(15u<<16)|(50u<<26),0,(2u<<16)|(2u<<8)|(2u<<24)|(3u<<30),
+            4u|(15u<<16)|(50u<<26),0,(2u<<24)|(3u<<30),
+            5u|(50u<<26),0,(2u<<24)|(3u<<30),
             (1u<<15)|(15u<<16)|(50u<<26),0,(4u<<16)|(4u<<8)|(2u<<24)|(3u<<30)
         };
         const uint32_t ps[]={
@@ -788,7 +805,7 @@ int main(int argc,char** argv){
         rect(1,0,0,.25f);
         check(run()&&bridge.submissions()==1&&backend.snapshot(spec).rgba[0]==0xff0000ff&&
               backend.snapshot(spec).rgba[319+239*320]==0xff0000ff&&bridge.presents()==0,
-              "owner-state predicated screen-space 4x rectangle with mini fetch and stencil replace");
+              "owner-state 4x rectangle, mini fetch overwrites r0, unwritten ALU, stencil replace");
         set(0x2200,0x277);set(0x210d,0x00ffff3b);
         rect(0,1,0,.1f);
         check(run()&&backend.snapshot(spec).rgba[100+120*320]==0xff0000ff,
@@ -819,6 +836,55 @@ int main(int argc,char** argv){
             ppm<<"P6\n"<<img.width<<" "<<img.height<<"\n255\n";
             for(auto c:img.rgba){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}
         }
+        // New surface overlaps both previous planes. Its full draw replaces
+        // contents without transferring tile bytes, but the resolved image
+        // and never-represented old mappings retain their identity rules.
+        auto captured=backend.capture(spec);
+        constexpr TargetSpec alias{8,0x710,320,320,240,2};
+        set(0x2208,4);set(0x2001,8);set(0x2200,0x8777);set(0x210d,0x00ffff12);
+        rect(1,1,0,.3f);
+        check(run()&&bridge.target_count()==1&&bridge.target_replacements()==1&&
+              backend.snapshot(alias).rgba[0]==0xff00ffff&&captured->rgba[0]==0xffff0000&&
+              read_texture(ring,dst).rgba[0]==0xffff0000,
+              "full color/depth/stencil overwrite rebinds aliased tiles and retains immutable resolved pixels");
+        rejects([&]{(void)backend.snapshot(spec);},"discarded native mapping is no longer a live target");
+        // Exceed a native draw batch without changing the target. The
+        // repeated rectangle is deterministic, but the guest cursor
+        // still advances only after the individual draw is accepted.
+        GpuRing::DrawPacket direct{};direct.primitive=8;direct.source=2;direct.count=3;direct.index_bytes=2;
+        // Shrink the scissor to keep software rasterization cheap.
+        set(0x2082,1|(1u<<16));
+        size_t old_submits=bridge.submissions();bool accepted=true;
+        for(unsigned i=0;i<max_draws+1;++i)accepted&=bridge.draw(ring,direct);
+        check(accepted&&bridge.submissions()==old_submits+1&&!bridge.complete()&&bridge.synchronize()&&bridge.complete(),
+              "draw-count budget retires a partial scene and retries exactly once");
+        set(0x2001,0);set(0x2082,0x20002000);set(0x2200,0x277); // no stencil overwrite
+        check(!bridge.draw(ring,direct)&&bridge.complete()&&bridge.target_replacements()==1&&
+              std::string(bridge.failure_detail()).find("preserved planes")!=std::string::npos,
+              "previously used mapping refuses partial or depth-tested alias rebind");
+        set(0x2208,6);set(0x4800,(p+0x2100)|3);set(0x4801,24|2);
+        check(!bridge.draw(ring,direct)&&std::string(bridge.failure_detail()).find("previously used")!=std::string::npos,
+              "stale resolve cannot manufacture never-written black tiles");
+        set(0x2208,4);set(0x2200,0x8777);set(0x4800,(p+0x2000)|3);set(0x4801,0x10000056);
+        check(bridge.draw(ring,direct)&&bridge.synchronize()&&bridge.target_replacements()==2&&
+              backend.snapshot(spec).rgba[0]==0xff00ffff,
+              "discarded mapping can be rebound after a new full-plane overwrite");
+        // Same physical sample grid: 4x 320x240 -> 1x 640x480.
+        // A partial depth/stencil-tested draw must keep the clear from
+        // the earlier mapping. It cannot replace all of EDRAM.
+        constexpr TargetSpec expanded{0,0x710,640,640,480,0};
+        set(0x2000,640);set(0x2082,640|(480u<<16));set(0x2200,0x277);
+        set(0x210d,0x00ffff34); // mismatch the uniform stencil 0x12
+        const auto before=bridge.submissions();
+        check(bridge.draw(ring,direct)&&bridge.synchronize()&&bridge.target_replacements()==3&&
+              bridge.submissions()==before+3&&backend.snapshot(expanded).rgba[639+479*640]==0xff00ffff&&
+              backend.snapshot(expanded).rgba[0]==0xff00ffff,
+              "4x clear transfers constant color, depth and stencil to larger 1x sample-grid binding");
+        // Once geometry changes the clear, preserved sample contents are
+        // unknown. No arbitrary 1x->4x reinterpretation is accepted.
+        set(0x2000,0x05020140);set(0x2082,0x20002000);
+        check(!bridge.draw(ring,direct)&&bridge.complete()&&bridge.target_replacements()==3,
+              "sample-grid reinterpretation with nonuniform/unknown planes fails closed");
     }
     // Persistent EDRAM targets plus actual rectangle resolve packets.
     {
@@ -831,7 +897,23 @@ int main(int argc,char** argv){
         check(targets_overlap(EdramFixture::small_target,TargetSpec{10,100,128,128,96}),
               "cross-target color/depth alias detection");
         auto clear=clear_frame(0xff402010);
-        check(fully_overwrites_target(clear),"full color overwrite proven for unculled opaque quad");
+        check(fully_overwrites_target(clear)&&!fully_overwrites_planes(clear),"full color overwrite is weaker than full-plane overwrite");
+        auto all=clear;all.draws[0].depth_write=true;
+        all.draws[0].stencil_front.write_mask=all.draws[0].stencil_back.write_mask=255;
+        all.draws[0].stencil_front.pass=all.draws[0].stencil_back.pass=StencilOp::replace;
+        check(fully_overwrites_planes(all),"full-plane proof requires independent stencil replace and depth write");
+        auto init=uniform_plane_clear(all);
+        check(init&&init->rgba==0xff402010&&init->depth==1.f&&init->stencil==0,
+              "uniform clear metadata after full plane initialization");
+        auto depth_only=all;
+        depth_only.draws[0].color_mask=0;
+        depth_only.draws[0].stencil_front.write_mask=depth_only.draws[0].stencil_back.write_mask=0;
+        for(auto& v:depth_only.vertices)v.z=.375f;
+        auto updated=uniform_plane_clear(depth_only,init);
+        check(updated&&updated->depth==.375f&&updated->rgba==init->rgba&&updated->stencil==init->stencil,
+              "separate depth-only clear retains proven color and stencil across scenes");
+        all.draws[0].stencil_back.write_mask=0x7f;
+        check(!fully_overwrites_planes(all),"partial stencil mask cannot permit EDRAM ownership replacement");
         auto partial=clear;partial.draws[0].transform[0]=.99f;
         check(!fully_overwrites_target(partial),"partial quad must preserve prior color");
         partial=clear;partial.draws[0].depth=Depth::less;

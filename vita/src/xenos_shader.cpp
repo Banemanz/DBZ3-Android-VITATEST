@@ -44,8 +44,8 @@ bool decode_fetch(const Instruction& i,FetchOp& f,uint32_t& dst){
 }
 bool alu(const Instruction& i,uint32_t& dst,uint32_t& mask,uint32_t& opcode,uint32_t& s1,uint32_t& s2,bool& t1,bool& t2,bool& exp){
     // No scalar writes, clamp, relative addresses, predication, source
-    // modifiers or swizzles; export may write selected components.
-    if(i.fetch||(i.a&0x03ff40c0u)&~0x000f0000u||i.b)return false;
+    // modifiers; relative source swizzles are handled by the caller.
+    if(i.fetch||(i.a&0x03ff40c0u)&~0x000f0000u||(i.b&0xff000000u))return false;
     exp=bool(i.a&(1u<<15));
     dst=i.a&63;mask=(i.a>>16)&15;opcode=(i.c>>24)&31;
     s1=(i.c>>16)&255;s2=(i.c>>8)&255;t1=(i.c>>31)!=0;t2=(i.c&(1u<<30))!=0;
@@ -57,9 +57,12 @@ std::optional<NativeShaderPlan> specialize_shader(const GpuRing::Shader& vs,cons
     std::vector<Instruction> vi,pi;
     if(!instructions(*vs,vi)||!instructions(*ps,pi))return {};
     NativeShaderPlan plan{};
-    // Whole-vector provenance for the supported fragment subset. A MAX
-    // with identical unmodified sources is an alias, including temp copies.
-    struct Pixel{enum Kind{undefined,interpolator,sample,tinted} kind=undefined;uint32_t index=0,constant=0;};
+    auto lane=[](uint32_t swizzle,unsigned c){return (c+(swizzle>>(2*c)))&3;};
+    // Fragment specialization permits constant colors, texture sampling and
+    // uniform multiplication. Keep the sampled vector unmodified; swizzled
+    // constants and interpolator colors can be lowered without a new GXP.
+    struct Pixel{enum Kind{undefined,interpolator,sample,tinted,uniform} kind=undefined;
+        uint32_t index=0,constant=0;std::array<uint8_t,4> components{0,1,2,3};};
     std::array<Pixel,64> pixel{};
     for(unsigned n=0;n<16;++n)pixel[n]={Pixel::interpolator,n,0};
     Pixel result{};bool got_texture=false;
@@ -70,80 +73,136 @@ std::optional<NativeShaderPlan> specialize_shader(const GpuRing::Shader& vs,cons
                ((i.b>>12)&15)!=15||((i.b>>16)&3)<2||((i.b>>18)&7)!=0||(i.b&0xe0e00000u)||
                i.c!=(1u<<14))return {};
             auto coord=pixel[(i.a>>5)&63];
-            if(coord.kind!=Pixel::interpolator)return {};
+            if(coord.kind!=Pixel::interpolator||coord.components[0]!=0||coord.components[1]!=1)return {};
             pixel[(i.a>>12)&63]={Pixel::sample,coord.index,0};
             plan.texture_slot=(i.a>>20)&31;got_texture=true;
         }else{
             uint32_t dst,mask,op,s1,s2;bool t1,t2,exp;
             if(result.kind!=Pixel::undefined||!alu(i,dst,mask,op,s1,s2,t1,t2,exp)||mask!=15)return {};
+            auto sw1=(i.b>>16)&255,sw2=(i.b>>8)&255;
             Pixel val;
-            if(op==2&&t1&&t2&&s1==s2)val=pixel[s1];
-            else if(op==1&&t1!=t2&&pixel[t1?s1:s2].kind==Pixel::sample){
+            if(op==2&&t1==t2&&s1==s2&&sw1==sw2){
+                val=t1?pixel[s1]:Pixel{Pixel::uniform,0,s1};
+                if((val.kind==Pixel::sample||val.kind==Pixel::tinted)&&sw1)return {};
+                auto old=val.components;
+                for(unsigned c=0;c<4;++c)val.components[c]=old[lane(sw1,c)];
+            }else if(op==1&&t1!=t2&&pixel[t1?s1:s2].kind==Pixel::sample&&!(t1?sw1:sw2)){
                 val=pixel[t1?s1:s2];val.kind=Pixel::tinted;val.constant=t1?s2:s1;
+                for(unsigned c=0;c<4;++c)val.components[c]=uint8_t(lane(t1?sw2:sw1,c));
             }else return {};
             if(val.kind==Pixel::undefined)return {};
             if(exp){if(dst)return {};result=val;}else pixel[dst]=val;
         }
     }
-    if(result.kind==Pixel::undefined||got_texture!=(result.kind!=Pixel::interpolator))return {};
+    if(result.kind==Pixel::undefined||got_texture!=(result.kind==Pixel::sample||result.kind==Pixel::tinted))return {};
     uint32_t varying=result.index;
-    plan.textured=got_texture;plan.tinted=result.kind==Pixel::tinted;plan.tint_constant=uint8_t(result.constant);
-    // Component provenance: an immutable fetch result or a DP4 of an
-    // unmodified fetch vector with a single c-register. No numeric work on
-    // the CPU is needed; the final homogeneous transform executes in GXM.
-    struct Value{enum Kind{undefined,fetch,dot} kind=undefined;uint32_t id=0,lane=0;};
-    using Vec=std::array<Value,4>;
+    plan.textured=got_texture;plan.tinted=result.kind==Pixel::tinted;
+    plan.pixel_constant=result.kind==Pixel::uniform;
+    plan.tint_constant=uint8_t(result.constant);plan.tint_components=result.components;
+    // Build a bounded expression DAG for live vertex varyings. Position still
+    // uses the native homogeneous matrix path. All arithmetic is per vertex,
+    // not per fragment, and only reachable expressions are materialized.
+    struct Node{enum Kind{undefined,fetch,constant,add,mul,mad,dot} kind=undefined;
+        uint16_t a=0,b=0,c=0;uint8_t index=0,lane=0;
+        std::array<uint8_t,4> components{};};
+    using Vec=std::array<uint16_t,4>;
+    std::vector<Node> nodes(1);
+    auto push=[&](Node n){nodes.push_back(n);return uint16_t(nodes.size()-1);};
     std::array<Vec,64> slots{};
     std::vector<FetchOp> fetches;
     Vec position{},attribute{};
-    auto full_fetch=[](const Vec& v){
-        for(unsigned c=0;c<4;++c)if(v[c].kind!=Value::fetch||v[c].id!=v[0].id||v[c].lane!=c)return false;
-        return true;
+    auto source=[&](uint32_t reg,bool temp,uint32_t sw){
+        Vec v{};
+        for(unsigned c=0;c<4;++c)v[c]=temp?slots[reg][lane(sw,c)]:
+            push({Node::constant,0,0,0,uint8_t(reg),uint8_t(lane(sw,c))});
+        return v;
     };
     for(auto& i:vi){
         if(i.fetch){
             FetchOp f;uint32_t dst;
             if(!decode_fetch(i,f,dst))return {};
-            auto id=uint32_t(fetches.size());fetches.push_back(f);
-            for(unsigned c=0;c<4;++c)slots[dst][c]={Value::fetch,id,c};
+            auto id=uint8_t(fetches.size());fetches.push_back(f);
+            for(unsigned c=0;c<4;++c)slots[dst][c]=push({Node::fetch,0,0,0,id,uint8_t(c)});
         }else{
             uint32_t dst,mask,op,s1,s2;bool t1,t2,exp;
             if(!alu(i,dst,mask,op,s1,s2,t1,t2,exp))return {};
-            Vec val{};
-            if(op==2&&t1&&t2&&s1==s2)val=slots[s1];
-            else if(op==15&&t1!=t2&&full_fetch(slots[t1?s1:s2])){
-                auto id=slots[t1?s1:s2][0].id;
-                val.fill({Value::dot,id,t1?s2:s1});
+            Vec lhs=source(s1,t1,(i.b>>16)&255),rhs=source(s2,t2,(i.b>>8)&255),val{};
+            if(op==2&&t1==t2&&s1==s2&&((i.b>>8)&255)==((i.b>>16)&255))val=lhs;
+            else if(op==0||op==1||op==11){
+                Vec third{};
+                if(op==11){
+                    bool temp=(i.c&(1u<<29))!=0;unsigned reg=i.c&255;
+                    if(temp&&reg>=64)return {};
+                    third=source(reg,temp,i.b&255);
+                }
+                for(unsigned c=0;c<4;++c)
+                    if(lhs[c]&&rhs[c]&&(op!=11||third[c]))
+                        val[c]=push({op==0?Node::add:op==1?Node::mul:Node::mad,lhs[c],rhs[c],third[c]});
+            }else if(op==15&&t1!=t2){
+                auto& fs=t1?lhs:rhs;auto& cs=t1?rhs:lhs;
+                uint32_t seen=0;Node d;d.kind=Node::dot;
+                for(unsigned c=0;c<4;++c){
+                    const auto& f=nodes[fs[c]];const auto& k=nodes[cs[c]];
+                    if(f.kind!=Node::fetch||k.kind!=Node::constant||
+                       f.index!=nodes[fs[0]].index||k.index!=nodes[cs[0]].index||(seen&(1u<<f.lane)))return {};
+                    seen|=1u<<f.lane;d.components[f.lane]=k.lane;
+                }
+                d.index=nodes[fs[0]].index;d.lane=nodes[cs[0]].index;val.fill(push(d));
             }else return {};
-            if(exp&&dst!=62&&dst!=varying)return {};
+            // Unused interpolators need not be materialized, but their
+            // instructions must still be understood (no ignored side effects).
+            if(exp&&dst!=62&&(plan.pixel_constant||dst!=varying)){
+                if(dst>=16)return {};
+                continue;
+            }
             auto& target=exp?(dst==62?position:attribute):slots[dst];
             for(unsigned c=0;c<4;++c)if(mask&(1u<<c)){
-                if(val[c].kind==Value::undefined||(exp&&target[c].kind!=Value::undefined))return {};
+                if(!val[c]||(exp&&target[c]))return {};
                 target[c]=val[c];
             }
         }
     }
-    if(full_fetch(position))plan.position=fetches[position[0].id];
-    else{
-        for(unsigned c=0;c<4;++c){
-            if(position[c].kind!=Value::dot||position[c].id!=position[0].id)return {};
-            plan.matrix_constants[c]=uint8_t(position[c].lane);
-        }
-        plan.position=fetches[position[0].id];plan.matrix=true;
+    auto pk=nodes[position[0]].kind;auto id=nodes[position[0]].index;
+    if(pk!=Node::fetch&&pk!=Node::dot)return {};
+    plan.position=fetches[id];plan.matrix=pk==Node::dot;
+    uint32_t pos_swizzle=0;
+    for(unsigned c=0;c<4;++c){
+        const auto& n=nodes[position[c]];
+        if(n.kind!=pk||n.index!=id)return {};
+        if(plan.matrix){plan.matrix_constants[c]=n.lane;plan.matrix_components[c]=n.components;}
+        else pos_swizzle|=((plan.position.swizzle>>(3*n.lane))&7)<<(3*c);
     }
-    if(plan.textured){
-        if(attribute[0].kind!=Value::fetch||attribute[1].kind!=Value::fetch||attribute[0].id!=attribute[1].id||
-           attribute[0].lane!=0||attribute[1].lane!=1)return {};
-    }else if(!full_fetch(attribute))return {};
-    plan.varying=fetches[attribute[0].id];
-    // The native position input is xyz with an implicit W of one.
-    if((plan.position.format!=57&&plan.position.format!=38&&plan.position.format!=32&&
-        plan.position.format!=26&&plan.position.format!=7)||plan.position.swizzle!=xyz1)return {};
-    if(plan.textured){
-        auto f=plan.varying.format;
-        if((f!=37&&f!=38&&f!=57&&f!=31&&f!=32&&f!=25&&f!=26&&f!=6&&f!=7)||
-            (plan.varying.swizzle&63)!=8)return {};
-    }else if(plan.varying.format!=6||plan.varying.swizzle!=identity_swizzle)return {};
+    if(!plan.matrix)plan.position.swizzle=pos_swizzle;
+    // GXM's native homogeneous position has implicit W=1.
+    if((plan.position.swizzle>>9)!=5)return {};
+    for(unsigned c=0;c<3;++c)if(((plan.position.swizzle>>(3*c))&7)>5)return {};
+    if(plan.pixel_constant)return plan;
+    unsigned count=plan.textured?2:4;
+    std::vector<bool> live(nodes.size());std::vector<uint16_t> remap(nodes.size());
+    for(unsigned c=0;c<count;++c){
+        auto n=attribute[plan.textured?c:result.components[c]];
+        if(!n)return {};
+        live[n]=true;plan.attribute_outputs[c]=n;
+    }
+    for(size_t i=nodes.size();i-->1;)if(live[i]){
+        const auto& n=nodes[i];
+        if(n.kind==Node::dot||n.kind==Node::undefined)return {};
+        if(n.kind==Node::add||n.kind==Node::mul||n.kind==Node::mad){live[n.a]=live[n.b]=true;if(n.kind==Node::mad)live[n.c]=true;}
+    }
+    std::array<int,128> fetch_map{};fetch_map.fill(-1);
+    for(size_t i=1;i<nodes.size();++i)if(live[i]){
+        const auto& n=nodes[i];AttributeOp a;
+        a.kind=AttributeOp::Kind(n.kind-1);a.index=n.index;a.lane=n.lane;
+        if(n.kind==Node::fetch){
+            auto& f=fetch_map[n.index];
+            if(f<0){f=int(plan.attribute_fetches.size());plan.attribute_fetches.push_back(fetches[n.index]);}
+            a.index=uint8_t(f);
+        }else if(n.kind==Node::add||n.kind==Node::mul||n.kind==Node::mad){
+            a.a=remap[n.a];a.b=remap[n.b];a.c=remap[n.c];
+        }
+        remap[i]=uint16_t(plan.attributes.size());plan.attributes.push_back(a);
+    }
+    for(unsigned c=0;c<count;++c)plan.attribute_outputs[c]=remap[plan.attribute_outputs[c]];
     return plan;
 }
 }

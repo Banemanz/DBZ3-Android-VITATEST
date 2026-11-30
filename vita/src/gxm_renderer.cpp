@@ -3,6 +3,7 @@
 #include "vita_recomp/xenos_draw.hpp"
 #include "vita_recomp/edram.hpp"
 #include <algorithm>
+#include <cmath>
 #include <psp2/gxm.h>
 #include <psp2/display.h>
 #include <psp2/ctrl.h>
@@ -204,7 +205,7 @@ class Renderer {
         }
     }
     static SceGxmTextureAddrMode addr(Address a){
-        switch(a){case Address::repeat:return SCE_GXM_TEXTURE_ADDR_REPEAT;default:return SCE_GXM_TEXTURE_ADDR_CLAMP;}
+        switch(a){case Address::repeat:return SCE_GXM_TEXTURE_ADDR_REPEAT;case Address::mirror:return SCE_GXM_TEXTURE_ADDR_MIRROR;default:return SCE_GXM_TEXTURE_ADDR_CLAMP;}
     }
     static SceGxmDepthFunc depth_func(Depth d){
         constexpr SceGxmDepthFunc modes[]={SCE_GXM_DEPTH_FUNC_NEVER,SCE_GXM_DEPTH_FUNC_LESS,SCE_GXM_DEPTH_FUNC_EQUAL,
@@ -250,7 +251,6 @@ class Renderer {
 public:
     ~Renderer(){
         if(ctx){if(in_scene)sceGxmEndScene(ctx,nullptr,nullptr);sceGxmFinish(ctx);}
-        if(initialized)sceGxmDisplayQueueFinish();
         if(patcher){
             for(auto* p:{&tinted,&tex,&color}){
                 if(p->additive)sceGxmShaderPatcherReleaseFragmentProgram(patcher,p->additive);
@@ -269,7 +269,7 @@ public:
         cache.clear();blocks.clear();
         if(initialized)sceGxmTerminate();
     }
-    void finish_display(){if(initialized)check(sceGxmDisplayQueueFinish(),"drain display queue");}
+    void finish_display(){if(ctx)sceGxmFinish(ctx);}
     void init(){
         SceGxmInitializeParams ip{};ip.displayQueueMaxPendingCount=1;ip.displayQueueCallback=display_callback;
         ip.displayQueueCallbackDataSize=sizeof(DisplayData);ip.parameterBufferSize=4*1024*1024;
@@ -408,12 +408,10 @@ public:
         sceGxmFinish(ctx);
     }
     void flip(){
-        check(sceGxmPadHeartbeat(&colors[back],sync[back]),"display heartbeat");
-        display_status.store(std::numeric_limits<int>::min(),std::memory_order_relaxed);
-        DisplayData data{framebuffers[back],&display_status};
-        check(sceGxmDisplayQueueAddEntry(sync[front],sync[back],&data),"display queue");
-        check(sceGxmDisplayQueueFinish(),"display queue finish");
-        check(display_status.load(std::memory_order_acquire),"display callback");
+        // scene() has already completed via sceGxmFinish. Direct scanout
+        // avoids a second queue drain waiting on an emulated callback thread.
+        // Wait for the display handoff before reusing the former front buffer.
+        present_display(framebuffers[back]);
         front=back;back^=1;
     }
     void draw(const Frame& f){
@@ -443,9 +441,24 @@ public:
             slots[i]=!t.storage[i]?ColorSlot::vacant:t.storage[i].use_count()==1?ColorSlot::reusable:ColorSlot::pinned;
         unsigned next=choose_color_slot(slots,t.current,restore);
         if(slots[next]!=ColorSlot::reusable)t.allocate_color(next);
+        if(!preserve)sceGxmDepthStencilSurfaceSetBackgroundDepth(&t.depth,1.f);
         sceGxmDepthStencilSurfaceSetForceLoadMode(&t.depth,preserve?SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED:SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
         scene(&f,t.rt,&t.color[next],&t.depth,nullptr,spec.width,spec.height,seed,seed&&preserve?&t.image[t.current]:nullptr);
         t.current=next;t.valid=true;
+    }
+    void clear_depth(const TargetSpec& spec,float depth_value){
+        prune_aliases();
+        auto& t=ensure(spec,true);
+        if(!t.valid||!std::isfinite(depth_value)||depth_value<0||depth_value>1)throw std::invalid_argument("invalid depth clear");
+        std::array<ColorSlot,3> slots{};
+        for(unsigned i=0;i<slots.size();++i)
+            slots[i]=!t.storage[i]?ColorSlot::vacant:t.storage[i].use_count()==1?ColorSlot::reusable:ColorSlot::pinned;
+        auto next=choose_color_slot(slots,t.current,true);
+        if(slots[next]!=ColorSlot::reusable)t.allocate_color(next);
+        sceGxmDepthStencilSurfaceSetBackgroundDepth(&t.depth,depth_value);
+        sceGxmDepthStencilSurfaceSetForceLoadMode(&t.depth,SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
+        scene(nullptr,t.rt,&t.color[next],&t.depth,nullptr,spec.width,spec.height,true,&t.image[t.current]);
+        t.current=next;
     }
     Texture snapshot(const TargetSpec& spec){
         auto t=find(spec);
@@ -482,17 +495,22 @@ struct GxmBackend::Impl {
     explicit Impl(void* p):restore(p){if(!p)throw std::invalid_argument("restore framebuffer required");renderer.init();}
     ~Impl(){if(restore){try{renderer.finish_display();present_display(restore);}catch(...){}}}
 };
-GxmBackend::GxmBackend(void* restore):impl_(std::make_unique<Impl>(restore)){}
+GxmBackend::GxmBackend(void* restore):restore_(restore){if(!restore)throw std::invalid_argument("restore framebuffer required");}
+GxmBackend::Impl& GxmBackend::ensure(){
+    if(!impl_)impl_=std::make_unique<Impl>(restore_);
+    return *impl_;
+}
 GxmBackend::~GxmBackend()=default;
-void GxmBackend::draw(const Frame& frame){impl_->renderer.draw(frame);}
-void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve){impl_->renderer.submit(spec,frame,preserve);}
-Texture GxmBackend::snapshot(const TargetSpec& spec){return impl_->renderer.snapshot(spec);}
-std::shared_ptr<const Texture> GxmBackend::capture(const TargetSpec& spec){return impl_->renderer.capture(spec);}
+void GxmBackend::draw(const Frame& frame){ensure().renderer.draw(frame);}
+void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve){ensure().renderer.submit(spec,frame,preserve);}
+void GxmBackend::clear_depth(const TargetSpec& spec,float value){ensure().renderer.clear_depth(spec,value);}
+Texture GxmBackend::snapshot(const TargetSpec& spec){return ensure().renderer.snapshot(spec);}
+std::shared_ptr<const Texture> GxmBackend::capture(const TargetSpec& spec){return ensure().renderer.capture(spec);}
 bool GxmBackend::present(std::shared_ptr<const Texture> image){
     draw(texture_frame(std::move(image)));return true;
 }
-void GxmBackend::present_target(const TargetSpec& spec){impl_->renderer.present_target(spec);}
-size_t GxmBackend::native_resolve_samples()const noexcept{return impl_->renderer.native_resolve_samples();}
+void GxmBackend::present_target(const TargetSpec& spec){ensure().renderer.present_target(spec);}
+size_t GxmBackend::native_resolve_samples()const noexcept{return impl_?impl_->renderer.native_resolve_samples():0;}
 GxmSceneStats show_gxm_scene(GxmBackend& backend){
     EdramFixture fixture(backend);
     const size_t initial=backend.native_resolve_samples();

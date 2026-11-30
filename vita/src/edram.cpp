@@ -65,6 +65,12 @@ void ReferenceTargetRenderer::submit(const TargetSpec& t,const Frame& f,bool pre
     }
     reference_submit(f,it->surface,t.width,t.height,preserve);++submissions_;
 }
+void ReferenceTargetRenderer::clear_depth(const TargetSpec& t,float depth){
+    for(auto& entry:targets_)if(entry.spec==t){
+        std::fill(entry.surface.depth.begin(),entry.surface.depth.end(),depth);++submissions_;return;
+    }
+    throw std::invalid_argument("unknown reference depth target");
+}
 Texture ReferenceTargetRenderer::snapshot(const TargetSpec& t){
     for(const auto& entry:targets_)if(entry.spec==t)return entry.surface.color;
     throw std::invalid_argument("unknown reference target");
@@ -129,14 +135,20 @@ bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
     if((control&~0x100300u)||(info&~0x01001f87u)||((info>>7)&63)!=6||(info&7)>3||
        (base&4095)||(dimensions&0xc000c000u))return false;
     const auto flags=control&0x300u;
-    uint32_t clear=0;
+    uint32_t clear=0;float clear_depth=1.f;
     if(flags){
-        // Both full-surface color/depth clears, D24=1 and stencil=0.
-        // Partial or independent clears need additional store/load semantics.
-        if(flags!=0x300||rect.x0||rect.y0||rect.x1!=spec.width||rect.y1!=spec.height||
-           need(r,0x231d)!=0xffffff00u)return false;
-        clear=need(r,0x231e);
-        if(need(r,0x231f)!=clear)return false;
+        // Full-surface independent color/depth clears preserve the other
+        // plane. Nonzero stencil and partial clears remain unsupported.
+        if(rect.x0||rect.y0||rect.x1!=spec.width||rect.y1!=spec.height)return false;
+        if(flags&0x200){
+            auto value=need(r,0x231d);
+            if(value&255)return false;
+            clear_depth=float(value>>8)/16777215.f;
+        }
+        if(flags&0x100){
+            clear=need(r,0x231e);
+            if(need(r,0x231f)!=clear)return false;
+        }
     }
     uint32_t pitch=dimensions&0x3fff,h=dimensions>>16;
     if(pitch%32||pitch<rect.x1||h<rect.y1||pitch>1024||h>1024)return false;
@@ -193,9 +205,14 @@ bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
     if(identity)pending_.remember_resolve(dest,out,span,std::move(captured));
     ++resolves_;
     if(flags){
-        try{backend_.submit(spec,clear_frame(clear),false);}
+        try{
+            if(flags==0x300&&clear_depth==1.f){backend_.submit(spec,clear_frame(clear),false);++submissions_;}
+            else{
+                if(flags&0x100){backend_.submit(spec,clear_frame(clear),true);++submissions_;}
+                if(flags&0x200){backend_.clear_depth(spec,clear_depth);++submissions_;}
+            }
+        }
         catch(const std::exception& e){throw std::runtime_error(std::string("target clear: ")+e.what());}
-        ++submissions_;
     }
     return true;
 }

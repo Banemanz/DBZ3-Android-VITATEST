@@ -1,4 +1,5 @@
 #pragma once
+#include <stdexcept>
 #include <array>
 #include <cstdint>
 #include <vector>
@@ -18,7 +19,7 @@ enum class Blend:uint8_t {opaque,alpha,additive};
 enum class Depth:uint8_t {never,less,equal,less_equal,greater,not_equal,greater_equal,always};
 enum class Cull:uint8_t {none,clockwise,counterclockwise};
 enum class Filter:uint8_t {point,linear};
-enum class Address:uint8_t {clamp,repeat};
+enum class Address:uint8_t {clamp,repeat,mirror};
 struct Viewport {
     float xs, xo, ys, yo, zs, zo;
     bool operator==(const Viewport& b)const noexcept{
@@ -67,6 +68,7 @@ public:
     virtual ~TargetRenderer()=default;
     virtual void submit(const TargetSpec&,const Frame&,bool preserve)=0;
     virtual Texture snapshot(const TargetSpec&)=0;
+    virtual void clear_depth(const TargetSpec&,float){throw std::logic_error("backend depth clear unavailable");}
     virtual bool present(std::shared_ptr<const Texture>){return false;}
     // Optional backend association with the immutable captured CPU image.
     // Guest-visible bytes remain authoritative; backends may discard the
@@ -109,6 +111,7 @@ public:
     void draw(const Frame&);
     void submit(const TargetSpec&,const Frame&,bool preserve) override;
     Texture snapshot(const TargetSpec&) override;
+    void clear_depth(const TargetSpec&,float) override;
     std::shared_ptr<const Texture> capture(const TargetSpec&) override;
     bool present(std::shared_ptr<const Texture>) override;
     void present_target(const TargetSpec&);
@@ -116,6 +119,8 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    void* restore_;
+    Impl& ensure();
 };
 struct GxmSceneStats {size_t frames,submits,resolves,resolve_hits,native_samples,presents;};
 GxmSceneStats show_gxm_scene(GxmBackend&);

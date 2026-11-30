@@ -38,6 +38,7 @@ float half_float(uint16_t h){
 Address address(unsigned a){
     if(a==0)return Address::repeat;
     if(a==2)return Address::clamp;
+    if(a==1)return Address::mirror;
     throw std::invalid_argument("unsupported Xenos texture addressing mode");
 }
 }
@@ -108,7 +109,12 @@ TextureFetch texture_fetch(const GpuRing& ring,unsigned slot){
     if(mag>1||mag!=min)throw std::invalid_argument("unsupported min/mag filter");
     f.filter=mag?Filter::linear:Filter::point;
     switch(v[1]&63){
+        case 2:case 8:f.format=TextureFormat::r8;break;
+        case 3:f.format=TextureFormat::rgba1555;break;
         case 6:f.format=TextureFormat::rgba8;break;
+        case 7:f.format=TextureFormat::rgb10a2;break;
+        case 10:f.format=TextureFormat::rg8;break;
+        case 15:f.format=TextureFormat::rgba4444;break;
         case 4:f.format=TextureFormat::rgb565_be;break;
         case 18:f.format=TextureFormat::bc1;break;
         case 19:f.format=TextureFormat::bc2;break;
@@ -141,7 +147,7 @@ uint32_t xenos_tiled_offset(uint32_t x,uint32_t y,uint32_t pitch,uint32_t bytes)
     // Public Xenos 2D macro/microtile address mapping: 32x32 blocks,
     // low y bit and pipe/bank interleave around the byte address.
     if(!pitch||pitch%32||x>=pitch||x>=16384||y>=8192||
-       (bytes!=2&&bytes!=4&&bytes!=8&&bytes!=16))throw std::invalid_argument("tiled texture coordinate");
+       (bytes!=1&&bytes!=2&&bytes!=4&&bytes!=8&&bytes!=16))throw std::invalid_argument("tiled texture coordinate");
     uint32_t macro=(y/32)*(pitch/32)+x/32;
     uint32_t micro=(y/2%8)*8+x%8;
     uint32_t linear=(macro*64+micro)*bytes;
@@ -154,8 +160,9 @@ struct TextureLayout {uint32_t cols,rows,unit,pitch_blocks,row_bytes,span;};
 TextureLayout layout(const TextureFetch& f){
     if(!f.width||!f.height||f.width>1024||f.height>1024||f.pitch<f.width||f.pitch>16352||f.endian>3)
         throw std::invalid_argument("texture decode descriptor");
+    if(f.format>TextureFormat::bc3)throw std::invalid_argument("texture format");
     bool bc=f.format>=TextureFormat::bc1;
-    uint32_t bw=bc?4:1,unit=bc?(f.format==TextureFormat::bc1?8:16):f.format==TextureFormat::rgb565_be?2:4;
+    uint32_t bw=bc?4:1,unit=texture_unit(f.format);
     uint32_t cols=(f.width+bw-1)/bw,rows=(f.height+bw-1)/bw;
     uint32_t pitch_blocks=(f.pitch+bw-1)/bw;
     uint32_t row_bytes=pitch_blocks*unit;

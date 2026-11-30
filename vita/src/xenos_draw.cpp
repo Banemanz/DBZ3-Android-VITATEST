@@ -142,10 +142,25 @@ bool XenosDrawBridge::draw(const GpuRing& ring,const GpuRing::DrawPacket& packet
         const auto& p=*plan;
         Draw d=state(ring,width_,height_);
         if(p.matrix)for(unsigned i=0;i<4;++i)for(unsigned j=0;j<4;++j)
-            d.transform[j*4+i]=as_float(mandatory(ring,0x4000+4*p.matrix_constants[i]+j));
-        auto pos=vertex_fetch(ring,p.position.slot),var=vertex_fetch(ring,p.varying.slot);
+            d.transform[j*4+i]=as_float(mandatory(ring,0x4000+4*p.matrix_constants[i]+p.matrix_components[i][j]));
+        auto pos=vertex_fetch(ring,p.position.slot);
         auto pos_bytes=ring.physical_read(pos.physical,pos.bytes);
-        auto var_bytes=ring.physical_read(var.physical,var.bytes);
+        struct Stream{VertexFetch fetch;const uint8_t* bytes;};
+        std::vector<Stream> streams;streams.reserve(p.attribute_fetches.size());
+        for(const auto& f:p.attribute_fetches){
+            auto desc=vertex_fetch(ring,f.slot);
+            streams.push_back({desc,ring.physical_read(desc.physical,desc.bytes)});
+        }
+        // Constant loads and scratch allocations occur once per draw.
+        std::vector<float> values(p.attributes.size());
+        std::vector<std::array<float,4>> fetched(streams.size());
+        std::array<float,4> uniform{};
+        for(size_t i=0;i<p.attributes.size();++i){
+            const auto& a=p.attributes[i];
+            if(a.kind==AttributeOp::constant)values[i]=as_float(mandatory(ring,0x4000+4*a.index+a.lane));
+        }
+        if(p.pixel_constant)for(unsigned c=0;c<4;++c)
+            uniform[c]=as_float(mandatory(ring,0x4400+4*p.tint_constant+p.tint_components[c]));
         auto indices=ring.indices(packet);
         auto limits=std::minmax_element(indices.begin(),indices.end());
         uint32_t lo=*limits.first,hi=*limits.second;
@@ -156,11 +171,31 @@ bool XenosDrawBridge::draw(const GpuRing& ring,const GpuRing::DrawPacket& packet
             auto& id=remap[index-lo];
             if(id==-1){
                 auto xyz=read_vertex_fetch_bytes(pos_bytes,pos,index,p.position.stride,p.position.offset,p.position.format,p.position.swizzle);
-                auto a=read_vertex_fetch_bytes(var_bytes,var,index,p.varying.stride,p.varying.offset,p.varying.format,p.varying.swizzle);
+                auto a=uniform;
+                if(!p.pixel_constant){
+                    for(size_t i=0;i<streams.size();++i){
+                        const auto& f=p.attribute_fetches[i];const auto& stream=streams[i];
+                        fetched[i]=read_vertex_fetch_bytes(stream.bytes,stream.fetch,index,f.stride,f.offset,f.format,f.swizzle);
+                    }
+                    for(size_t i=0;i<p.attributes.size();++i){
+                        const auto& n=p.attributes[i];
+                        switch(n.kind){
+                            case AttributeOp::fetch:values[i]=fetched[n.index][n.lane];break;
+                            case AttributeOp::constant:break;
+                            case AttributeOp::add:values[i]=values[n.a]+values[n.b];break;
+                            case AttributeOp::mul:values[i]=values[n.a]*values[n.b];break;
+                            case AttributeOp::mad:values[i]=values[n.a]*values[n.b]+values[n.c];break;
+                        }
+                    }
+                    for(unsigned c=0;c<(p.textured?2u:4u);++c)a[c]=values[p.attribute_outputs[c]];
+                }
                 for(float n:{xyz[0],xyz[1],xyz[2],a[0],a[1]})if(!std::isfinite(n)||std::abs(n)>1e6f)return false;
                 Vertex v{xyz[0],xyz[1],xyz[2],0xffffffff,0,0};
                 if(p.textured){v.u=a[0];v.v=a[1];}
-                else {v.rgba=0;for(unsigned c=0;c<4;++c)v.rgba|=uint32_t(std::lround(a[c]*255))<<(8*c);}
+                else {v.rgba=0;for(unsigned c=0;c<4;++c){
+                    if(!std::isfinite(a[c])||a[c]<0||a[c]>1)return false;
+                    v.rgba|=uint32_t(std::lround(a[c]*255))<<(8*c);
+                }}
                 id=int32_t(verts.size());verts.push_back(v);
             }
             index=uint32_t(id)+frame_.vertices.size();
@@ -173,7 +208,7 @@ bool XenosDrawBridge::draw(const GpuRing& ring,const GpuRing::DrawPacket& packet
             tex=cached_texture(ring,desc);
             auto it=std::find(frame_.textures.begin(),frame_.textures.end(),tex);
             d.material=Material::texture;d.tinted=p.tinted;
-            if(p.tinted)for(unsigned c=0;c<4;++c)d.tint[c]=as_float(mandatory(ring,0x4400+4*p.tint_constant+c));
+            if(p.tinted)for(unsigned c=0;c<4;++c)d.tint[c]=as_float(mandatory(ring,0x4400+4*p.tint_constant+p.tint_components[c]));
             d.texture_slot=uint16_t(it-frame_.textures.begin()+1);
             d.filter=desc.filter;d.address_u=desc.address_u;d.address_v=desc.address_v;
             add_texture=it==frame_.textures.end();bytes=texture_storage(*tex);
@@ -225,24 +260,32 @@ std::array<uint32_t,3> export_max(unsigned dst,unsigned src){
 std::array<uint32_t,3> dp4(unsigned component,unsigned temp,unsigned constant){
     return {3u|1u<<(16+component)|50u<<26,0,temp<<16|constant<<8|15u<<24|1u<<31};
 }
-std::vector<uint32_t> vertex_code(){
+std::vector<uint32_t> vertex_code(bool arithmetic=false){
     // Two packed 48-bit EXEC instructions: six then two, the second ends.
-    uint32_t first=1|(6u<<12)|(5u<<16),second=7|(2u<<12);
+    uint32_t first=1|(6u<<12)|(5u<<16),second=7|((arithmetic?3u:2u)<<12);
     std::vector<uint32_t> out{first,(1u<<12)|(second<<16),(second>>16)|(2u<<28)};
     append(out,fetch(1,0,57,0xa88,3));
     append(out,fetch(2,1,31,0x688,1));
-    for(unsigned c=0;c<4;++c)append(out,dp4(c,1,c));
+    for(unsigned c=0;c<4;++c){
+        auto ins=dp4(c,1,c);
+        if(arithmetic)ins[1]=0x00555500u; // both DP4 inputs cyclically swizzled
+        append(out,ins);
+    }
     append(out,export_max(62,3));
-    append(out,export_max(0,2));
+    if(arithmetic){
+        // r4 = r2.yxzw * c4 + c5
+        append(out,{4u|15u<<16|50u<<26,0x000d0000u,2u<<16|4u<<8|5u|11u<<24|1u<<31});
+    }
+    append(out,export_max(0,arithmetic?4:2));
     return out;
 }
-std::vector<uint32_t> pixel_code(bool tint=false){
+std::vector<uint32_t> pixel_code(bool tint=false,bool arithmetic=false){
     // EXEC_END with two instructions: texture fetch, then color export.
     std::vector<uint32_t> out{1|((tint?3u:2u)<<12)|(1u<<16),2u<<12,0};
     append(out,{1u|(1u<<12)|(1u<<19)|(1u<<20)|(4u<<26),0x688u|(15u<<12)|(2u<<16),1u<<14});
     if(tint){
         // Temporary r2 = sampled r1 * fragment c3, then MAX alias export.
-        append(out,{2u|15u<<16|50u<<26,0,1u<<16|3u<<8|1u<<24|1u<<31});
+        append(out,{2u|15u<<16|50u<<26,arithmetic?0x00005500u:0u,1u<<16|3u<<8|1u<<24|1u<<31});
         append(out,export_max(0,2));
     }else append(out,export_max(0,1));
     return out;
@@ -292,9 +335,16 @@ Pm4Fixture::Pm4Fixture():memory_(256*1024),physical_(memory_),ring_(memory_,phys
     if(ring_.pump().state!=GpuRing::State::idle)throw std::runtime_error("PM4 fixture setup rejected");
     commands_.clear();
 }
-Frame Pm4Fixture::frame(float phase){
+Frame Pm4Fixture::frame(float phase,bool arithmetic){
     bridge_.begin();
     commands_.clear();
+    if(arithmetic!=arithmetic_){
+        auto code=vertex_code(arithmetic);
+        commands_.push_back(header(0x2b,uint32_t(code.size()+2)));commands_.push_back(0);commands_.push_back(code.size());
+        commands_.insert(commands_.end(),code.begin(),code.end());
+        if(arithmetic)packet(commands_,0x2d,{16,bits(.5f),bits(.25f),bits(1),bits(1),bits(.25f),bits(.125f),0,0});
+        arithmetic_=arithmetic;
+    }
     auto matrix=[&](float x,float wave,float z){
         // Four c registers are the four column vectors read by DP4.
         float row[16]={.49f,0,0,x,0,.74f,0,0,0,0,0,z,wave,0,0,1};
@@ -302,7 +352,7 @@ Frame Pm4Fixture::frame(float phase){
         for(float v:row)commands_.push_back(bits(v));
     };
     auto upload=[&](bool tint){
-        auto code=pixel_code(tint);
+        auto code=pixel_code(tint,arithmetic);
         commands_.push_back(header(0x2b,uint32_t(code.size()+2)));
         commands_.push_back(1);commands_.push_back(code.size());
         commands_.insert(commands_.end(),code.begin(),code.end());

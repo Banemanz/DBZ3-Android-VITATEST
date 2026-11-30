@@ -91,7 +91,7 @@ Scissor effective_scissor(const Draw& d,uint32_t w,uint32_t h){
 }
 void validate_draw(const Draw& d){
     if(d.blend>Blend::additive||d.material>Material::texture||d.depth>Depth::always||
-       d.cull>Cull::counterclockwise||d.filter>Filter::linear||d.address_u>Address::repeat||d.address_v>Address::repeat)
+       d.cull>Cull::counterclockwise||d.filter>Filter::linear||d.address_u>Address::mirror||d.address_v>Address::mirror)
         throw std::invalid_argument("invalid draw state");
     if(d.viewport){
         auto v=*d.viewport;
@@ -193,6 +193,7 @@ bool passes(Depth f,float a,float b){
 }
 int wrapped(int x,int n,Address mode){
     if(mode==Address::clamp)return std::clamp(x,0,n-1);
+    if(mode==Address::mirror){int period=2*n;int q=(x%period+period)%period;return q<n?q:period-1-q;}
     return (x%n+n)%n;
 }
 Pixel sample(const Texture& t,float u,float v,const Draw& d){

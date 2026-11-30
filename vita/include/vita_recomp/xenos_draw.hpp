@@ -36,7 +36,7 @@ private:
 class Pm4Fixture{
 public:
     Pm4Fixture();
-    Frame frame(float phase);
+    Frame frame(float phase,bool arithmetic=false);
     void retire(){bridge_.retire();}
     size_t shader_translations()const{return bridge_.shader_translations();}
     size_t texture_decodes()const{return bridge_.texture_decodes();}
@@ -45,6 +45,7 @@ private:
     PhysicalArena physical_;
     GpuRing ring_;
     XenosDrawBridge bridge_;
+    bool arithmetic_=false;
     uint32_t base_=0,virt_=0,wptr_=0;
     std::vector<uint32_t> commands_;
 };

@@ -8,7 +8,17 @@ namespace vita_recomp::render {
 // Adapter boundary for a future graphics API front end. All addresses are
 // guest tokens. Resource handles are private to this device, not Xbox ABI.
 enum class BufferKind:uint8_t {vertex,index};
-enum class TextureFormat:uint8_t {rgba8,bgra8,argb8,rgb565_be,bc1,bc2,bc3};
+enum class TextureFormat:uint8_t {rgba8,bgra8,argb8,rgb565_be,r8,rg8,rgba1555,rgba4444,rgb10a2,bc1,bc2,bc3};
+constexpr uint32_t texture_unit(TextureFormat f){
+    switch(f){
+        case TextureFormat::r8:return 1;
+        case TextureFormat::rg8:case TextureFormat::rgba1555:case TextureFormat::rgba4444:
+        case TextureFormat::rgb565_be:return 2;
+        case TextureFormat::bc1:return 8;
+        case TextureFormat::bc2:case TextureFormat::bc3:return 16;
+        default:return 4;
+    }
+}
 enum class IndexFormat:uint8_t {u16_be,u32_be};
 enum class Primitive:uint8_t {triangles,triangle_strip,triangle_fan};
 enum class ColorFormat:uint8_t {rgba_bytes,argb_bytes};

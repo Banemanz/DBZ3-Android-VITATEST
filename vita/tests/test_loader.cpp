@@ -484,6 +484,23 @@ int main(int argc,char** argv){
             for(auto c:pixels){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}
             check(bool(ppm),"PM4 reference image saved");
         }
+        Pm4Fixture extended;
+        auto math=extended.frame(.5f,true);extended.retire();
+        check(math.draws[1].transform==frame.draws[1].transform&&math.draws[2].transform==frame.draws[2].transform,
+              "cyclic DP4 swizzles preserve homogeneous matrix coefficients");
+        check(math.vertices[4].u==.25f&&math.vertices[4].v==.125f&&
+              math.vertices[5].u==.25f&&math.vertices[5].v==.625f&&
+              math.vertices[6].u==1.25f&&math.vertices[6].v==.125f,
+              "live MAD UV graph uses source swizzle and two runtime constants");
+        check(math.draws[2].tint==std::array<float,4>{.5f,.25f,1,1},
+              "fragment constant swizzle maps to native tint");
+        if(argc==2){
+            auto image=reference_draw(math);
+            std::ofstream ppm(std::string(argv[1])+".m17-shader.ppm",std::ios::binary);
+            ppm<<"P6\n960 544\n255\n";
+            for(auto c:image){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}
+            check(bool(ppm),"M17 shader arithmetic reference saved");
+        }
         // Public tiled address mapping: known offsets and bijection independent
         // of fixture packing. Covers pipe, bank, and macro boundaries.
         check(xenos_tiled_offset(0,0,64,4)==0&&xenos_tiled_offset(1,0,64,4)==4&&
@@ -576,6 +593,19 @@ int main(int argc,char** argv){
               "partial scene retirement retains depth and prior color");
         reference_submit(far,surface,32,32,false);
         check(surface.color.rgba[16*32+16]==0xff00ff00,"new scene clear resets depth");
+        ReferenceTargetRenderer clear_backend;
+        constexpr TargetSpec clear_spec{0,16,32,32,32};
+        clear_backend.submit(clear_spec,near,false);
+        clear_backend.submit(clear_spec,clear_frame(0xff654321),true);
+        clear_backend.submit(clear_spec,far,true);
+        check(clear_backend.snapshot(clear_spec).rgba[0]==0xff654321,
+              "color-only clear preserves previous depth");
+        clear_backend.clear_depth(clear_spec,.9f);
+        check(clear_backend.snapshot(clear_spec).rgba[0]==0xff654321,
+              "depth-only clear preserves previous color");
+        clear_backend.submit(clear_spec,far,true);
+        check(clear_backend.snapshot(clear_spec).rgba[0]==0xff00ff00,
+              "independent nondefault depth clear changes following depth test");
         using Slot=ColorSlot;
         check(choose_color_slot({Slot::reusable,Slot::reusable,Slot::vacant},0,false)==0,
               "full overwrite reuses unpinned current color slot");
@@ -870,6 +900,27 @@ int main(int argc,char** argv){
             rgba_exact&=read_texture(ring,f).rgba==expected_rgba;
         }
         check(rgba_exact,"direct RGBA8 decode all endian modes, odd tails, linear/tiled macro boundaries");
+        // Packed texel formats, with independently specified color endpoints.
+        struct PackedCase {TextureFormat format;uint32_t raw,rgba;};
+        constexpr PackedCase formats[]={
+            {TextureFormat::r8,0x71,0x71717171},{TextureFormat::rg8,0x4281,0x42424281},
+            {TextureFormat::rgba1555,0x801f,0xff0000ff},{TextureFormat::rgba4444,0x593e,0x559933ee},
+            {TextureFormat::rgb10a2,0x800003ff,0xaa0000ff}};
+        for(const auto& c:formats){
+            f.format=c.format;f.width=37;f.height=35;f.pitch=64;f.swizzle=0x688;
+            bool exact=true;auto unit=texture_unit(f.format);
+            for(bool tiled:{false,true})for(unsigned endian=0;endian<4;++endian){
+                f.tiled=tiled;f.endian=endian;std::vector<uint8_t> src(texture_extent(f),0);
+                for(unsigned y=0;y<f.height;++y)for(unsigned x=0;x<f.width;++x){
+                    uint32_t at=tiled?xenos_tiled_offset(x,y,64,unit):y*256+x*unit;
+                    for(unsigned j=0;j<unit;++j)src[(at+j)^lanes[endian]]=uint8_t(c.raw>>(8*j));
+                }
+                mem->write(v+0x4000,src.data(),src.size());
+                auto dst=read_texture(ring,f);
+                exact&=std::all_of(dst.rgba.begin(),dst.rgba.end(),[&](uint32_t px){return px==c.rgba;});
+            }
+            check(exact,"packed texture channels and all endian/tile layouts");
+        }
         rejects([&]{(void)ring.physical_write(p+0x1000,4);},"GPU resolve writeback overlap refused");
         rejects([&]{(void)ring.physical_write(p,4);},"GPU resolve primary ring overlap refused");
         rptr=ring.read_pointer();packet(0x2d,{(2u<<16)|7u,1,2});

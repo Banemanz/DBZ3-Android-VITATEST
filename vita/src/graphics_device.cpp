@@ -62,7 +62,7 @@ ImageLayout image_layout(uint32_t w,uint32_t h,TextureFormat format,uint32_t pit
     if(!h||h>1024||format>TextureFormat::bc3)throw std::invalid_argument("invalid texture upload");
     bool compressed=format>=TextureFormat::bc1;
     uint32_t rows=compressed?(h+3)/4:h;
-    uint32_t unit=compressed?(format==TextureFormat::bc1?8:16):format==TextureFormat::rgb565_be?2:4;
+    uint32_t unit=texture_unit(format);
     uint32_t row=(compressed?(w+3)/4:w)*unit;
     if(!pitch)pitch=row;
     uint64_t span=uint64_t(rows-1)*pitch+row;
@@ -92,7 +92,21 @@ Texture decode_texture_linear(const uint8_t* raw,size_t bytes,uint32_t w,uint32_
                 case TextureFormat::rgba8:value=pack(s[0],s[1],s[2],s[3]);break;
                 case TextureFormat::bgra8:value=pack(s[2],s[1],s[0],s[3]);break;
                 case TextureFormat::argb8:value=pack(s[1],s[2],s[3],s[0]);break;
-                default:value=rgb565(be16(s));break;
+                case TextureFormat::rgb565_be:value=rgb565(be16(s));break;
+                case TextureFormat::r8:value=pack(s[0],s[0],s[0],s[0]);break;
+                case TextureFormat::rg8:value=pack(s[0],s[1],s[1],s[1]);break;
+                case TextureFormat::rgba1555:{
+                    auto v=le16(s);auto expand=[](unsigned n){return (n<<3)|(n>>2);};
+                    value=pack(expand(v&31),expand((v>>5)&31),expand((v>>10)&31),(v>>15)*255);break;
+                }
+                case TextureFormat::rgba4444:{
+                    auto v=le16(s);value=pack((v&15)*17,((v>>4)&15)*17,((v>>8)&15)*17,(v>>12)*17);break;
+                }
+                case TextureFormat::rgb10a2:{
+                    auto v=le32(s);auto expand=[](uint32_t n){return (n*255+511)/1023;};
+                    value=pack(expand(v&1023),expand((v>>10)&1023),expand((v>>20)&1023),(v>>30)*85);break;
+                }
+                default:throw std::invalid_argument("invalid uncompressed format");
             }
             out.rgba[size_t(y)*w+x]=value;
         }

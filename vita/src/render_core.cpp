@@ -9,6 +9,7 @@
 #include <functional>
 #include <exception>
 #include <cfenv>
+#include <cstring>
 #ifdef __vita__
 #include <psp2/kernel/cpu.h>
 #include <psp2/kernel/threadmgr.h>
@@ -190,6 +191,12 @@ void validate_draw(const Draw& d){
     if(d.alpha_test&&((!d.programmable&&(d.material!=Material::texture||(*d.alpha_test!=Depth::greater_equal&&*d.alpha_test!=Depth::greater)))||*d.alpha_test>Depth::always||!std::isfinite(d.alpha_ref)))throw std::invalid_argument("invalid alpha test");
     if(d.clip_position&&(d.programmable||(d.material!=Material::texture&&!d.float_color)||d.transform!=identity))throw std::invalid_argument("invalid native clip draw");
     if(d.float_color&&(d.programmable||d.material!=Material::color||!d.clip_position))throw std::invalid_argument("invalid float color draw");
+    if(d.texture_combine>TextureCombine::maximum||
+       (d.texture_combine!=TextureCombine::none&&
+        (d.programmable||d.material!=Material::texture||!d.clip_position||d.tinted||
+         d.affine_texture||d.alpha_test||!d.second_texture_slot||
+         d.second_filter>Filter::linear||d.second_u>Address::mirror_once||d.second_v>Address::mirror_once)))
+        throw std::invalid_argument("invalid dual-sample draw");
     if(d.depth_clamp&&!d.programmable)throw std::invalid_argument("depth clamp needs programmable path");
     if(d.viewport){
         auto v=*d.viewport;
@@ -205,10 +212,13 @@ void validate_draw(const Draw& d){
         throw std::invalid_argument("invalid affine texture draw");
     for(unsigned k=0;k<4;++k){
         float b=d.texture_bias[k],s=d.tint[k];
-        if(d.affine_texture&&(!std::isfinite(b)||std::min(b,b+s)<0||std::max(b,b+s)>1))
+        const bool wide=d.affine_texture&&effective_blend_word(d)==0x00010001;
+        if(d.affine_texture&&(!std::isfinite(b)||(wide?std::abs(b)>8:
+             std::min(b,b+s)<0||std::max(b,b+s)>1)))
             throw std::invalid_argument("invalid affine output range");
     }
-    for(float n:d.tint)if(!std::isfinite(n)||n<(d.affine_texture?-1.f:0.f)||n>1)throw std::invalid_argument("invalid tint");
+    const float limit=d.affine_texture&&effective_blend_word(d)==0x00010001?8.f:1.f;
+    for(float n:d.tint)if(!std::isfinite(n)||n<(d.affine_texture?-limit:0.f)||n>limit)throw std::invalid_argument("invalid tint");
     for(float n:d.transform)if(!std::isfinite(n)||std::abs(n)>1e6f)throw std::invalid_argument("invalid draw matrix");
 }
 void validate(const Frame& f){
@@ -233,8 +243,18 @@ void validate(const Frame& f){
         if(!d.programmable)for(uint32_t i=d.first;i<d.first+d.count;++i){
             const auto& vertex=f.vertices[f.indices[i]];
             if(d.float_color)for(float c:vertex.float_rgba)if(!std::isfinite(c)||c<0||c>1)throw std::invalid_argument("invalid float varying color");
+            if(d.texture_combine!=TextureCombine::none){
+                if(vertex.u!=vertex.float_rgba[0]||vertex.v!=vertex.float_rgba[1])
+                    throw std::invalid_argument("dual texture coordinate mismatch");
+                for(float uv:vertex.float_rgba)if(!std::isfinite(uv)||std::abs(uv)>1e6f)throw std::invalid_argument("invalid dual texture coordinate");
+            }
             float w=vertex.w;
             if(w<=0||(!d.clip_position&&w!=1.f))throw std::invalid_argument("invalid native vertex W");
+        }
+        if(d.texture_combine!=TextureCombine::none){
+            const auto& a=texture_for(f,d.texture_slot);
+            const auto& b=texture_for(f,d.second_texture_slot);
+            if(a.depth24||b.depth24)throw std::invalid_argument("dual-sample depth texture");
         }
         if(d.programmable){
             const auto& p=*d.programmable;
@@ -298,18 +318,19 @@ Frame status_frame(const uint32_t* pixels,uint32_t pitch){
     return f;
 }
 namespace {
-struct Clip {float x,y,z,w,u,v;Pixel c;ShaderVaryings varying{};};
+struct Clip {float x,y,z,w,u,v;Pixel c;ShaderVaryings varying{};float u2=0,v2=0;};
 Clip transform(const Vertex& v,const Matrix& m,bool float_color=false){
     return {v.x*m[0]+v.y*m[4]+v.z*m[8]+v.w*m[12],
             v.x*m[1]+v.y*m[5]+v.z*m[9]+v.w*m[13],
             v.x*m[2]+v.y*m[6]+v.z*m[10]+v.w*m[14],
-            v.x*m[3]+v.y*m[7]+v.z*m[11]+v.w*m[15],v.u,v.v,float_color?Pixel{v.float_rgba[0]*255.f,v.float_rgba[1]*255.f,v.float_rgba[2]*255.f,v.float_rgba[3]*255.f}:unpack(v.rgba)};
+            v.x*m[3]+v.y*m[7]+v.z*m[11]+v.w*m[15],v.u,v.v,float_color?Pixel{v.float_rgba[0]*255.f,v.float_rgba[1]*255.f,v.float_rgba[2]*255.f,v.float_rgba[3]*255.f}:unpack(v.rgba),{},v.float_rgba[2],v.float_rgba[3]};
 }
 Clip lerp(const Clip& a,const Clip& b,float t,uint16_t mask=0){
     auto f=[&](float x,float y){return x+(y-x)*t;};
     Clip v{f(a.x,b.x),f(a.y,b.y),f(a.z,b.z),f(a.w,b.w),f(a.u,b.u),f(a.v,b.v),
         {f(a.c.r,b.c.r),f(a.c.g,b.c.g),f(a.c.b,b.c.b),f(a.c.a,b.c.a)}};
     for(unsigned j=0;j<16;++j)if(mask&(1u<<j))for(unsigned k=0;k<4;++k)v.varying[j][k]=f(a.varying[j][k],b.varying[j][k]);
+    v.u2=f(a.u2,b.u2);v.v2=f(a.v2,b.v2);
     return v;
 }
 float clip_dist(const Clip& v,unsigned plane){
@@ -429,10 +450,57 @@ static bool full_quad(const Frame& f,const Draw& d) noexcept{
     auto shared=masks[0]&masks[1];
     return (masks[0]|masks[1])==15&&(shared==6||shared==9);
 }
+// Exact rectangle coverage in projected pixel space. Accept the common
+// D3D half-pixel viewport and full scissor while preserving top-left
+// ownership. Do not infer coverage from an arbitrary bounding box.
+static std::optional<Scissor> raster_rectangle(const Frame& f,const Draw& d,uint32_t w,uint32_t h) noexcept{
+    if(d.programmable||d.alpha_test||d.count!=6||uint64_t(d.first)+6>f.indices.size()||
+       d.cull!=Cull::none||d.depth!=Depth::always||
+       d.stencil_front.test!=Depth::always||d.stencil_back.test!=Depth::always)return {};
+    const auto vp=d.viewport.value_or(default_viewport(w,h));
+    if(vp.xs<=0||vp.ys>=0)return {};
+    float x[6],y[6];float l=INFINITY,t=INFINITY,r=-INFINITY,b=-INFINITY;
+    for(unsigned j=0;j<6;++j){
+        if(f.indices[d.first+j]>=f.vertices.size())return {};
+        const auto p=transform(f.vertices[f.indices[d.first+j]],d.transform);
+        if(!(p.w>=1e-5f)||p.x<-p.w||p.x>p.w||p.y<-p.w||p.y>p.w||p.z<0||p.z>p.w)return {};
+        const float iw=1/p.w;
+        x[j]=d.viewport?p.x*iw*vp.xs+vp.xo:(p.x*iw+1)*.5f*w;
+        y[j]=d.viewport?p.y*iw*vp.ys+vp.yo:(1-p.y*iw)*.5f*h;
+        if(!std::isfinite(x[j])||!std::isfinite(y[j])||std::abs(x[j])>4096.f||std::abs(y[j])>4096.f||
+           x[j]*2!=std::trunc(x[j]*2)||y[j]*2!=std::trunc(y[j]*2))return {};
+        l=std::min(l,x[j]);r=std::max(r,x[j]);t=std::min(t,y[j]);b=std::max(b,y[j]);
+    }
+    if(!(l<r&&t<b))return {};
+    unsigned masks[2]{};
+    for(unsigned j=0;j<6;++j){
+        if((x[j]!=l&&x[j]!=r)||(y[j]!=t&&y[j]!=b))return {};
+        unsigned bit=1u<<((x[j]==r?1:0)|(y[j]==b?2:0));
+        if(masks[j/3]&bit)return {};
+        masks[j/3]|=bit;
+    }
+    auto shared=masks[0]&masks[1];
+    if((masks[0]|masks[1])!=15||(shared!=6&&shared!=9))return {};
+    const auto sc=d.scissor.value_or(Scissor{0,0,w,h});
+    auto bound=[](float v,uint32_t lo,uint32_t hi){
+        return uint32_t(std::clamp(std::ceil(v-.5f),float(lo),float(hi)));
+    };
+    if(sc.left>sc.right||sc.top>sc.bottom||sc.right>w||sc.bottom>h)return {};
+    return Scissor{bound(l,sc.left,sc.right),bound(t,sc.top,sc.bottom),
+                   bound(r,sc.left,sc.right),bound(b,sc.top,sc.bottom)};
+}
 bool fully_overwrites_target(const Frame& f) noexcept{
     if(f.draws.empty())return false;
     const auto& d=f.draws.front();
     return d.color_mask==15&&effective_blend_word(d)==0x00010001&&full_quad(f,d);
+}
+bool fully_overwrites_target(const Frame& f,uint32_t w,uint32_t h) noexcept{
+    if(fully_overwrites_target(f))return true;
+    if(f.draws.empty())return false;
+    const auto& d=f.draws.front();
+    if(d.color_mask!=15||effective_blend_word(d)!=0x00010001)return false;
+    auto r=raster_rectangle(f,d,w,h);
+    return r&&r->left==0&&r->top==0&&r->right==w&&r->bottom==h;
 }
 bool fully_overwrites_depth_stencil(const Frame& f) noexcept{
     if(f.draws.empty()||!full_quad(f,f.draws.front()))return false;
@@ -502,15 +570,15 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
         if(!preserve)writes.assign(pixels.size(),0xff1fu); // explicit reset of all planes
         else if(writes.size()!=pixels.size())writes.assign(pixels.size(),0);
     }else writes.clear();
-    struct P {float x,y,z,iw,u,v;Pixel c;ShaderVaryings varying;};
+    struct P {float x,y,z,iw,u,v;Pixel c;ShaderVaryings varying;float u2,v2;};
     auto convert=[&](const Clip& v,const std::optional<Viewport>& vp){float iw=1/v.w;
-        if(!vp)return P{(v.x*iw+1)*.5f*w,(1-v.y*iw)*.5f*h,v.z*iw,iw,v.u,v.v,v.c,v.varying};
-        return P{v.x*iw*vp->xs+vp->xo,v.y*iw*vp->ys+vp->yo,v.z*iw*vp->zs+vp->zo,iw,v.u,v.v,v.c,v.varying};};
+        if(!vp)return P{(v.x*iw+1)*.5f*w,(1-v.y*iw)*.5f*h,v.z*iw,iw,v.u,v.v,v.c,v.varying,v.u2,v.v2};
+        return P{v.x*iw*vp->xs+vp->xo,v.y*iw*vp->ys+vp->yo,v.z*iw*vp->zs+vp->zo,iw,v.u,v.v,v.c,v.varying,v.u2,v.v2};};
     auto edge=[](const P& a,const P& b,float x,float y){return (x-a.x)*(b.y-a.y)-(y-a.y)*(b.x-a.x);};
     // Constant fragment output depends only on immutable per-draw bindings,
     // not screen position. It can be evaluated once, including discard.
     struct ConstantFragment {bool eligible=false,ready=false,discarded=false;Pixel color{};ShaderVaryings input{};std::shared_ptr<const FragmentPlan> plan;std::vector<float> scratch;};
-    auto triangle=[&](P a,P b,P c,const Draw& d,const Texture* tex,ConstantFragment& constant,int top,int bottom){
+    auto triangle=[&](P a,P b,P c,const Draw& d,const Texture* tex,const Texture* tex2,ConstantFragment& constant,int top,int bottom){
         float area=edge(a,b,c.x,c.y);if(std::abs(area)<1e-6f)return;
         // Screen-space clockwise gives a negative edge area (Y down).
         if((d.cull==Cull::clockwise&&area<0)||(d.cull==Cull::counterclockwise&&area>0))return;
@@ -558,7 +626,7 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                 return true;
             };
             if(early&&!tests())continue;
-            if(metadata_only&&early){
+            if((metadata_only||!d.color_mask)&&early){
                 if(d.depth_write)depth[at]=z;
                 if(track_writes)writes[at]|=(d.depth_write?16u:0u)|(track_color?d.color_mask:0u);
                 continue;
@@ -589,7 +657,12 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                         const auto& input=constant.eligible?constant.input:varying;
                         ShaderVec color;uint8_t color_mask;
                         if(constant.plan){
-                            color=constant.plan->evaluate(bindings,input,constant.scratch);
+                            bool discarded=false;
+                            color=constant.plan->evaluate(bindings,input,constant.scratch,&discarded);
+                            if(discarded){
+                                if(constant.eligible){constant.ready=true;constant.discarded=true;}
+                                continue;
+                            }
                             color_mask=constant.plan->color_mask;
                         }else{
                             auto r=execute_program(*p.pixel,bindings,0,&input);
@@ -608,13 +681,21 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
             }else if(tex)src=sample(*tex,wa*a.u+wb*b.u+wc*c.u,wa*a.v+wb*b.v+wc*c.v,d.filter,d.address_u,d.address_v);
             else src={wa*a.c.r+wb*b.c.r+wc*c.c.r,wa*a.c.g+wb*b.c.g+wc*c.c.g,
                       wa*a.c.b+wb*b.c.b+wc*c.c.b,wa*a.c.a+wb*b.c.a+wc*c.c.a};
+            if(tex2){
+                const auto rhs=sample(*tex2,wa*a.u2+wb*b.u2+wc*c.u2,wa*a.v2+wb*b.v2+wc*c.v2,d.second_filter,d.second_u,d.second_v);
+                auto combine=[&](float x,float y){
+                    switch(d.texture_combine){case TextureCombine::multiply:return (x/255.f)*(y/255.f)*255.f;
+                        case TextureCombine::minimum:return std::min(x,y);case TextureCombine::maximum:return std::max(x,y);default:return x;}
+                };
+                src={combine(src.r,rhs.r),combine(src.g,rhs.g),combine(src.b,rhs.b),combine(src.a,rhs.a)};
+            }
             if(d.affine_texture){
                 auto apply=[&](float c,unsigned k){return std::clamp(c/255.f*d.tint[k]+d.texture_bias[k],0.f,1.f)*255.f;};
                 src={apply(src.r,0),apply(src.g,1),apply(src.b,2),apply(src.a,3)};
             }else if(d.tinted){src.r*=d.tint[0];src.g*=d.tint[1];src.b*=d.tint[2];src.a*=d.tint[3];}
             if(d.alpha_test&&!alpha_passes(*d.alpha_test,src.a/255.f,d.alpha_ref))continue;
             if(!early&&!tests())continue;
-            if(metadata_only){
+            if(metadata_only||!d.color_mask){
                 if(d.depth_write)depth[at]=z;
                 if(track_writes)writes[at]|=(d.depth_write?16u:0u)|(track_color?d.color_mask:0u);
                 continue;
@@ -647,7 +728,7 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
             if(!d.depth_write&&!writes_stencil(d.stencil_front)&&!writes_stencil(d.stencil_back)&&!(track_color&&d.color_mask))continue;
             if(d.programmable)throw std::invalid_argument("unlowered metadata draw");
             // Common full-plane clear/restore: no per-fragment coverage loop.
-            if(full_quad(f,d)){
+            if(auto rect=raster_rectangle(f,d,w,h)){
                 auto first=transform(f.vertices[f.indices[d.first]],d.transform);
                 float z=first.z/first.w;bool uniform=true;
                 for(unsigned j=1;j<6;++j){
@@ -656,16 +737,20 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                 const auto& front=d.stencil_front;const auto& back=d.stencil_back;
                 bool no_stencil=!writes_stencil(front)&&!writes_stencil(back);
                 bool uniform_stencil=front==back&&(front.pass==StencilOp::zero||front.pass==StencilOp::replace);
+                if(d.viewport)z=z*d.viewport->zs+d.viewport->zo;
                 if((!d.depth_write||uniform)&&(no_stencil||uniform_stencil)){
-                    if(d.depth_write)std::fill(depth.begin(),depth.end(),z);
                     uint16_t dirty=(d.depth_write?16u:0u)|(track_color?d.color_mask:0u);
-                    if(!no_stencil){
-                        auto value=front.pass==StencilOp::zero?uint8_t(0):front.reference;
-                        if(front.write_mask==255)std::fill(stencil.begin(),stencil.end(),value);
-                        else for(auto& old:stencil)old=uint8_t((old&~front.write_mask)|(value&front.write_mask));
-                        dirty|=uint16_t(front.write_mask)<<8;
+                    if(!no_stencil)dirty|=uint16_t(front.write_mask)<<8;
+                    for(uint32_t y=rect->top;y<rect->bottom;++y){
+                        const size_t off=size_t(y)*w+rect->left,n=rect->right-rect->left;
+                        if(d.depth_write)std::fill_n(depth.begin()+off,n,z);
+                        if(!no_stencil){
+                            auto value=front.pass==StencilOp::zero?uint8_t(0):front.reference;
+                            if(front.write_mask==255)std::fill_n(stencil.begin()+off,n,value);
+                            else for(size_t i=off;i<off+n;++i)stencil[i]=uint8_t((stencil[i]&~front.write_mask)|(value&front.write_mask));
+                        }
+                        if(track_writes&&dirty)for(size_t i=off;i<off+n;++i)writes[i]|=dirty;
                     }
-                    if(track_writes&&dirty)for(auto& mask:writes)mask|=dirty;
                     continue;
                 }
             }
@@ -674,12 +759,16 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
         // resolve resets. Preserve depth/stencil and partial write masks.
         if(!metadata_only&&d.material==Material::color&&!d.float_color&&!d.tinted&&!d.depth_write&&d.color_mask==15&&
            d.stencil_front.pass==StencilOp::keep&&d.stencil_back.pass==StencilOp::keep&&
-           effective_blend_word(d)==0x00010001&&full_quad(f,d)){
+           effective_blend_word(d)==0x00010001&&d.count==6){
+            auto rect=raster_rectangle(f,d,w,h);
             const uint32_t color=f.vertices[f.indices[d.first]].rgba;
             bool uniform=true;for(unsigned j=1;j<6;++j)uniform&=f.vertices[f.indices[d.first+j]].rgba==color;
-            if(uniform){
-                std::fill(pixels.begin(),pixels.end(),color);
-                if(track_writes)for(auto& dirty:writes)dirty|=15u;
+            if(rect&&uniform){
+                for(uint32_t y=rect->top;y<rect->bottom;++y){
+                    const size_t off=size_t(y)*w+rect->left,n=rect->right-rect->left;
+                    std::fill_n(pixels.begin()+off,n,color);
+                    if(track_writes)for(size_t i=off;i<off+n;++i)writes[i]|=15u;
+                }
                 continue;
             }
         }
@@ -696,6 +785,7 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
         }
         const auto& vp=d.viewport;
         const Texture* tex=d.material==Material::texture?&texture_for(f,d.texture_slot):nullptr;
+        const Texture* tex2=d.texture_combine!=TextureCombine::none?&texture_for(f,d.second_texture_slot):nullptr;
         auto raster_band=[&](int top,int bottom,ConstantFragment& local){
         for(uint32_t i=d.first;i<d.first+d.count;i+=3){
             std::array<Clip,16> a{},b{};size_t n=3;
@@ -721,21 +811,30 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
             }
             if(n<3)continue;
             auto p=convert(a[0],vp);
-            for(size_t j=1;j+1<n;++j)triangle(p,convert(a[j],vp),convert(a[j+1],vp),d,tex,local,top,bottom);
+            for(size_t j=1;j+1<n;++j)triangle(p,convert(a[j],vp),convert(a[j+1],vp),d,tex,tex2,local,top,bottom);
         }
         };
         const auto sc=effective_scissor(d,w,h);
         bool dispatched=false;
-        if(raster_workers>=3&&compile_fragments&&!metadata_only&&d.programmable&&d.programmable->pixel&&!constant.eligible){
+        if(raster_workers>=3&&compile_fragments&&
+           ((d.programmable&&d.programmable->pixel&&!constant.eligible)||
+           (!d.programmable&&d.count<=192))){
             // Avoid waking workers for a small sprite in a large viewport.
             // Vertices behind the eye conservatively use the full scissor.
             const auto viewport=vp.value_or(default_viewport(w,h));
             float minx=float(sc.right),miny=float(sc.bottom),maxx=float(sc.left),maxy=float(sc.top);
-            for(const auto& v:d.programmable->vertices){
-                if(v.position[3]<=1e-5f){minx=float(sc.left);miny=float(sc.top);maxx=float(sc.right);maxy=float(sc.bottom);break;}
-                float x=v.position[0]/v.position[3]*viewport.xs+viewport.xo;
-                float y=v.position[1]/v.position[3]*viewport.ys+viewport.yo;
-                minx=std::min(minx,x);miny=std::min(miny,y);maxx=std::max(maxx,x);maxy=std::max(maxy,y);
+            auto bounds=[&](float cx,float cy,float cw){
+                if(cw<=1e-5f){minx=float(sc.left);miny=float(sc.top);maxx=float(sc.right);maxy=float(sc.bottom);return false;}
+                float x=cx/cw*viewport.xs+viewport.xo,y=cy/cw*viewport.ys+viewport.yo;
+                minx=std::min(minx,x);miny=std::min(miny,y);maxx=std::max(maxx,x);maxy=std::max(maxy,y);return true;
+            };
+            if(d.programmable){
+                for(const auto& v:d.programmable->vertices)if(!bounds(v.position[0],v.position[1],v.position[3]))break;
+            }else{
+                for(uint32_t i=d.first;i<d.first+d.count;++i){
+                    const auto v=transform(f.vertices[f.indices[i]],d.transform,d.float_color);
+                    if(!bounds(v.x,v.y,v.w))break;
+                }
             }
             minx=std::clamp(minx,float(sc.left),float(sc.right));maxx=std::clamp(maxx,float(sc.left),float(sc.right));
             miny=std::clamp(miny,float(sc.top),float(sc.bottom));maxy=std::clamp(maxy,float(sc.top),float(sc.bottom));
@@ -753,6 +852,208 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
         }
         if(!dispatched)raster_band(int(sc.top),int(sc.bottom),constant);
     }
+}
+namespace {
+// Read all possibly indexed uniforms, including dead ALU operands. Dynamic
+// relative addresses fall back to the complete uniform bank.
+std::bitset<512> replay_uniforms(const ShaderProgram& p){
+    std::bitset<512> read;
+    for(const auto& i:p.ops)if(!i.fetch){
+        unsigned v=(i.c>>24)&31,a=i.a>>26;
+        if(v==29||a==23||a==24){read.set();return read;}
+        for(unsigned n=0;n<3;++n)if(!((i.c>>(31-n))&1))
+            read.set((i.c>>(16-8*n))&255);
+        if(a>=42&&a<=47)read.set(i.c&255);
+    }
+    return read;
+}
+bool same_bits(const ShaderVec& a,const ShaderVec& b){
+    return std::memcmp(a.data(),b.data(),sizeof(a))==0;
+}
+bool stencil_changes(const StencilFace& s){
+    return s.write_mask&&(s.fail!=StencilOp::keep||s.pass!=StencilOp::keep||s.depth_fail!=StencilOp::keep);
+}
+struct ReplayKey {
+    std::shared_ptr<const ShaderProgram> shader;
+    ShaderUniforms uniforms;
+    std::bitset<512> uniform_reads;
+    struct Sampler {
+        std::weak_ptr<const Texture> texture;
+        Filter filter;Address u,v;std::optional<Filter> min_filter;
+        uint32_t border;
+    };
+    std::array<Sampler,32> samplers{};
+    std::vector<ShaderVertex> vertices;
+    std::vector<uint16_t> indices;
+    Draw state;
+    uint16_t varying_mask=0;
+    uint32_t w=0,h=0;
+    int rounding=FE_TONEAREST;
+    ReplayKey(const Frame& f,const Draw& d,uint32_t width,uint32_t height):
+        shader(d.programmable->pixel),uniforms(d.programmable->uniforms),
+        uniform_reads(shader?replay_uniforms(*shader):std::bitset<512>{}),vertices(d.programmable->vertices),state(d),
+        varying_mask(d.programmable->varying_mask),w(width),h(height),rounding(std::fegetround()){
+        state.programmable.reset(); // never retain guest texture ownership
+        const auto& p=*d.programmable;
+        for(uint32_t i=d.first;i<d.first+d.count;++i)indices.push_back(uint16_t(f.indices[i]-p.first_vertex));
+        for(unsigned j=0;j<32;++j)if(shader&&(shader->texture_mask&(1u<<j))){
+            const auto& a=p.samplers[j];samplers[j]={a.texture,a.filter,a.u,a.v,a.min_filter,a.border};
+        }
+    }
+    bool matches(const Frame& f,const Draw& d,uint32_t width,uint32_t height)const{
+        const auto& p=*d.programmable;
+        if(w!=width||h!=height||rounding!=std::fegetround()||shader!=p.pixel||
+           varying_mask!=p.varying_mask||vertices.size()!=p.vertices.size()||indices.size()!=d.count||
+           state.depth!=d.depth||state.depth_write!=d.depth_write||state.cull!=d.cull||
+           state.depth_clamp!=d.depth_clamp||state.color_mask!=d.color_mask||
+           effective_blend_word(state)!=effective_blend_word(d)||state.alpha_test!=d.alpha_test||
+           state.alpha_ref!=d.alpha_ref||!(state.stencil_front==d.stencil_front)||
+           !(state.stencil_back==d.stencil_back)||!(state.viewport==d.viewport))return false;
+        const auto a=effective_scissor(state,w,h),b=effective_scissor(d,w,h);
+        if(a.left!=b.left||a.top!=b.top||a.right!=b.right||a.bottom!=b.bottom||
+           uniforms.booleans!=p.uniforms.booleans)return false;
+        for(uint32_t i=0;i<d.count;++i)if(indices[i]!=f.indices[d.first+i]-p.first_vertex)return false;
+        for(unsigned j=0;j<512;++j)if(uniform_reads.test(j)&&!same_bits(uniforms.values[j],p.uniforms.values[j]))return false;
+        for(size_t i=0;i<vertices.size();++i){
+            if(!same_bits(vertices[i].position,p.vertices[i].position))return false;
+            for(unsigned j=0;j<16;++j)if(shader&&((varying_mask&shader->input_read_mask)&(1u<<j)))
+                if(!same_bits(vertices[i].varying[j],p.vertices[i].varying[j]))return false;
+        }
+        for(unsigned j=0;j<32;++j)if(shader&&(shader->texture_mask&(1u<<j))){
+            const auto& a=samplers[j];const auto& b=p.samplers[j];
+            if(a.texture.owner_before(b.texture)||b.texture.owner_before(a.texture)||a.texture.lock()!=b.texture||
+               a.filter!=b.filter||a.u!=b.u||a.v!=b.v||
+               a.min_filter!=b.min_filter||a.border!=b.border)return false;
+        }
+        return true;
+    }
+};
+struct ReplayEntry {
+    ReplayKey key;
+    // Only destination-dependent fixed-function state is captured.
+    std::vector<uint32_t> input_color;
+    std::vector<float> input_depth;
+    std::vector<uint8_t> input_stencil;
+    ReferenceSurface output;
+    bool all_color=false,all_depth=false;
+    uint64_t age=0;
+    ReplayEntry(const Frame& f,const Draw& d,const ReferenceSurface& dst):key(f,d,dst.color.width,dst.color.height){}
+    size_t bytes()const{
+        return sizeof(*this)+key.vertices.capacity()*sizeof(ShaderVertex)+key.indices.capacity()*2+
+            (input_color.capacity()+input_depth.capacity()+output.color.rgba.capacity()+output.depth.capacity())*4+
+            input_stencil.capacity()+output.stencil.capacity()+output.writes.capacity()*2;
+    }
+    bool planes_match(const ReferenceSurface& s)const{
+        return (input_color.empty()||input_color==s.color.rgba)&&
+               (input_depth.empty()||input_depth==s.depth)&&
+               (input_stencil.empty()||input_stencil==s.stencil);
+    }
+    void apply(ReferenceSurface& s,bool track)const{
+        auto& wr=s.writes;const auto n=output.writes.size();
+        if(track&&wr.size()!=n)wr.assign(n,0);
+        if(!track)wr.clear();
+        if(all_color)std::copy(output.color.rgba.begin(),output.color.rgba.end(),s.color.rgba.begin());
+        if(all_depth)std::copy(output.depth.begin(),output.depth.end(),s.depth.begin());
+        if(all_color&&all_depth&&output.stencil.empty()&&!track)return;
+        for(size_t i=0;i<n;++i){
+            const auto dirty=output.writes[i];
+            if(!all_color&&(dirty&15)){
+                uint32_t mask=0;for(unsigned k=0;k<4;++k)if(dirty&(1u<<k))mask|=255u<<(8*k);
+                s.color.rgba[i]=(s.color.rgba[i]&~mask)|(output.color.rgba[i]&mask);
+            }
+            if(!all_depth&&(dirty&16))s.depth[i]=output.depth[i];
+            if(dirty&0xff00)s.stencil[i]=output.stencil[i];
+            if(track)wr[i]|=dirty;
+        }
+    }
+};
+}
+struct ReferenceDrawCache::Impl {
+    static constexpr size_t budget=8*1024*1024;
+    std::vector<std::unique_ptr<ReplayEntry>> entries;
+    uint64_t age=0;
+    size_t hits=0,misses=0,bytes=0;
+};
+ReferenceDrawCache::ReferenceDrawCache()=default;
+ReferenceDrawCache::~ReferenceDrawCache()=default;
+size_t ReferenceDrawCache::hits()const noexcept{return impl_?impl_->hits:0;}
+size_t ReferenceDrawCache::misses()const noexcept{return impl_?impl_->misses:0;}
+size_t ReferenceDrawCache::bytes()const noexcept{return impl_?impl_->bytes:0;}
+bool ReferenceDrawCache::replay_full_color(const Frame& f,const Draw& d,ReferenceSurface& dst,bool track){
+    if(!impl_||!d.programmable)return false;
+    auto& c=*impl_;
+    for(auto& e:c.entries)if(e->all_color&&e->input_color.empty()&&
+       e->key.matches(f,d,dst.color.width,dst.color.height)&&e->planes_match(dst)){
+        e->age=++c.age;++c.hits;e->apply(dst,track);return true;
+    }
+    return false;
+}
+bool ReferenceDrawCache::submit(const Frame& f,const Draw& d,ReferenceSurface& dst,bool track){
+    const auto n=dst.color.rgba.size();
+    // Small batches and large meshes are cheaper to render directly.
+    if(!d.programmable||d.material!=Material::color||
+       d.count>96||d.programmable->vertices.size()>32||n<32768||n>max_surface_pixels||
+       dst.depth.size()!=n||dst.stencil.size()!=n)return false;
+    const auto sc=effective_scissor(d,dst.color.width,dst.color.height);
+    if(uint64_t(sc.right-sc.left)*(sc.bottom-sc.top)<32768)return false;
+    const auto vp=d.viewport.value_or(default_viewport(dst.color.width,dst.color.height));
+    float lx=float(sc.right),ly=float(sc.bottom),rx=float(sc.left),ry=float(sc.top);
+    for(const auto& v:d.programmable->vertices){
+        const auto& q=v.position;
+        if(q[3]<=1e-5f){lx=float(sc.left);ly=float(sc.top);rx=float(sc.right);ry=float(sc.bottom);break;}
+        float x=q[0]/q[3]*vp.xs+vp.xo,y=q[1]/q[3]*vp.ys+vp.yo;
+        lx=std::min(lx,x);ly=std::min(ly,y);rx=std::max(rx,x);ry=std::max(ry,y);
+    }
+    lx=std::clamp(lx,float(sc.left),float(sc.right));rx=std::clamp(rx,float(sc.left),float(sc.right));
+    ly=std::clamp(ly,float(sc.top),float(sc.bottom));ry=std::clamp(ry,float(sc.top),float(sc.bottom));
+    if((rx-lx)*(ry-ly)<32768.f)return false;
+    const bool read_color=d.color_mask&&effective_blend_word(d)!=0x00010001;
+    const bool read_depth=d.depth!=Depth::always;
+    const bool write_stencil=stencil_changes(d.stencil_front)||stencil_changes(d.stencil_back);
+    const bool read_stencil=write_stencil||d.stencil_front.test!=Depth::always||d.stencil_back.test!=Depth::always;
+    // Scratch raster needs all planes temporarily; budget cached bytes
+    // and reserve headroom for one transient frame.
+    const size_t estimate=sizeof(ReplayEntry)+d.programmable->vertices.size()*sizeof(ShaderVertex)+d.count*2+
+        n*(2+(d.color_mask?4:0)+(d.depth_write?4:0)+(write_stencil?1:0)+(read_color?4:0)+(read_depth?4:0)+(read_stencil?1:0));
+    if(estimate>Impl::budget)return false;
+    try{
+        if(!impl_)impl_=std::make_unique<Impl>();
+        auto& c=*impl_;
+        for(auto& e:c.entries)if(e->key.matches(f,d,dst.color.width,dst.color.height)&&e->planes_match(dst)){
+            e->age=++c.age;++c.hits;e->apply(dst,track);return true;
+        }
+        ++c.misses;
+        while(!c.entries.empty()&&(c.entries.size()>=4||c.bytes+estimate>Impl::budget)){
+            auto old=std::min_element(c.entries.begin(),c.entries.end(),[](const auto& a,const auto& b){return a->age<b->age;});
+            c.bytes-=(*old)->bytes();c.entries.erase(old);
+        }
+        auto e=std::make_unique<ReplayEntry>(f,d,dst);e->age=++c.age;
+        if(read_color)e->input_color=dst.color.rgba;
+        if(read_depth)e->input_depth=dst.depth;
+        if(read_stencil)e->input_stencil=dst.stencil;
+        auto& out=e->output;
+        out.color={dst.color.width,dst.color.height,read_color?e->input_color:std::vector<uint32_t>(n)};
+        out.depth=read_depth?e->input_depth:std::vector<float>(n,1.f);
+        out.stencil=read_stencil?e->input_stencil:std::vector<uint8_t>(n,0);
+        out.writes.assign(n,0);
+        Frame isolated;
+        auto program=std::make_shared<ProgrammableDraw>(*d.programmable);
+        program->first_vertex=0;isolated.vertices.resize(program->vertices.size());isolated.indices=e->key.indices;
+        isolated.textures=f.textures;
+        auto draw=d;draw.first=0;draw.programmable=std::move(program);isolated.draws.push_back(draw);
+        reference_submit(isolated,out,dst.color.width,dst.color.height,true,true);
+        e->all_color=d.color_mask==15&&std::all_of(out.writes.begin(),out.writes.end(),[](uint16_t v){return (v&15)==15;});
+        e->all_depth=d.depth_write&&std::all_of(out.writes.begin(),out.writes.end(),[](uint16_t v){return v&16;});
+        if(!d.color_mask)std::vector<uint32_t>().swap(out.color.rgba);
+        if(!d.depth_write)std::vector<float>().swap(out.depth);
+        if(!write_stencil)std::vector<uint8_t>().swap(out.stencil);
+        // Commit only after successful evaluation; cache allocation failure
+        // can decline without modifying the target's authoritative planes.
+        const auto bytes=e->bytes();
+        if(bytes>Impl::budget-c.bytes){e->apply(dst,track);return true;}
+        c.entries.push_back(std::move(e));c.bytes+=bytes;
+        c.entries.back()->apply(dst,track);return true;
+    }catch(const std::bad_alloc&){return false;}
 }
 Frame clip_scissors(const Frame& frame,uint32_t w,uint32_t h){
     validate(frame);
@@ -788,7 +1089,8 @@ Frame clip_scissors(const Frame& frame,uint32_t w,uint32_t h){
                 auto f=[&](float x,float y){return float(double(x)+(double(y)-x)*t);};
                 auto v=lerp(a.transformed,b.transformed,float(t));
                 Vertex p={f(a.v.x,b.v.x),f(a.v.y,b.v.y),f(a.v.z,b.v.z),pack(v.c),f(a.v.u,b.v.u),f(a.v.v,b.v.v),f(a.v.w,b.v.w)};
-                if(d.float_color)for(unsigned k=0;k<4;++k)p.float_rgba[k]=f(a.v.float_rgba[k],b.v.float_rgba[k]);
+                if(d.float_color||d.texture_combine!=TextureCombine::none)for(unsigned k=0;k<4;++k)p.float_rgba[k]=f(a.v.float_rgba[k],b.v.float_rgba[k]);
+                if(d.texture_combine!=TextureCombine::none){p.float_rgba[0]=p.u;p.float_rgba[1]=p.v;}
                 // Keep intermediate color in floating point across successive planes.
                 return Point{p,v,generated};
             };

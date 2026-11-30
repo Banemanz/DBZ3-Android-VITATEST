@@ -57,7 +57,7 @@ ShaderResult execute_program(const ShaderProgram&,const ShaderBindings&,uint32_t
 struct FragmentPlan {
     enum class Op:uint8_t {literal,input,sample,sample_lane,abs,neg,flush,add,mul,max,min,eq,gt,ge,ne,
                           fract,trunc,floor,select_eq,select_ge,select_gt,sat,sub,exp2,log2,log_clamp,
-                          reciprocal,reciprocal_clamp,reciprocal_zero,rsqrt,rsqrt_clamp,rsqrt_zero,sqrt,sin,cos};
+                          reciprocal,reciprocal_clamp,reciprocal_zero,rsqrt,rsqrt_clamp,rsqrt_zero,sqrt,sin,cos,kill_if,mul_prev_guard};
     struct Node {
         Op op;uint16_t a=0,b=0,c=0;float value=0;
     };
@@ -69,8 +69,9 @@ struct FragmentPlan {
     std::array<uint16_t,4> color{};
     uint16_t inputs=0;
     uint8_t color_mask=0;
+    bool may_discard=false;
     // Scratch is allocated once per draw, and only live slots are written.
-    ShaderVec evaluate(const ShaderBindings&,const ShaderVaryings&,std::vector<float>& scratch)const;
+    ShaderVec evaluate(const ShaderBindings&,const ShaderVaryings&,std::vector<float>& scratch,bool* discarded=nullptr)const;
 };
 std::optional<FragmentPlan> prepare_fragment(const ShaderProgram&,const ShaderUniforms&);
 

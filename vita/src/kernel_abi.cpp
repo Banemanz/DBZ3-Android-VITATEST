@@ -491,12 +491,14 @@ uint32_t KernelAbi::free(uint32_t bp,uint32_t sp,uint32_t flags,uint32_t debug){
     memory_.store<uint32_t>(bp,base);memory_.store<uint32_t>(sp,size);return 0;
 }
 void KernelAbi::checkpoint(uint32_t site){
-    if(trace_enabled_)publish_progress(1,site);
     const auto now=GuestScheduler::Clock::now();
     // Backedges cause many more checkpoints than prologues alone. Poll
     // frequently but avoid thousands of native condition-variable handoffs
     // per millisecond. Legacy zero-site callers retain their old semantics.
     if(site&&now-last_yield_<std::chrono::microseconds(500))return;
+    // Publish once per actual poll/quantum rather than issuing 14 atomic
+    // stores + a barrier on every instrumented hot-loop checkpoint.
+    if(trace_enabled_)publish_progress(1,site);
     module_.refresh_timestamp(uint32_t(guest_timebase()/50000));
     if(!scheduler_.current())return;
     last_yield_=now;

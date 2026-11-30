@@ -52,9 +52,72 @@ static bool affine_fragment(IrCompileResult& result){
     result.gxp.resize(g::required_size(image));
     return !result.gxp.empty()&&g::write_program(image,result.gxp.data(),result.gxp.size());
 }
+// Two independently interpolated float2 coordinates packed into one
+// float4 stream. POSITION occupies O0/O1, TEXCOORD0 and 1 occupy O2/O3.
+// Fragment inputs use nondependent texture fetch descriptors, as in
+// open-shacccg's two-texture combine profile.
+static bool dual_vertex(IrCompileResult& result){
+    namespace u=vsc::usse;namespace g=vsc::gxp;
+    MachineProgram primary;
+    if(!primary.emit<MachineOpcode::Phase>()||
+       !primary.emit_config<MachineOpcode::Move>(static_cast<uint8_t>(u::DataType::F32),
+           machine_move_config(3,4,3,true,false),
+           primary.physical(machine_vertex_output(0),MachineType::F32),
+           primary.physical(machine_primary(0),MachineType::F32))||
+       !primary.emit<MachineOpcode::Emit>())return false;
+    MachineCompileResult code;
+    if(!compile_machine_program(primary,code))return false;
+    const uint8_t interface_block[32]={0xff,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+        0,0x10,0,0x08,0x09,0,0,0,0,0,0,0,0,0,0,0};
+    const g::ParameterDesc parameters[]={{"clipPosition",0,0,4,0,11,0,1,0},{"dualUV",0,0,4,0,14,0,1,4}};
+    g::ProgramImage image{};image.type=g::ProgramType::Vertex;image.sdk_version=0x0165;
+    image.program_flags=0x00090000;image.primary_register_count=8;image.primary_phase_count=1;
+    image.compiler_version_raw=0x0002df30;image.vertex_primary_padding_word=true;
+    image.interface_block=interface_block;image.interface_block_size=sizeof(interface_block);
+    image.primary_instructions=code.words.data();image.primary_instruction_count=code.words.size();
+    image.parameters=parameters;image.parameter_count=2;
+    result.gxp.resize(g::required_size(image));
+    return !result.gxp.empty()&&g::write_program(image,result.gxp.data(),result.gxp.size());
+}
+static bool dual_fragment(vsc::usse::VectorOp operation,IrCompileResult& result){
+    namespace u=vsc::usse;namespace g=vsc::gxp;
+    ProgramBuilder p;
+    if(!p.instruction(u::PhaseSemantic{u::PhaseMode::Main})||!p.nop())return false;
+    for(unsigned pair=0;pair<2;++pair){
+        u::V32NmadSemantic op{};op.op=operation;
+        op.dst={u::RegisterBank::PrimaryAttribute,uint8_t(pair)};
+        op.src1=op.dst;op.src2={u::RegisterBank::PrimaryAttribute,uint8_t(pair+2)};
+        op.dest_mask=3;
+        op.src1_swizzle={{u::SwizzleChannel::X,u::SwizzleChannel::Y,u::SwizzleChannel::Zero,u::SwizzleChannel::Zero}};
+        if(!p.instruction(op))return false;
+    }
+    u::VpckSemantic output{};output.dst={u::RegisterBank::PrimaryAttribute,0};
+    output.src1=output.dst;output.src2={u::RegisterBank::PrimaryAttribute,1};
+    output.src_format=u::PackFormat::F32;output.dst_format=u::PackFormat::F16;
+    output.dest_mask=15;output.no_schedule=false;output.end=false;
+    if(!p.instruction(output))return false;
+    const uint8_t interface_block[32]={0,0,0,0,0,0,0,0,0,0,1,4,2,0,2,0,
+        4,0,0,0,0,0xf9,0,0,0,0,0,0,0xc0,0,0,0};
+    const uint8_t additional_input[16]={0x30,0,0,0,1,0xf9,0,0,1,0,0,0,0xc0,0,0,0};
+    const uint8_t extension[8]={0x30};
+    const uint16_t query[16]={0x0301,0x0301};
+    const g::ParameterDesc parameters[]={{"dualTexture0",2,0,4,0,1,0,1,0},{"dualTexture1",2,0,4,0,1,0,1,1}};
+    g::ProgramImage image{};image.type=g::ProgramType::Fragment;image.minor_version=5;image.sdk_version=0x0300;
+    image.program_flags=0x00180801;image.texunit_flags[0]=0x11;
+    image.primary_register_count=8;image.primary_phase_count=1;image.compiler_version_raw=0x00033a90;
+    image.interface_block=interface_block;image.interface_block_size=sizeof(interface_block);
+    image.fragment_additional_inputs=1;image.fragment_input_components=4;
+    image.fragment_additional_input_records=additional_input;image.fragment_additional_input_records_size=sizeof(additional_input);
+    image.fragment_interface_extension=extension;image.fragment_interface_extension_size=sizeof(extension);
+    image.sampler_query_info=query;image.sampler_query_info_count=16;
+    image.primary_instructions=p.words().data();image.primary_instruction_count=p.words().size();
+    image.parameters=parameters;image.parameter_count=2;
+    result.gxp.resize(g::required_size(image));
+    return !result.gxp.empty()&&g::write_program(image,result.gxp.data(),result.gxp.size());
+}
 int main(int argc,char** argv){
     if(argc!=2)return 2;
-    IrCompileResult clip,alpha,color,color_fragment,affine;
+    IrCompileResult clip,alpha,color,color_fragment,affine,dual,multiply,minimum,maximum;
     if(!compile_vertex_passthrough_varying({"clipPosition",4,0,11,0},{"clipUV",2,4,14,0},
             IrVaryingSemantic::TexCoord,0,0,clip)){
         std::cerr<<clip.error<<"\n";return 1;
@@ -78,9 +141,14 @@ int main(int argc,char** argv){
         std::cerr<<"clip color: "<<color.error<<"\n";return 1;
     }
     if(!affine_fragment(affine)){std::cerr<<"affine profile encoding failed\n";return 1;}
+    if(!dual_vertex(dual)||!dual_fragment(vsc::usse::VectorOp::Mul,multiply)||
+       !dual_fragment(vsc::usse::VectorOp::Min,minimum)||!dual_fragment(vsc::usse::VectorOp::Max,maximum)){
+        std::cerr<<"dual-sample profile encoding failed\n";return 1;
+    }
     std::ofstream out(argv[1]);
     out<<"// Generated by generate-native-shaders.cpp; open-shacccg MIT.\n#pragma once\n";
     emit(out,"clip_uv_gxp",clip);emit(out,"alpha_tint_gxp",alpha);emit(out,"clip_color_gxp",color);emit(out,"float_color_f_gxp",color_fragment);emit(out,"affine_texture_gxp",affine);
+    emit(out,"dual_uv_gxp",dual);emit(out,"dual_mul_gxp",multiply);emit(out,"dual_min_gxp",minimum);emit(out,"dual_max_gxp",maximum);
     std::cout<<"generic clip UV "<<clip.gxp.size()<<" bytes; alpha-test "<<alpha.gxp.size()<<" bytes; float color "<<color.gxp.size()<<"/"<<color_fragment.gxp.size()<<" bytes; affine "<<affine.gxp.size()<<" bytes\n";
     return out?0:1;
 }

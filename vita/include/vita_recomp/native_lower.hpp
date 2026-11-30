@@ -5,7 +5,7 @@ namespace vita_recomp::render {
 // to existing GXM color/texture/tint shaders. Unknown expressions remain
 // programmable. No title-specific shader signatures or guessed outputs.
 enum class NativeLower : uint8_t { unsupported, supported, invisible };
-struct NativeCapabilities {bool clip_uv=false,alpha_cut=false,clip_alpha_cut=false,float_color=false,affine_texture=false,clip_affine_texture=false;};
+struct NativeCapabilities {bool clip_uv=false,alpha_cut=false,clip_alpha_cut=false,float_color=false,affine_texture=false,clip_affine_texture=false;uint8_t texture_combine_mask=0;bool affine_wide=false,clip_affine_wide=false;uint8_t texture_combine_flat_mask=0;};
 // A target can retain valid native depth even when a CPU color-only
 // operation invalidates the native color. Synchronization is independent.
 struct HybridValidity {
@@ -24,6 +24,7 @@ struct HybridValidity {
 class NativeTextureViews {
 public:
     std::shared_ptr<const Texture> get(const std::shared_ptr<const Texture>&,uint16_t channels);
+    std::optional<uint32_t> constant_color(const std::shared_ptr<const Texture>&);
     std::shared_ptr<const Texture> bake_point(const std::shared_ptr<const Texture>&,const FragmentPlan&);
     size_t count()const noexcept{return entries_.size();}
     size_t bake_count()const noexcept{return baked_.size();}
@@ -31,6 +32,8 @@ public:
 private:
     struct Entry {std::weak_ptr<const Texture> source;uint16_t channels;std::shared_ptr<const Texture> view;};
     std::vector<Entry> entries_;
+    struct UniformTexture {std::weak_ptr<const Texture> source;std::optional<uint32_t> color;};
+    std::vector<UniformTexture> uniform_textures_;
     struct Baked {std::weak_ptr<const Texture> source;FragmentPlan plan;std::shared_ptr<const Texture> view;};
     std::vector<Baked> baked_;
     size_t baked_bytes_=0,bake_hits_=0;

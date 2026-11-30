@@ -32,6 +32,8 @@ static_assert(sizeof(Vertex)==44);
 using Matrix=std::array<float,16>;
 constexpr Matrix identity={1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
 enum class Material:uint8_t {color,texture};
+// Two independently filtered samples, combined in the native fragment stage.
+enum class TextureCombine:uint8_t {none,multiply,minimum,maximum};
 enum class Blend:uint8_t {opaque,alpha,additive};
 enum class Depth:uint8_t {never,less,equal,less_equal,greater,not_equal,greater_equal,always};
 enum class Cull:uint8_t {none,clockwise,counterclockwise};
@@ -89,6 +91,11 @@ struct Draw {
     bool affine_texture=false;
     bool float_color=false; // float4 homogeneous COLOR profile
     bool depth_clamp=false; // programmable D24 depth when guest clipping is disabled
+    TextureCombine texture_combine=TextureCombine::none;
+    uint16_t second_texture_slot=0;
+    Filter second_filter=Filter::point;
+    Address second_u=Address::clamp,second_v=Address::clamp;
+    // In the dual-sample profile float_rgba carries (u0,v0,u1,v1).
 };
 uint32_t effective_blend_word(const Draw&) noexcept;
 bool valid_blend_word(uint32_t) noexcept;
@@ -160,9 +167,28 @@ struct ReferenceSurface {
     std::vector<uint16_t> writes;
 };
 void reference_submit(const Frame&,ReferenceSurface&,uint32_t w,uint32_t h,bool preserve,bool track_writes=false,bool metadata_only=false,bool track_color=false,bool compile_fragments=true,unsigned raster_workers=3);
+// Bounded exact memoization for expensive programmable draw packets. Cache
+// input planes only when consumed, and replay the independently rasterized
+// dirty planes, never a guessed color or a prior frame's framebuffer.
+class ReferenceDrawCache {
+public:
+    ReferenceDrawCache();
+    ~ReferenceDrawCache();
+    ReferenceDrawCache(const ReferenceDrawCache&)=delete;
+    ReferenceDrawCache& operator=(const ReferenceDrawCache&)=delete;
+    bool submit(const Frame&,const Draw&,ReferenceSurface&,bool track_writes);
+    bool replay_full_color(const Frame&,const Draw&,ReferenceSurface&,bool track_writes);
+    size_t hits() const noexcept;
+    size_t misses() const noexcept;
+    size_t bytes() const noexcept;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 Frame clear_frame(uint32_t rgba);
 // Proof for the leading two triangles: can skip preservation of prior color.
 bool fully_overwrites_target(const Frame&) noexcept;
+bool fully_overwrites_target(const Frame&,uint32_t width,uint32_t height) noexcept;
 // Stronger proof for replacing an aliased logical EDRAM mapping.
 bool fully_overwrites_planes(const Frame&) noexcept;
 // Independent proof that old depth AND stencil cannot affect the result.

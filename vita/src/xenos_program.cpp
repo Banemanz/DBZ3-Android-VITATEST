@@ -208,28 +208,51 @@ ShaderResult execute_program(const ShaderProgram& p,const ShaderBindings& bindin
                 bool rel=(i.b>>(preceding?30:31))&1;
                 return int(raw(n))+((rel&&(i.b&(1u<<29)))?address:0);
             };
+            // Resolve register/constant pointers, modifiers and swizzles
+            // once per issued ALU, rather than once for each scalar lane.
+            // The register file is not modified until the paired units
+            // have completed, so these pointers retain pre-ALU semantics.
+            struct Source {const ShaderVec* values;unsigned swizzle;bool absolute,negative;};
+            const ShaderVec zero{};
+            Source sources[3];
+            for(unsigned n=0;n<3;++n){
+                const auto index=raw(n);
+                const ShaderVec* values;
+                if(temp(n))values=&r[index&63];
+                else{
+                    const int ci=cidx(n);
+                    values=ci>=0&&ci<512?&u.values[unsigned(ci)]:&zero;
+                }
+                sources[n]={values,sw(n),bool(temp(n)?index&128:i.a&128),neg(n)};
+            }
             auto src=[&](unsigned n,unsigned lane){
-                unsigned k=comp(sw(n),lane);float v=temp(n)?r[raw(n)&63][k]:constant(cidx(n),k);
-                if(temp(n)?(raw(n)&128):(i.a&128))v=std::abs(v);
-                return neg(n)?-flush(v):flush(v);
+                const auto& source=sources[n];
+                float v=(*source.values)[comp(source.swizzle,lane)];
+                if(source.absolute)v=std::abs(v);
+                return source.negative?-flush(v):flush(v);
             };
             ShaderVec vec{};
             bool new_pred=predicate;int new_address=address;
             if(maskv||(vop>=20&&vop<=27)||vop==29){
-                ShaderVec a{},b{},c{};
-                for(unsigned j=0;j<4;++j){a[j]=src(0,j);if(vop<=7||vop>=11)b[j]=src(1,j);if((vop>=11&&vop<=14)||vop==17)c[j]=src(2,j);}
-                if(vop<=14)for(unsigned j=0;j<4;++j){
-                    float x=a[j],y=b[j],z=c[j];
-                    switch(vop){case 0:vec[j]=x+y;break;case 1:vec[j]=mul(x,y);break;case 2:vec[j]=maxf(x,y);break;case 3:vec[j]=minf(x,y);break;
-                    case 4:vec[j]=float(x==y);break;case 5:vec[j]=float(x>y);break;case 6:vec[j]=float(x>=y);break;case 7:vec[j]=float(x!=y);break;
-                    case 8:vec[j]=x-std::floor(x);break;case 9:vec[j]=std::trunc(x);break;case 10:vec[j]=std::floor(x);break;
-                    case 11:vec[j]=mul(x,y)+z;break;case 12:vec[j]=x==0?y:z;break;case 13:vec[j]=x>=0?y:z;break;case 14:vec[j]=x>0?y:z;break;}
+                if(vop<=14){
+                    // Ordinary component-wise operations have no side
+                    // effects outside the vector export/write mask.
+                    for(unsigned j=0;j<4;++j)if(maskv&(1u<<j)){
+                        const float x=src(0,j),y=(vop<=7||vop>=11)?src(1,j):0.f,z=vop>=11?src(2,j):0.f;
+                        switch(vop){case 0:vec[j]=x+y;break;case 1:vec[j]=mul(x,y);break;case 2:vec[j]=maxf(x,y);break;case 3:vec[j]=minf(x,y);break;
+                        case 4:vec[j]=float(x==y);break;case 5:vec[j]=float(x>y);break;case 6:vec[j]=float(x>=y);break;case 7:vec[j]=float(x!=y);break;
+                        case 8:vec[j]=x-std::floor(x);break;case 9:vec[j]=std::trunc(x);break;case 10:vec[j]=std::floor(x);break;
+                        case 11:vec[j]=mul(x,y)+z;break;case 12:vec[j]=x==0?y:z;break;case 13:vec[j]=x>=0?y:z;break;case 14:vec[j]=x>0?y:z;break;}
+                    }
                 }else if(vop<=17){
                     unsigned n=vop==15?4:vop==16?3:2;float d=0;
-                    for(unsigned j=0;j<n;++j)d+=mul(a[j],b[j]);
-                    if(vop==17)d+=c[0];
+                    for(unsigned j=0;j<n;++j)d+=mul(src(0,j),src(1,j));
+                    if(vop==17)d+=src(2,0);
                     vec.fill(d);
-                }else if(vop==18){
+                }else{
+                    ShaderVec a{},b{};
+                    for(unsigned j=0;j<4;++j){a[j]=src(0,j);if(vop!=18&&vop!=19)b[j]=src(1,j);}
+                    if(vop==18){
                     // Cube coordinate ALU is independent of cube sampling.
                     float x=a[2],y=a[3],z=a[0],ax=std::abs(x),ay=std::abs(y),az=std::abs(z);
                     if(az>=ax&&az>=ay)vec={-y,z<0?-x:x,2*z,z<0?5.f:4.f};
@@ -250,6 +273,7 @@ ShaderResult execute_program(const ShaderProgram& p,const ShaderBindings& bindin
                 }else if(vop==28)vec={1,mul(a[1],b[1]),a[2],b[3]};
                 else if(vop==29){new_address=int(std::floor(std::clamp(std::isnan(a[3])?0.f:a[3],-256.f,255.f)+.5f));for(unsigned j=0;j<4;++j)vec[j]=maxf(a[j],b[j]);}
                 else throw std::invalid_argument("unsupported vector ALU");
+                }
             }
             float x=0,y=0,s=previous;
             if(sop>=42&&sop<=47){
@@ -324,6 +348,7 @@ float eval_scalar(FOp op,float a,float b,float c){
                 else if(op==FOp::reciprocal_zero||op==FOp::rsqrt_zero)x=std::copysign(0.f,x);
             }return x;
         }
+        case FOp::mul_prev_guard:return b==-FLT_MAX||!std::isfinite(b)||!std::isfinite(c)||c<=0?-FLT_MAX:mul(a,b);
         case FOp::sqrt:return std::sqrt(a);case FOp::sin:return std::sin(a);case FOp::cos:return std::cos(a);
         default:throw std::logic_error("invalid compiled scalar operation");
     }
@@ -334,7 +359,7 @@ unsigned operands(FOp op){
     if(op==FOp::sample)return 2;
     switch(op){
         case FOp::add:case FOp::mul:case FOp::max:case FOp::min:case FOp::eq:case FOp::gt:case FOp::ge:case FOp::ne:case FOp::sub:return 2;
-        case FOp::select_eq:case FOp::select_ge:case FOp::select_gt:return 3;
+        case FOp::select_eq:case FOp::select_ge:case FOp::select_gt:case FOp::mul_prev_guard:return 3;
         default:return 1;
     }
 }
@@ -351,6 +376,12 @@ struct FragmentBuilder {
     Id alu(FOp op,Id a,Id b=0,Id c=0){
         unsigned count=operands(op);
         auto& n=plan.nodes;
+        if(n[a].op==FOp::literal){
+            const float x=n[a].value;
+            if(op==FOp::select_eq)return x==0?b:c;
+            if(op==FOp::select_ge)return x>=0?b:c;
+            if(op==FOp::select_gt)return x>0?b:c;
+        }
         if(n[a].op==FOp::literal&&(count<2||n[b].op==FOp::literal)&&(count<3||n[c].op==FOp::literal))
             return literal(eval_scalar(op,n[a].value,count>=2?n[b].value:0,count>=3?n[c].value:0));
         if((op==FOp::max||op==FOp::min)&&a==b)return a;
@@ -367,7 +398,7 @@ struct FragmentBuilder {
         // this preserves resource checking and callback ordering.
         auto& n=plan.nodes;std::vector<uint8_t> live(n.size());
         for(auto i:plan.color)live[i]=1;
-        for(size_t i=0;i<n.size();++i)if(n[i].op==FOp::sample)live[i]=1;
+        for(size_t i=0;i<n.size();++i)if(n[i].op==FOp::sample||n[i].op==FOp::kill_if)live[i]=1;
         for(size_t i=n.size();i-->0;)if(live[i]){
             auto& x=n[i];unsigned k=operands(x.op);
             if(k)live[x.a]=1;
@@ -390,7 +421,7 @@ struct FragmentBuilder {
 };
 }
 std::optional<FragmentPlan> prepare_fragment(const ShaderProgram& p,const ShaderUniforms& u){
-    if(p.vertex||p.may_discard||p.requires_vertex_patch)return {};
+    if(p.vertex||p.requires_vertex_patch)return {};
     try{
         FragmentBuilder f;using Id=FragmentBuilder::Id;using Vec=FragmentBuilder::Vec;
         const auto zero=f.literal(0),one=f.literal(1);
@@ -398,15 +429,19 @@ std::optional<FragmentPlan> prepare_fragment(const ShaderProgram& p,const Shader
         f.plan.color.fill(zero);
         for(unsigned j=0;j<16;++j)if(p.input_read_mask&(1u<<j))
             for(unsigned k=0;k<4;++k)r[j][k]=f.emit({FOp::input,uint16_t(4*j+k)});
-        Id previous=zero;
+        Id previous=zero,predicate=zero;
+        auto literal=[&](Id id){return f.plan.nodes[id].op==FOp::literal;};
+        auto truth=[&](Id id){return f.plan.nodes[id].value!=0;};
+        auto choose=[&](Id active,Id yes,Id no){return f.alu(FOp::select_eq,active,no,yes);};
         for(const auto& clause:p.clauses){
             unsigned kind=clause.kind&3;bool cond=(clause.kind&4)!=0;
-            if(kind==2)return {};
+            if(kind==2){if(!literal(predicate))return {};if(truth(predicate)!=cond)continue;}
             if(kind==1&&bool((u.booleans[clause.condition>>5]>>(clause.condition&31))&1)!=cond)continue;
             for(unsigned ni=0;ni<clause.count;++ni){
                 const auto& i=p.ops[clause.first+ni];
                 if(i.fetch){
-                    if((i.a&31)!=1||(i.b>>31))return {};
+                    if((i.a&31)!=1)return {};
+                    if(i.b>>31){if(!literal(predicate))return {};if(truth(predicate)!=bool(i.c>>31))continue;}
                     const auto coords=r[(i.a>>5)&63];
                     auto fetch=uint16_t(f.plan.fetches.size());
                     f.plan.fetches.push_back({uint8_t((i.a>>20)&31),uint8_t((i.b>>12)&3),uint8_t((i.b>>14)&3),
@@ -417,9 +452,15 @@ std::optional<FragmentPlan> prepare_fragment(const ShaderProgram& p,const Shader
                     for(unsigned j=0;j<4;++j){unsigned sw=(i.b>>(3*j))&7;if(sw<4)dst[j]=values[sw];else if(sw<6)dst[j]=sw==4?zero:one;}
                     continue;
                 }
-                if(i.b&(1u<<28))return {};
+                Id active=one;
+                if(i.b&(1u<<28)){
+                    bool wanted=(i.b>>27)&1;
+                    if(literal(predicate)){if(truth(predicate)!=wanted)continue;}
+                    else active=wanted?predicate:f.alu(FOp::eq,predicate,zero);
+                }
                 unsigned vop=(i.c>>24)&31,sop=i.a>>26,vm=(i.a>>16)&15,sm=(i.a>>20)&15;
-                if((vop>=20&&vop<=27)||vop==29||(sop>=23&&sop<=24)||(sop>=27&&sop<=39)||sop==4)return {};
+                if(vop==29||(sop>=23&&sop<=24))return {};
+                Id new_pred=predicate;
                 bool ex=i.a&0x8000;unsigned mv=ex?vm&~sm:vm,ms=ex?sm&~vm:sm;
                 auto src=[&](unsigned n,unsigned lane){
                     unsigned raw=(i.c>>(16-8*n))&255,sw=(i.b>>(16-8*n))&255,k=comp(sw,lane);
@@ -431,7 +472,20 @@ std::optional<FragmentPlan> prepare_fragment(const ShaderProgram& p,const Shader
                     return a;
                 };
                 Vec vec{};vec.fill(zero);
-                if(mv){
+                if(vop>=24&&vop<=27){
+                    Id kill=zero;
+                    constexpr FOp compares[]={FOp::eq,FOp::gt,FOp::ge,FOp::ne};
+                    for(unsigned j=0;j<4;++j)kill=f.alu(FOp::max,kill,f.alu(compares[vop-24],src(0,j),src(1,j)));
+                    f.emit({FOp::kill_if,choose(active,kill,zero)});f.plan.may_discard=true;
+                    vec.fill(zero); // surviving fragments always produce zero
+                }else if(vop>=20&&vop<=23){
+                    constexpr FOp cmp[]={FOp::eq,FOp::ne,FOp::gt,FOp::ge};
+                    auto both=[&](unsigned lane){
+                        return f.alu(FOp::mul,f.alu(FOp::eq,src(0,lane),zero),
+                                              f.alu(cmp[vop-20],src(1,lane),zero));
+                    };
+                    new_pred=both(3);vec.fill(choose(both(0),zero,f.alu(FOp::add,src(0,0),one)));
+                }else if(mv){
                     Vec a{},b{},c{};
                     for(unsigned j=0;j<4;++j){a[j]=src(0,j);if(vop<=7||vop>=11)b[j]=src(1,j);if((vop>=11&&vop<=14)||vop==17)c[j]=src(2,j);}
                     if(vop<=14){
@@ -441,8 +495,13 @@ std::optional<FragmentPlan> prepare_fragment(const ShaderProgram& p,const Shader
                         Id dot=zero;for(unsigned j=0;j<(vop==15?4u:vop==16?3u:2u);++j)dot=f.alu(FOp::add,dot,f.alu(FOp::mul,a[j],b[j]));
                         if(vop==17)dot=f.alu(FOp::add,dot,c[0]);
                         vec.fill(dot);
+                    }else if(vop==19){
+                        Id x=choose(f.alu(FOp::ge,a[2],a[3]),a[2],a[3]);
+                        Id c1=f.alu(FOp::mul,f.alu(FOp::ge,a[1],a[2]),f.alu(FOp::ge,a[1],a[3]));
+                        Id c0=f.alu(FOp::mul,f.alu(FOp::ge,a[0],a[1]),f.alu(FOp::mul,f.alu(FOp::ge,a[0],a[2]),f.alu(FOp::ge,a[0],a[3])));
+                        vec.fill(choose(c0,a[0],choose(c1,a[1],x)));
                     }else if(vop==28)vec={one,f.alu(FOp::mul,a[1],b[1]),a[2],b[3]};
-                    else return {}; // cube and NaN-sensitive MAX4 use oracle
+                    else return {}; // cube coordinate ALU uses oracle
                 }
                 Id scalar=previous;
                 if(sop!=50){
@@ -457,6 +516,7 @@ std::optional<FragmentPlan> prepare_fragment(const ShaderProgram& p,const Shader
                     switch(sop){
                         case 0:case 44:case 45:scalar=f.alu(FOp::add,a,b);break;case 1:scalar=f.alu(FOp::add,a,previous);break;
                         case 2:case 42:case 43:scalar=f.alu(FOp::mul,a,b);break;case 3:scalar=f.alu(FOp::mul,a,previous);break;
+                        case 4:scalar=f.alu(FOp::mul_prev_guard,a,previous,b);break;
                         case 5:scalar=f.alu(FOp::max,a,b);break;case 6:scalar=f.alu(FOp::min,a,b);break;
                         case 7:case 8:case 9:case 10:scalar=f.alu(FOp(unsigned(FOp::eq)+sop-7),a,zero);break;
                         case 11:case 12:case 13:scalar=f.alu(FOp(unsigned(FOp::fract)+sop-11),a);break;
@@ -466,26 +526,51 @@ std::optional<FragmentPlan> prepare_fragment(const ShaderProgram& p,const Shader
                             scalar=f.alu(ops[sop-17],a);break;
                         }
                         case 25:case 46:case 47:scalar=f.alu(FOp::sub,a,b);break;case 26:scalar=f.alu(FOp::sub,a,previous);break;
+                        case 27:case 28:case 29:case 30:{
+                            constexpr FOp cmp[]={FOp::eq,FOp::ne,FOp::gt,FOp::ge};
+                            new_pred=f.alu(cmp[sop-27],a,zero);scalar=f.alu(FOp::eq,new_pred,zero);break;
+                        }
+                        case 31:new_pred=f.alu(FOp::eq,a,one);scalar=choose(new_pred,zero,choose(f.alu(FOp::eq,a,zero),one,a));break;
+                        case 32:scalar=f.alu(FOp::sub,a,one);new_pred=f.alu(FOp::ge,zero,scalar);scalar=choose(new_pred,zero,scalar);break;
+                        case 33:new_pred=zero;scalar=f.literal(FLT_MAX);break;
+                        case 34:new_pred=f.alu(FOp::eq,a,zero);scalar=choose(new_pred,zero,a);break;
+                        case 35:case 36:case 37:case 38:case 39:{
+                            constexpr FOp compares[]={FOp::eq,FOp::gt,FOp::ge,FOp::ne,FOp::eq};
+                            auto kill=f.alu(compares[sop-35],a,sop==39?one:zero);
+                            f.emit({FOp::kill_if,choose(active,kill,zero)});f.plan.may_discard=true;scalar=zero;break;
+                        }
                         case 40:scalar=f.alu(FOp::sqrt,a);break;case 48:scalar=f.alu(FOp::sin,a);break;case 49:scalar=f.alu(FOp::cos,a);break;
                         default:return {};
                     }
                 }
-                previous=scalar;
+                previous=choose(active,scalar,previous);
+                predicate=choose(active,new_pred,predicate);
                 if(i.a&(1u<<24))for(auto& a:vec)a=f.alu(FOp::sat,a);
                 if(i.a&(1u<<25))scalar=f.alu(FOp::sat,scalar);
                 if(ex){
                     if((i.a&63)!=0)return {};
                     unsigned zeros=(i.a&0x4000)?15u&~(vm|sm):0,ones=vm&sm;
-                    f.plan.color_mask|=uint8_t(mv|ms|zeros|ones);
-                    for(unsigned j=0;j<4;++j){unsigned bit=1u<<j;if(mv&bit)f.plan.color[j]=vec[j];else if(ms&bit)f.plan.color[j]=scalar;else if(zeros&bit)f.plan.color[j]=zero;else if(ones&bit)f.plan.color[j]=one;}
-                }else for(unsigned j=0;j<4;++j){if(mv&(1u<<j))r[i.a&63][j]=vec[j];if(ms&(1u<<j))r[(i.a>>8)&63][j]=scalar;}
+                    const unsigned mask=mv|ms|zeros|ones;
+                    // A dynamic write can merge already-defined outputs,
+                    // but cannot promise a color lane was exported at all.
+                    if(active!=one&&(f.plan.color_mask&mask)!=mask)return {};
+                    f.plan.color_mask|=uint8_t(mask);
+                    for(unsigned j=0;j<4;++j){unsigned bit=1u<<j;
+                        if(mask&bit){auto next=(mv&bit)?vec[j]:(ms&bit)?scalar:(zeros&bit)?zero:one;
+                            f.plan.color[j]=choose(active,next,f.plan.color[j]);}
+                    }
+                }else for(unsigned j=0;j<4;++j){
+                    if(mv&(1u<<j))r[i.a&63][j]=choose(active,vec[j],r[i.a&63][j]);
+                    if(ms&(1u<<j))r[(i.a>>8)&63][j]=choose(active,scalar,r[(i.a>>8)&63][j]);
+                }
             }
             if(clause.end)break;
         }
         f.compact();return std::move(f.plan);
     }catch(const std::length_error&){return {};}
 }
-ShaderVec FragmentPlan::evaluate(const ShaderBindings& bindings,const ShaderVaryings& in,std::vector<float>& scratch)const{
+ShaderVec FragmentPlan::evaluate(const ShaderBindings& bindings,const ShaderVaryings& in,std::vector<float>& scratch,bool* discarded)const{
+    if(discarded)*discarded=false;
     if(scratch.size()!=nodes.size())scratch.resize(nodes.size());
     // Each fetch is directly followed by its live output lanes (after
     // compaction), so one local vector suffices; no per-pixel allocation.
@@ -502,6 +587,9 @@ ShaderVec FragmentPlan::evaluate(const ShaderBindings& bindings,const ShaderVary
                 scratch[j]=0;break;
             }
             case Op::sample_lane:scratch[j]=sample[n.b];break;
+            case Op::kill_if:
+                if(scratch[n.a]!=0){if(discarded)*discarded=true;return {};}
+                scratch[j]=0;break;
             default:{
                 scratch[j]=eval_scalar(n.op,scratch[n.a],scratch[n.b],scratch[n.c]);break;
             }

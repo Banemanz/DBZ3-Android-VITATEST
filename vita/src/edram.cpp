@@ -234,6 +234,11 @@ uint32_t EdramBacking::read(size_t address,uint32_t initial)const noexcept{
     const auto& tile=tiles_[address/tile_words];auto word=address%tile_words;
     return tile&&tile->valid[word]?tile->words[word]:initial;
 }
+bool EdramBacking::has_tiles(size_t first,size_t count)const noexcept{
+    if(first>=tile_count||count>tile_count-first)return false;
+    for(size_t i=first;i<first+count;++i)if(tiles_[i])return true;
+    return false;
+}
 void EdramBacking::write(size_t address,uint32_t value,uint32_t mask,uint32_t initial){
     if(!mask)return;
     if(address>=tile_count*tile_words)throw std::invalid_argument("EDRAM backing write extent");
@@ -252,13 +257,19 @@ ReferenceTargetRenderer::Entry& ReferenceTargetRenderer::open_target(const Targe
     s.depth.assign(n,1.f);s.stencil.assign(n,0);
     if(backing_){
         s.writes.assign(n,0);
-        if(backing_->bytes()){
+        // Avoid a full tiled read for freshly bound planes just because
+        // an unrelated EDRAM range was archived earlier.
+        const auto tile_count=target_tiles(t);
+        const bool has_color=backing_->has_tiles(t.color_base,tile_count),has_depth=backing_->has_tiles(t.depth_base,tile_count);
+        if(has_color||has_depth){
             const PhysicalPlane color(t,false),depth(t,true);
             for(uint32_t y=0;y<t.height;++y)for(uint32_t x=0;x<t.width;++x){
                 size_t i=size_t(y)*t.width+x;
-                s.color.rgba[i]=backing_->read(color.address(x,y,0),initial_color);
-                auto z=backing_->read(depth.address(x,y,0),initial_depth);
-                s.stencil[i]=uint8_t(z);s.depth[i]=unpack_depth(z);
+                if(has_color)s.color.rgba[i]=backing_->read(color.address(x,y,0),initial_color);
+                if(has_depth){
+                    auto z=backing_->read(depth.address(x,y,0),initial_depth);
+                    s.stencil[i]=uint8_t(z);s.depth[i]=unpack_depth(z);
+                }
             }
         }
     }
@@ -284,6 +295,30 @@ void ReferenceTargetRenderer::archive(Entry& e){
         }
     }
 }
+void ReferenceTargetRenderer::raster(const Frame& f,Entry& e,bool preserve){
+    // Preserve draw ordering; only programmable small-mesh passes attempt
+    // replay. Native-lowered runs stay on the ordinary fast path.
+    if(!preserve||std::none_of(f.draws.begin(),f.draws.end(),[](const Draw& d){return bool(d.programmable);})){
+        reference_submit(f,e.surface,e.spec.width,e.spec.height,preserve,bool(backing_));return;
+    }
+    for(const auto& d:f.draws){
+        if(replay_cache_.submit(f,d,e.surface,bool(backing_)))continue;
+        Frame single=f;single.draws={d};
+        reference_submit(single,e.surface,e.spec.width,e.spec.height,true,bool(backing_));
+    }
+}
+bool ReferenceTargetRenderer::replay_full_color(const TargetSpec& spec,const Frame& frame){
+    if(frame.draws.size()!=1||!frame.draws[0].programmable||(!replay_cache_.hits()&&!replay_cache_.misses()))return false;
+    const auto& d=frame.draws[0];
+    for(auto& e:targets_)if(e.spec==spec){
+        if(native_needs_depth(d))flush_metadata(e);
+        if(replay_cache_.replay_full_color(frame,d,e.surface,bool(backing_))){
+            e.full_color=true;++submissions_;return true;
+        }
+        return false;
+    }
+    return false;
+}
 void ReferenceTargetRenderer::submit(const TargetSpec& t,const Frame& f,bool preserve){
     validate_target(t);
     auto it=std::find_if(targets_.begin(),targets_.end(),[&](const auto& e){return e.spec==t;});
@@ -293,14 +328,18 @@ void ReferenceTargetRenderer::submit(const TargetSpec& t,const Frame& f,bool pre
         // clearing of any archived physical sample. Native-only remains
         // the old deterministic initial surface.
         auto& entry=open_target(t);
-        reference_submit(f,entry.surface,t.width,t.height,true,bool(backing_));
-        if(fully_overwrites_target(f))entry.full_color=true;
+        raster(f,entry,true);
+        if(fully_overwrites_target(f,t.width,t.height))entry.full_color=true;
         ++submissions_;return;
     }
     if(!preserve||fully_overwrites_planes(f))drop_metadata(*it);
-    else flush_metadata(*it);
-    reference_submit(f,it->surface,t.width,t.height,preserve,bool(backing_));
-    if(!preserve||fully_overwrites_target(f))it->full_color=true;
+    else if(std::any_of(f.draws.begin(),f.draws.end(),native_needs_depth))flush_metadata(*it);
+    // Depth-independent CPU overlays neither consume nor alter the
+    // journaled depth/stencil. Their color coverage ORs into the same
+    // masks and cannot invalidate pending metadata. Leave the journal
+    // intact until a real depth consumer/ownership transfer.
+    raster(f,*it,preserve);
+    if(!preserve||fully_overwrites_target(f,t.width,t.height))it->full_color=true;
     ++submissions_;
 }
 void ReferenceTargetRenderer::prepare_native(const TargetSpec& t,bool preserve){
@@ -365,7 +404,7 @@ void ReferenceTargetRenderer::update_metadata(const TargetSpec& t,const Frame& f
     for(auto& e:targets_)if(e.spec==t){
         flush_metadata(e);
         reference_submit(f,e.surface,t.width,t.height,true,bool(backing_),true,t.samples_log2&&!e.full_color);
-        if(t.samples_log2&&fully_overwrites_target(f))e.full_color=true;
+        if(t.samples_log2&&fully_overwrites_target(f,t.width,t.height))e.full_color=true;
         return;
     }
     throw std::invalid_argument("unknown native metadata target");
@@ -374,7 +413,7 @@ void ReferenceTargetRenderer::defer_metadata(const TargetSpec& t,const Frame& f)
     for(auto& e:targets_)if(e.spec==t){
         // A guaranteed full color quad covers every lane, irrespective of
         // previous samples. Color writes are a union; no raster needed.
-        if(t.samples_log2&&fully_overwrites_target(f)){
+        if(t.samples_log2&&!e.full_color&&fully_overwrites_target(f,t.width,t.height)){
             e.full_color=true;
             for(auto& mask:e.surface.writes)mask|=15;
         }
@@ -389,6 +428,7 @@ void ReferenceTargetRenderer::defer_metadata(const TargetSpec& t,const Frame& f)
                 // Preserve actual alpha textures only when kill may occur.
                 if(!d.alpha_test){
                     pending.texture=Texture{1,1,{0xffffffff}};d.texture_slot=0;
+                    d.texture_combine=TextureCombine::none;d.second_texture_slot=0;
                 }else{
                     std::shared_ptr<const Texture> image=d.texture_slot?f.textures.at(d.texture_slot-1):
                         std::make_shared<const Texture>(f.texture);
@@ -527,7 +567,11 @@ EdramBridge::Entry* EdramBridge::bind_transfer(const TargetSpec& spec,bool resto
 }
 bool EdramBridge::synchronize(){
     if(!submit_pending())return false;
-    backend_.wait_gpu();return true;
+    if(!backend_.gpu_idle()){
+        RenderTimer wait{wait_us_};++sync_calls_;
+        backend_.wait_gpu();
+    }
+    return true;
 }
 bool EdramBridge::submit_pending(){
     if(pending_.complete())return true;
@@ -578,11 +622,17 @@ bool EdramBridge::present(const GpuRing& r,uint32_t physical,uint32_t w,uint32_t
         if(!backend_.present_frame(f))return false;
     }else if(!backend_.present(std::move(image)))return false;
     ++presents_;present_us_+=elapsed_us(start);++timed_frames_;
+    const auto stamp=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+        RenderClock::now().time_since_epoch()).count());
+    if(last_present_us_)wall_us_+=stamp-last_present_us_;
+    last_present_us_=stamp;
     if(log_&&(presents_<=5||presents_%30==0)){
-        std::fprintf(log_,"GPU FRAME %u %ux%u center=%08x sample_diff=%u/64 avg_us draw=%u submit=%u resolve=%u scanout=%u decodes=%u resolve_hits=%u\n",
+        std::fprintf(log_,"GPU FRAME %u %ux%u center=%08x sample_diff=%u/64 avg_us draw=%u submit=%u resolve=%u scanout=%u decodes=%u resolve_hits=%u wall=%llu wait=%llu waits=%u submissions=%u\n",
             unsigned(presents_),w,h,center,different,unsigned(draw_us_/timed_frames_),unsigned(submit_us_/timed_frames_),
-            unsigned(resolve_us_/timed_frames_),unsigned(present_us_/timed_frames_),unsigned(texture_decodes()),unsigned(resolved_texture_hits()));
-        std::fflush(log_);draw_us_=submit_us_=resolve_us_=present_us_=0;timed_frames_=0;
+            unsigned(resolve_us_/timed_frames_),unsigned(present_us_/timed_frames_),unsigned(texture_decodes()),unsigned(resolved_texture_hits()),
+            (unsigned long long)(presents_>1?wall_us_/timed_frames_:0),
+            (unsigned long long)(wait_us_/timed_frames_),sync_calls_,unsigned(submissions_));
+        std::fflush(log_);draw_us_=submit_us_=resolve_us_=present_us_=wall_us_=wait_us_=0;timed_frames_=sync_calls_=0;
     }
     return true;
 }

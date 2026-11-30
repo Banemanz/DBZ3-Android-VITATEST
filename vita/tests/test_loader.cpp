@@ -1092,6 +1092,31 @@ int main(int argc,char** argv){
             deferred.resolve_samples(deferred_spec,0,true)->rgba==eager.resolve_samples(deferred_spec,0,true)->rgba,
             "M35 full native depth/stencil overwrite drops previous journal without requiring color writes");
 
+        // An archived color/depth plane in an unrelated tile range
+        // must not seed the new cold target.
+        ReferenceTargetRenderer cold(true);
+        const TargetSpec first_target{0,8,32,32,32,0},second_target{64,72,32,32,32,0};
+        cold.submit(first_target,clear_frame(0xffbb6611),false);cold.discard(first_target);
+        check(cold.backing_bytes()!=0,"M37 prior EDRAM backing allocated");
+        cold.restore_edram_target(second_target);
+        const auto cold_color=cold.snapshot(second_target);
+        const auto cold_depth=cold.resolve_samples(second_target,0,true);
+        check(std::all_of(cold_color.rgba.begin(),cold_color.rgba.end(),[](uint32_t c){return c==0xff000000;})&&
+            std::all_of(cold_depth->rgba.begin(),cold_depth->rgba.end(),[](uint32_t c){return c==0xffffff00;}),
+            "M37 unrelated archived tiles preserve cold color/depth defaults");
+
+        // A CPU color overlay does not need native depth materialized.
+        // Confirm later depth consumption sees the same journal as eager.
+        deferred.defer_metadata(deferred_spec,depth_quad);eager.update_metadata(deferred_spec,depth_quad);
+        auto overlay_color=overlay;overlay_color.draws[0].depth=Depth::always;
+        auto replays=deferred.metadata_replayed();
+        deferred.submit(deferred_spec,overlay_color,true);eager.submit(deferred_spec,overlay_color,true);
+        check(deferred.deferred_metadata_count()==1&&deferred.metadata_replayed()==replays&&
+              deferred.snapshot(deferred_spec).rgba==eager.snapshot(deferred_spec).rgba,
+              "M37 CPU color-only draw preserves pending native depth journal");
+        check(deferred.resolve_samples(deferred_spec,0,true)->rgba==eager.resolve_samples(deferred_spec,0,true)->rgba,
+              "M37 deferred depth still exact after CPU color-only overlay");
+
         auto roundtrip=b.snapshot(flat);
         exact=true;
         for(unsigned y=0;y<flat.height;++y)for(unsigned x=0;x<flat.width;++x){
@@ -1832,6 +1857,32 @@ int main(int argc,char** argv){
         rptr=ring.read_pointer();packet(0x2d,{(2u<<16)|7u,1,2});
         check(ring.pump().state==GpuRing::State::unsupported&&ring.read_pointer()==rptr,"constant write crossing register bank is rejected atomically");
     }
+    {
+        using namespace render;
+        auto f=clear_frame(0xff178ac1);
+        f.draws[0].viewport=Viewport{160,160,-120,120,1,0};
+        f.draws[0].scissor=Scissor{0,0,320,240};
+        check(fully_overwrites_target(f,320,240),"M38 explicit full viewport/scissor proves full native coverage");
+        f.draws[0].viewport=Viewport{100,160.5f,-80,120.5f,1,0};
+        f.draws[0].scissor=Scissor{40,35,220,190};
+        ReferenceSurface fast,oracle;
+        reference_submit(clear_frame(0xff165432),fast,320,240,false,true);
+        fast.writes.assign(fast.writes.size(),0);oracle=fast;
+        reference_submit(f,fast,320,240,true,true);
+        auto triangles=f;
+        Draw second=triangles.draws[0];triangles.draws[0].count=3;second.first=3;second.count=3;
+        triangles.draws.push_back(second);
+        reference_submit(triangles,oracle,320,240,true,true);
+        check(fast.color.rgba==oracle.color.rgba&&fast.writes==oracle.writes,"M38 half-pixel rectangular fill matches triangle coverage");
+        f.draws[0].material=Material::texture;f.texture={1,1,{0xffffffff}};f.draws[0].depth_write=true;
+        f.draws[0].stencil_front=f.draws[0].stencil_back={Depth::always,StencilOp::keep,StencilOp::keep,StencilOp::replace,0x5a,255,0xf0};
+        triangles=f;second=triangles.draws[0];triangles.draws[0].count=3;second.first=3;second.count=3;triangles.draws.push_back(second);
+        reference_submit(clear_frame(0xff165432),fast,320,240,false,true);
+        fast.writes.assign(fast.writes.size(),0);oracle=fast;
+        reference_submit(f,fast,320,240,true,true,true,true);reference_submit(triangles,oracle,320,240,true,true,true,true);
+        float error=0;for(size_t i=0;i<fast.depth.size();++i)error=std::max(error,std::abs(fast.depth[i]-oracle.depth[i]));
+        check(error<=1e-6f&&fast.stencil==oracle.stencil&&fast.writes==oracle.writes,"M38 bulk rectangular metadata preserves depth and stencil coverage");
+    }
     // Generic programmable pipeline: independently authored shaders exercising
     // paired ALU and scalar predicate, two interpolators, multiple samplers,
     // immutable vertex and texture data, clip W, and alpha rejection.
@@ -2076,6 +2127,11 @@ int main(int argc,char** argv){
             if(kr==NativeLower::supported){
                 lowered.draws.back()=native;
                 check(reference_draw(f,64,64)==reference_draw(lowered,64,64),"M34 inline shader kill agrees with native alpha cutoff");
+                auto plan=prepare_fragment(*kill,p->uniforms);ReferenceSurface scalar,compiled;
+                reference_submit(f,scalar,320,240,false,true,false,false,false,1);
+                reference_submit(f,compiled,320,240,false,true);
+                check(plan&&plan->may_discard&&scalar.color.rgba==compiled.color.rgba&&scalar.depth==compiled.depth&&scalar.stencil==compiled.stencil&&scalar.writes==compiled.writes,
+                    "M38 compiled discard preserves color, depth, stencil and masks");
             }
 
             // Independent one-sampler scale+bias arithmetic, including
@@ -2106,6 +2162,16 @@ int main(int argc,char** argv){
             lowered=f;auto saturated=affine?lower_native_draw(f,d,lowered,native,{true,true,true,true,true,true},&views):NativeLower::unsupported;
             check(saturated==NativeLower::supported&&!native.affine_texture,
                 "M36 opaque point-baked output clamps out-of-range affine expression");
+            NativeCapabilities widecaps{true,true,true,true,true,true,0,true,true};
+            p->samplers[0].filter=Filter::linear;lowered=f;
+            auto wide=lower_native_draw(f,d,lowered,native,widecaps,&views);
+            check(wide==NativeLower::supported&&native.affine_texture,"M38 saturated opaque affine shader lowers without texel bake");
+            if(wide==NativeLower::supported){
+                lowered.draws.back()=native;auto a=reference_draw(f,160,96),b=reference_draw(lowered,160,96);
+                bool close=true;for(size_t i=0;i<a.size();++i)for(unsigned k=0;k<4;++k)
+                    close&=std::abs(int((a[i]>>(8*k))&255)-int((b[i]>>(8*k))&255))<=1;
+                check(close,"M38 wide affine results match oracle");
+            }
             d.blend=Blend::alpha;lowered=f;
             check(lower_native_draw(f,d,lowered,native,{true,true,true,true,true,true},&views)==NativeLower::unsupported,
                 "M36 out-of-range affine blending remains fail-closed");
@@ -2142,7 +2208,30 @@ int main(int argc,char** argv){
                 parity&=want.color==got&&want.color_mask==prepared->color_mask;
             }
             check(parity,"M36 multi-sampler DAG exactly matches original evaluator");
-            check(program&&!prepare_fragment(*program,u),"M36 predicate control remains on original interpreter");
+            bool predicate_exact=bool(program);
+            for(float flag:{0.f,1.f}){
+                u.values[0][3]=flag;auto control=prepare_fragment(*program,u);
+                auto oracle=execute_program(*program,ShaderBindings{&u},0,&input);
+                predicate_exact&=control&&control->evaluate(ShaderBindings{&u},input,scratch)==oracle.color&&control->color_mask==oracle.color_mask;
+            }
+            check(predicate_exact,"M38 compile constant-resolved predicate clauses with exact exports");
+            auto dynamic=decode_program(shader({
+                1u|(3u<<12),0x2000u,0,
+                write_export|mask|retain,0,maxv,
+                29u<<26,0,1u<<29,
+                write_export|mask|retain,(1u<<28)|(1u<<27),maxv|(3u<<30)}),false,error);
+            auto dynamic_plan=dynamic?prepare_fragment(*dynamic,u):std::optional<FragmentPlan>{};
+            bool dynamic_exact=bool(dynamic_plan),both_paths=false;
+            ShaderVec first_color{};
+            for(unsigned k=0;k<256&&dynamic_plan;++k){
+                auto in=input;in[0]={.25f,.75f,.5f,k<128?-1.f:1.f};
+                const auto oracle=execute_program(*dynamic,ShaderBindings{&u},0,&in);
+                auto actual=dynamic_plan->evaluate(ShaderBindings{&u},in,scratch);
+                dynamic_exact&=actual==oracle.color&&dynamic_plan->color_mask==oracle.color_mask;
+                if(!k)first_color=oracle.color;
+                else if(k>=128&&oracle.color!=first_color)both_paths=true;
+            }
+            check(dynamic_exact&&both_paths,"M38 dynamic predicated export merges exactly on both branches");
             // Nonlinear color expression, samples squared, can use an
             // immutable texture transformation at point sample time only.
             auto squared=decode_program(shader({
@@ -2199,6 +2288,216 @@ int main(int argc,char** argv){
             check(lower_native_draw(f,d,native,lower,{},&views)==NativeLower::unsupported,"M36 nonlinear linear-filtered shader must not bake");
             p->samplers[0].filter=Filter::point;d.blend=Blend::alpha;native=f;
             check(lower_native_draw(f,d,native,lower,{},&views)==NativeLower::unsupported,"M36 nonlinear blending retains unquantized fallback");
+        }
+        // Native two-sample shader profiles: compare the lowering with
+        // independently decoded microcode and the uncompiled oracle.
+        if(textures){
+            const auto a=std::make_shared<const Texture>(Texture{4,4,{0xffab3321,0x80da9900,0xffaabbcc,0x55bb80ed,
+                0x99ef0000,0xffffaa88,0xffc9df17,0x11e2b578,0xffcc1188,0x80808080,0xff11aaee,0xff7281a1,
+                0xff20abef,0xfffae183,0xff204050,0xff338811}});
+            const auto b=std::make_shared<const Texture>(Texture{2,2,{0xff3070dd,0x8090d030,0xff0060b0,0x60c0f040}});
+            Frame f=clear_frame(0xff142033);f.textures={a,b};
+            auto p=std::make_shared<ProgrammableDraw>();p->pixel=textures;p->varying_mask=3;p->first_vertex=uint32_t(f.vertices.size());
+            p->samplers[0]={a,Filter::linear,Address::clamp,Address::clamp};
+            p->samplers[1]={b,Filter::linear,Address::repeat,Address::mirror};
+            for(unsigned k=0;k<4;++k){
+                float w=k==2?2.f:1.f;
+                ShaderVertex v{ShaderVec{(k&1)?w:-w,(k&2)?-w:w,.25f*w,w},{}};
+                v.varying[0]={float(k&1),float(k>>1),0,0};
+                v.varying[1]={.25f+float(k&1),.1f+float(k>>1),0,0};
+                p->vertices.push_back(v);f.vertices.emplace_back();
+            }
+            Draw d{uint32_t(f.indices.size()),6,Material::color,Blend::opaque,true};d.depth=Depth::always;d.programmable=p;
+            for(unsigned k:{0,1,2,2,1,3})f.indices.push_back(uint16_t(p->first_vertex+k));
+            f.draws.push_back(d);
+            // First fetch uses varying 0, second uses varying 1. Explicitly
+            // choose descriptor filtering instead of the fixed point code.
+            auto words=std::make_shared<std::vector<uint32_t>>(*multi);
+            (*words)[4]|=(3u<<12)|(3u<<14);(*words)[7]|=(3u<<12)|(3u<<14);
+            (*words)[6]|=1u<<5;
+            NativeTextureViews views;NativeCapabilities profiles{};profiles.texture_combine_mask=14;
+            auto matches=[](const ReferenceSurface& a,const ReferenceSurface& b){
+                if(a.depth!=b.depth||a.stencil!=b.stencil||a.writes!=b.writes)return false;
+                for(size_t i=0;i<a.color.rgba.size();++i)for(unsigned j=0;j<4;++j)
+                    if(std::abs(int((a.color.rgba[i]>>(8*j))&255)-int((b.color.rgba[i]>>(8*j))&255))>1)return false;
+                return true;
+            };
+            for(unsigned i=1;i<=3;++i){
+                // MUL, MIN, MAX export; all remain within normalized range.
+                const unsigned vop=i==1?1:i==2?3:2;
+                (*words)[11]=((*words)[11]&~(31u<<24))|(vop<<24);
+                p->pixel=decode_program(words,false,error);
+                Frame native=f;Draw lowered;
+                auto plan=p->pixel?lower_native_draw(f,d,native,lowered,profiles,&views):NativeLower::unsupported;
+                check(plan==NativeLower::supported&&lowered.texture_combine==TextureCombine(i)&&
+                      lowered.filter==Filter::linear&&lowered.second_filter==Filter::linear&&
+                      lowered.second_u==Address::repeat&&native.vertices[p->first_vertex+2].w==2,
+                      "M37 native dual-sample dataflow/filter/address profile");
+                if(plan!=NativeLower::supported)continue;
+                native.draws.back()=lowered;
+                ReferenceSurface oracle,fast,serial;
+                auto begin=std::chrono::steady_clock::now();
+                reference_submit(f,oracle,640,480,false,true,false,false,false,1);
+                auto slow=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-begin).count();
+                begin=std::chrono::steady_clock::now();
+                reference_submit(native,fast,640,480,false,true);
+                auto quicker=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-begin).count();
+                reference_submit(native,serial,640,480,false,true,false,false,true,1);
+                check(matches(oracle,fast)&&matches(serial,fast),"M37 dual-sample native packet matches oracle and parallel reference planes");
+                std::printf("BENCH M37 dual operation %u oracle=%lld us lowered=%lld us\n",i,(long long)slow,(long long)quicker);
+                if(i==1){
+                    // Independent scissor clipping preserves both float2 coordinates.
+                    native.draws.back().scissor=Scissor{8,7,84,53};
+                    auto clipped=clip_scissors(native,96,64);ReferenceSurface sc1,sc2;
+                    reference_submit(native,sc1,96,64,false,true);reference_submit(clipped,sc2,96,64,false,true);
+                    unsigned color_diff=0,depth_diff=0,stencil_diff=0,write_diff=0;float max_depth=0;
+                    for(size_t n=0;n<sc1.color.rgba.size();++n){
+                        for(unsigned k=0;k<4;++k)if(std::abs(int((sc1.color.rgba[n]>>(8*k))&255)-int((sc2.color.rgba[n]>>(8*k))&255))>1)++color_diff;
+                        if(sc1.depth[n]!=sc2.depth[n])++depth_diff;
+                        max_depth=std::max(max_depth,std::abs(sc1.depth[n]-sc2.depth[n]));
+                        stencil_diff+=sc1.stencil[n]!=sc2.stencil[n];write_diff+=sc1.writes[n]!=sc2.writes[n];
+                    }
+                    std::printf("M37 scissor parity color_diff=%u depth_diff=%u max_depth=%g stencil_diff=%u write_diff=%u\n",
+                        color_diff,depth_diff,double(max_depth),stencil_diff,write_diff);
+                    check(!color_diff&&max_depth<=1e-6f&&!stencil_diff&&!write_diff,"M37 dual UV homogeneous scissor parity");
+                    auto bad=clipped;bad.vertices[bad.indices[bad.draws.back().first]].float_rgba[0]+=1;
+                    rejects([&]{validate(bad);},"M37 inconsistent dual stream coordinates rejected");
+                    Frame absent=f;Draw fallback;
+                    check(lower_native_draw(f,d,absent,fallback,{},&views)==NativeLower::unsupported,
+                          "M37 unavailable dual profile stays on interpreter");
+                    if(argc>1){
+                        auto image=reference_draw(native,96,64);
+                        std::ofstream ppm(std::string(argv[1])+".m37-dual.ppm",std::ios::binary);
+                        ppm<<"P6\n96 64\n255\n";for(auto c:image){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}
+                        check(bool(ppm),"M37 synthetic dual-sample reference image");
+                    }
+                }
+            }
+            // A uniform texture is independent of UV under supported
+            // non-border address modes; a two-source shader then becomes
+            // one native sample plus a constant multiplier.
+            (*words)[11]=((*words)[11]&~(31u<<24))|(1u<<24);
+            p->pixel=decode_program(words,false,error);
+            auto uniform=std::make_shared<const Texture>(Texture{2,2,std::vector<uint32_t>(4,0xff4080c0)});
+            p->samplers[1].texture=uniform;f.textures.push_back(uniform);
+            Frame collapsed=f;Draw collapsed_draw;
+            NativeCapabilities single_profile{true,true,true,true,true,true};
+            auto collapse=lower_native_draw(f,d,collapsed,collapsed_draw,single_profile,&views);
+            check(collapse==NativeLower::supported&&collapsed_draw.texture_combine==TextureCombine::none&&collapsed_draw.tinted,
+                  "M38 uniform second sampler collapses to one native texture");
+            if(collapse==NativeLower::supported){
+                collapsed.draws.back()=collapsed_draw;ReferenceSurface oracle,fast;
+                reference_submit(f,oracle,96,64,false,true,false,false,false);
+                reference_submit(collapsed,fast,96,64,false,true);
+                check(matches(oracle,fast),"M38 collapsed uniform texture agrees with oracle");
+            }
+            p->samplers[1].texture=b;f.textures.pop_back();
+            NativeCapabilities flat_profile{};flat_profile.texture_combine_flat_mask=2;
+            Frame flat=f;Draw flat_draw;
+            check(lower_native_draw(f,d,flat,flat_draw,flat_profile,&views)==NativeLower::unsupported,
+                "M38 flat-only dual profile cannot accept varying W");
+            auto previous=p->vertices;
+            for(auto& vertex:p->vertices){const auto w=vertex.position[3];for(auto& lane:vertex.position)lane/=w;}
+            flat=f;
+            auto flat_lower=lower_native_draw(f,d,flat,flat_draw,flat_profile,&views);
+            check(flat_lower==NativeLower::supported&&flat_draw.texture_combine==TextureCombine::multiply,
+                "M38 independently probed flat-only dual profile accepts constant W");
+            if(flat_lower==NativeLower::supported){
+                flat.draws.back()=flat_draw;ReferenceSurface oracle,fast;
+                reference_submit(f,oracle,96,64,false,true,false,false,false);
+                reference_submit(flat,fast,96,64,false,true);
+                check(matches(oracle,fast),"M38 flat-only dual profile matches oracle");
+            }
+            p->vertices=std::move(previous);
+            // Nonlinear square of a single bilinearly sampled texture may
+            // never bake prefiltered texels. Use one texture bound twice.
+            auto squared=decode_program(shader({1u|(2u<<12)|(1u<<16),0x2000u,0,
+                1u|(2u<<12)|(1u<<19)|(1u<<28),0x0002f688u|(3u<<12)|(3u<<14),0x4000u,
+                write_export|mask|retain,0,(2u<<16)|(2u<<8)|(1u<<24)|(3u<<30)}),false,error);
+            p->pixel=squared;
+            Frame native=f;Draw lowered;
+            auto plan=squared?lower_native_draw(f,d,native,lowered,profiles,&views):NativeLower::unsupported;
+            check(plan==NativeLower::supported&&lowered.texture_slot==lowered.second_texture_slot&&
+                  lowered.filter==Filter::linear,"M37 bilinear squared sample stays in native fragment stage");
+            if(plan==NativeLower::supported){
+                native.draws.back()=lowered;ReferenceSurface oracle,fast;
+                reference_submit(f,oracle,96,64,false,true,false,false,false);
+                reference_submit(native,fast,96,64,false,true);
+                check(matches(oracle,fast),"M37 nonlinear post-filter square matches interpreter");
+            }
+            // Exact replay of a shader that is not assumed native-capable.
+            Frame repeat=f;repeat.draws={d};ReferenceDrawCache cache;
+            ReferenceSurface initial,actual,expected;
+            reference_submit(clear_frame(0xff965417),initial,640,480,false,true);
+            initial.writes.assign(initial.writes.size(),0);
+            actual=expected=initial;
+            auto start=std::chrono::steady_clock::now();
+            reference_submit(repeat,expected,640,480,true,true,false,false,false,1);
+            auto oracle_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
+            start=std::chrono::steady_clock::now();
+            bool inserted=cache.submit(repeat,d,actual,true);
+            auto cold_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
+            check(inserted&&cache.misses()==1&&matches(actual,expected),"M38 replay cold result matches independent oracle");
+            actual=initial;start=std::chrono::steady_clock::now();
+            bool hit=cache.submit(repeat,d,actual,true);
+            auto hit_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
+            check(hit&&cache.hits()==1&&matches(actual,expected),"M38 exact input replay skips full rasterization");
+            std::printf("BENCH M38 640x480 shader oracle=%lld us cache_miss=%lld us cache_hit=%lld us bytes=%u\n",
+                (long long)oracle_us,(long long)cold_us,(long long)hit_us,unsigned(cache.bytes()));
+            if(argc>1){
+                std::ofstream ppm(std::string(argv[1])+".m38-texture.ppm",std::ios::binary);
+                ppm<<"P6\n640 480\n255\n";for(auto c:actual.color.rgba){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}
+                check(bool(ppm),"M38 exact replay textured reference image");
+            }
+            // Native color can be stale; a proven full opaque replay replaces
+            // it and preserves non-color inputs without reading it back.
+            ReferenceSurface stale=initial;
+            std::fill(stale.color.rgba.begin(),stale.color.rgba.end(),0xffaabbcc);
+            check(cache.replay_full_color(repeat,d,stale,true)&&matches(stale,expected),
+                "M38 full-color replay does not depend on prior color");
+            p->uniforms.values[511][2]=.4f; // no address-op in the shader
+            actual=initial;auto hits=cache.hits();cache.submit(repeat,d,actual,true);
+            check(cache.hits()==hits+1&&matches(actual,expected),"M38 unrelated uniform changes do not invalidate exact replay");
+            auto changed=std::make_shared<const Texture>(Texture{4,4,std::vector<uint32_t>(16,0xff886644)});
+            p->samplers[0].texture=changed;repeat.textures.push_back(changed);
+            actual=expected=initial;reference_submit(repeat,expected,640,480,true,true,false,false,false,1);
+            auto misses=cache.misses();
+            check(cache.submit(repeat,d,actual,true)&&cache.misses()==misses+1&&matches(actual,expected),"M38 changed immutable texture invalidates cache");
+            // Change viewport/scissor and use blending + depth tests, then
+            // exercise both exact replay and dependency invalidation.
+            d.scissor=Scissor{10,10,620,450};d.blend=Blend::alpha;d.depth=Depth::less_equal;
+            d.stencil_front=d.stencil_back={Depth::always,StencilOp::keep,StencilOp::keep,StencilOp::replace,0x5a,255,0xf0};
+            repeat.draws={d};actual=expected=initial;
+            reference_submit(repeat,expected,640,480,true,true,false,false,false,1);
+            check(cache.submit(repeat,d,actual,true)&&matches(actual,expected),"M38 blending and stencil dependencies preserved on replay miss");
+            actual=initial;hits=cache.hits();
+            check(cache.submit(repeat,d,actual,true)&&cache.hits()==hits+1&&matches(actual,expected),"M38 partial blended depth/stencil replay exact");
+            actual=expected=initial;actual.color.rgba[50000]=expected.color.rgba[50000]=0xffcc8888;
+            actual.depth[50000]=expected.depth[50000]=.1f;
+            actual.stencil[50000]=expected.stencil[50000]=0xaa;
+            reference_submit(repeat,expected,640,480,true,true,false,false,false,1);misses=cache.misses();
+            check(cache.submit(repeat,d,actual,true)&&cache.misses()==misses+1&&matches(actual,expected),"M38 prior color/depth/stencil modifications invalidate replay");
+            // No color export and no texture dependency: depth/stencil
+            // only replay must not assume the input color is authoritative.
+            auto saved_shader=p->pixel;p->pixel.reset();
+            Draw depth_only=d;depth_only.color_mask=0;depth_only.blend=Blend::opaque;
+            repeat.draws={depth_only};ReferenceDrawCache metadata_cache;
+            ReferenceSurface seed=initial,meta=seed,meta_oracle=seed;
+            reference_submit(repeat,meta_oracle,640,480,true,true,false,false,false,1);
+            check(metadata_cache.submit(repeat,depth_only,meta,true)&&matches(meta,meta_oracle),
+                  "M38 depth-only cache preserves oracle metadata");
+            meta=seed;std::fill(meta.color.rgba.begin(),meta.color.rgba.end(),0xffda4433);
+            meta_oracle=meta;
+            reference_submit(repeat,meta_oracle,640,480,true,false,false,false,false,1);
+            check(metadata_cache.submit(repeat,depth_only,meta,false)&&metadata_cache.hits()==1&&matches(meta,meta_oracle),
+                  "M38 depth-only replay leaves color untouched and clears untracked writes");
+            p->pixel=saved_shader;
+            check(cache.bytes()<=8*1024*1024,"M38 replay retains bounded memory");
+            if(argc>1){
+                std::ofstream ppm(std::string(argv[1])+".m38-replay.ppm",std::ios::binary);
+                ppm<<"P6\n640 480\n255\n";for(auto c:actual.color.rgba){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}
+                check(bool(ppm),"M38 replay synthetic image");
+            }
         }
         // Same shader family, no title patterns: half-texel offsets and
         // unnormalized coordinate flag travel independently to samplers.

@@ -1833,3 +1833,119 @@ SHA-256 2864a966c095557de2b7b3d832d9facf85027444cb20906c48af467e62b9d934.
 Synthetic reference: ../VitaRecomp-M36-Reference.png.
 ARM link and ZIP verification passed; 45 local AOT objects and 17
 fail-closed imports. Source-only branch; no game assets or AOT committed.
+
+## M37 — dual native samplers and hybrid pipeline cost reduction
+
+The user reports Vita3K still running at approximately 0.01 FPS. The M37
+build attacks more expensive paths rather than changing compatibility gates:
+two-source native GXM MUL/MIN/MAX for proven dataflow, including nonlinear
+bilinear sample square; avoid redundant color readbacks, depth metadata
+replay, cold tiled EDRAM reads, MSAA full mask scans and redundant GPU
+synchronization; parallelize larger fixed/metadata reference draws; reduce
+ALU interpreter and hot-loop trace costs. See vita/README.md for details.
+
+The three GXP blend variants are generated from independent shader source
+in tools/vita/generate-native-shaders.cpp. Regenerating the new header
+with the pinned open-shacccg toolchain produced a byte-identical result.
+Runtime probes determine eligibility (dual_mask=14 is all three). No real
+Vita3K or Vita execution is available here; do not claim a device FPS.
+Test the updated VPK over VRTP00001, preserving original verified media.
+The first useful diagnostics are GPU NATIVE PROFILES, GPU HYBRID and
+GPU FRAME, especially dual_mask/dual_draws, cpu_draws, profile_rejects,
+depth_rejects, avoided_reads, CPU/native/lowering timings, wall/wait/waits.
+The first wall interval is zero; later wall intervals include guest work.
+
+Final Linux runtime 291/291, graphics 465/465; independent legacy/new
+ALU 32138/32138. The final synthetic dual draw was 115–124 ms oracle and
+27–30 ms lowered CPU reference (4.2–4.4x); no native GXM timing is claimed.
+Scissor color/write/stencil match exactly; max depth error 6.56e-7 within
+the existing 1e-6 tolerance. Old/new interpreter repeat: 330787/187825 us
+(100k x 32 ALU). Host regression logs: out/vita/m37-final-host.log
+(runtime), out/vita/m37-final2-loader.log (final 465 graphics checks),
+out/vita/m37-alu.log. Earlier intermediate loader logs contain a resolved
+scissor rounding fixture failure. Use final logs for acceptance.
+
+Reproduce using the same pinned SDK, ReXGlue, vita2d, codec and 45
+private local AOT objects from M36. In this session the private build
+dependencies were in the previous workspace:
+  P=/workspace/scratch/3200331b4cc8
+  VITASDK=$P/sdk-download/vitasdk VITA_REXSDK=$P/rex-sdk
+  VITA_GXM_SHADERS=$P/libvita2d VITA_XMA_FFMPEG=$P/repo/out/vita/m36-xma-arm/build
+  VITA_LOCAL_AOT_OBJECT_DIR=$P/repo/out/vita/m36-private-objects
+  VITA_BUILD_OUT=out/vita/m37-final-release VITA_BUILD_JOBS=4
+  bash tools/vita/build-probe.sh
+Set the variables in one environment or export them before running.
+If a workspace reset occurs, restore the owner's supplied inputs privately.
+No original media, AOT objects or private programs are committed.
+
+Package ../VitaRecomp-M37-Local-AOT.vpk, 5,476,117 bytes,
+SHA-256 6d44fb9a3b47f7cc27b985cf3b9b3d1cc12adf2038935857e06cb6dab53c5734.
+ARM build log out/vita/m37-final-release.log. ELF32 ARM hard-float and
+ZIP verified. Synthetic independent host test image:
+../VitaRecomp-M37-Reference.png (not gameplay).
+
+Next milestone should use the actual M37 GPU FRAME/HYBRID data, not assume
+that dual shaders alone resolve the title's extreme slowdown. If wall time
+greatly exceeds rendering and explicit waits, focus on guest AOT execution,
+scheduler progress and GPU spinning instead; if unsupported CPU draws
+dominate, identify the most frequent guest shader shapes and lower those
+with verified semantic proofs. Keep the original disc verification intact.
+
+## M38 — attack dominant CPU fallback and native eligibility together
+
+User authorized continuing the private development PR #1, branch
+vita/armv7-runtime, without changing main. Latest Vita3K log through frame
+494: frame 480 cumulative CPU 633,585,373 us, native 1,770,825 us,
+unsupported=817, cpu_lowered=0, baked_views=0, dual_draws=0. Clip UV and
+dual probes failed. Between frames 150–450 texture decodes plateau at
+188 and one unsupported draw costs ~1.25–1.39 s each frame. Frame 450
+wall 1.409 s, submit 1.307 s, draw 55.3 ms, resolve 38.5 ms, scanout 9.7 ms,
+explicit wait 20.4 ms; timings overlap. Later title image changes and
+three unsupported draws per frame. Need ~40x just for useful testing and
+~100x for playable rate; do not imply that these gains are already achieved.
+
+See vita/README.md M38 for implementation and proof boundaries. Exact
+reference draw replay (8 MiB, max 4 entries), relevant uniform/geometry/
+sampler/fixed-state/plane key, misses use normal renderer and hits preserve
+all affected lanes; full-color replay skips stale native color readback.
+Broaden compiler for statically resolved clauses, guarded dynamic ALU and
+discard; fold uniform immutable sampler textures; support bounded saturating
+opaque affine with separate device probe; correct reflected homogeneous UV
+attribute; independently probe flat vs perspective dual profiles; proven
+rectangular bulk clear/metadata and depth-only optimizations. All are
+generic, not guesses about title shaders.
+
+Next run: install M38 private VPK over VRTP00001 (retain verified original
+ISO and configuration). Capture GPU NATIVE PROFILES, any GPU PROBE lines,
+GPU FALLBACK SHAPE/SAMPLER/DEPTH, and GPU HYBRID/FRAME through the repeat
+screen and moving gameplay. Compare per-frame deltas of CPU/native time,
+unsupported, replay_hits/misses, avoided_reads, and decode counters.
+If replay misses dominate, use the bounded fallback shapes to recognize
+the actual live shaders and expand verified GPU lowering. If hits dominate
+but frame time remains high, measure pending metadata, CPU-to-GPU handoff,
+resolve, scanout and guest AOT time separately. Do not trade semantic
+correctness for a black frame or skip title validation.
+
+Private build dependencies unchanged (see M37). In this workspace,
+P=/workspace/scratch/3200331b4cc8, VITASDK=$P/sdk-download/vitasdk,
+VITA_REXSDK=$P/rex-sdk, VITA_GXM_SHADERS=$P/libvita2d,
+VITA_XMA_FFMPEG=$P/repo/out/vita/m36-xma-arm/build,
+VITA_LOCAL_AOT_OBJECT_DIR=$P/repo/out/vita/m36-private-objects.
+Use VITA_BUILD_OUT=out/vita/m38-final-release and
+VITA_TEST_OUT=out/vita/m38-final-host. Recreate owned title inputs privately
+if the workspace disappears. No game content or local AOT objects in Git.
+
+Final host: 291/291 runtime, 490/490 loader, 11 tooling tests,
+124584 ARM math, memory backend shim, 32138 legacy ALU differential.
+Full host log out/vita/m38-final-host.log (488 loader checks); latest
+loader-only retest out/vita/m38-final-loader.log (490 checks), with
+dynamic predication and textured-output screenshot. Final synthetic
+oracle/cold/hit = 54,547/24,075/651 us (~84x exact replay; another run
+~56x), not measured emulator performance. ALU log out/vita/m38-alu.log.
+
+Private ARM package ../VitaRecomp-M38-Local-AOT.vpk, 5,495,056 bytes,
+SHA-256 9b6e42f6f4e3d0f8b8ce984aebc9628c1afa0186ad6ece121450efa65bf984b0.
+ARM build out/vita/m38-final-release.log, ELF32 hard-float and VPK ZIP
+verified, unchanged 45 owner-local objects and 17 explicit fail-closed
+imports. Synthetic host screenshots ../VitaRecomp-M38-Reference.png
+and ../VitaRecomp-M38-Metadata.png (not gameplay).

@@ -11,6 +11,7 @@ class EdramBacking {
 public:
     static constexpr size_t tile_words=80*16,tile_count=2048;
     uint32_t read(size_t address,uint32_t initial)const noexcept;
+    bool has_tiles(size_t first,size_t count)const noexcept;
     void write(size_t address,uint32_t value,uint32_t mask,uint32_t initial);
     size_t bytes()const noexcept{return allocated_*sizeof(Tile);}
 private:
@@ -38,6 +39,10 @@ public:
     size_t deferred_metadata_count() const noexcept;
     size_t metadata_replayed() const noexcept{return metadata_replayed_;}
     size_t metadata_dropped() const noexcept{return metadata_dropped_;}
+    size_t replay_hits() const noexcept{return replay_cache_.hits();}
+    size_t replay_misses() const noexcept{return replay_cache_.misses();}
+    size_t replay_bytes() const noexcept{return replay_cache_.bytes();}
+    bool replay_full_color(const TargetSpec&,const Frame&);
     bool all_color_samples_written(const TargetSpec&) const;
     size_t backing_bytes()const noexcept{return backing_?backing_->bytes():0;}
     void submit(const TargetSpec&,const Frame&,bool preserve) override;
@@ -62,6 +67,8 @@ private:
         bool full_color=false;
     };
     std::vector<Entry> targets_;
+    ReferenceDrawCache replay_cache_;
+    void raster(const Frame&,Entry&,bool preserve);
     std::unique_ptr<EdramBacking> backing_;
     Entry& open_target(const TargetSpec&);
     void archive(Entry&);
@@ -104,7 +111,8 @@ private:
     uint64_t age_=0;
     FILE* log_=nullptr;
     uint64_t draw_us_=0,submit_us_=0,resolve_us_=0,present_us_=0;
-    unsigned timed_frames_=0;
+    unsigned timed_frames_=0,sync_calls_=0;
+    uint64_t wait_us_=0,last_present_us_=0,wall_us_=0;
     Entry* bind_transfer(const TargetSpec&,bool restore);
     bool tiles_used(const TargetSpec&) const;
     void mark_tiles(const TargetSpec&);

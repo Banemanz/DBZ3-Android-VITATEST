@@ -1163,3 +1163,55 @@ private AOT stays out of repository.
 **Private M21 VPK:** 5,348,093 bytes, SHA-256
 `90afe89f3452ccddd2d2503fdbb0f4034fd74527844d444b0ff56bb2864a8643`. ARM ELF32/VPK ZIP CRC verified; install over VRTP00001,
 keep verified installed media unchanged, launch as before.
+
+## M22 — bulk native-backed virtual memory
+
+M21 user log definitively identifies the startup blockage: 27,390
+NtAllocateVirtualMemory failures (STATUS_NO_MEMORY, c0000017), flags
+60801000, LR 82220c8c. Backing stayed 104,337,408 bytes (~99.5 MiB),
+GPU ring 25/25, zero frames. The request size decreases precisely
+1024 bytes per failure. Reconstructing the first request from the
+counter and 07c6bc30 sample yields approximately 09600430 (~150 MiB).
+M21's 224 MiB guest cap cannot fit the initial ~249.56 MiB total.
+After it enters the budget, every 64 KiB backing slice still uses
+newlib memalign because the native threshold was 1 MiB, causing
+expensive repeated allocation/rollback under heap pressure.
+
+M22 keeps Page and GuestMemory/Execution object layouts unchanged.
+VirtualArena commits contiguous runs via GuestMemory::commit_chunked,
+which carves logical 64 KiB blocks from up to 8 MiB backing segments.
+RAII backing ownership and slot occupancy track aliases, slot reuse and
+actual retained storage. Real native memblocks are preferred for
+segments >=256 KiB; smaller native attempts before heap fallback.
+All pending storage acquired transactionally before zeroing/publishing
+pages. A fully free segment releases native/heap backing; partial
+decommit yields reusable capacity rather than pretending the entire
+segment has been freed. Committed/live and retained bytes distinguished.
+Physical/GPU buffers still require a single contiguous backing block.
+
+Newlib heap 80 MiB rather than 192; measured native free and runtime
+headroom govern adaptive guest ceiling 160–288 MiB (256 MiB minimum
+ceiling when >=192 MiB native RAM reported available). When reported
+free is unavailable, 256 MiB default. Allocations remain real and
+fail-closed. 24 MiB native reserve; no assumption the hardware can
+provide the maximum. A repeated backing failure at identical rounded
+size/flags/protection and unchanged guest backing/mapping counts can
+be reused for 200 ms only. No guest code patched to fake a success.
+New VM telemetry distinguishes cap, address-space, backing and cached
+failure, plus actual native/retained/reusable bytes and segment counts.
+
+Validation: host 281/281 runtime, 274/274 loader/graphics, 11/11 tooling,
+124,584 arithmetic cases; synthetic exact-size CRT replay succeeded
+first attempt in 84 ms on Linux, 157,351,936 bytes returned, 23 backing
+segments including bootstrap. Native API branch shim (280 MiB finite
+capacity, heap disabled) passed all 14 checks: 150 MiB fulfilled with
+20 total native segments including prior backing, partial reuse,
+fragmentation reducing to 4 MiB native blocks, true OOM rollback and
+recovery. ASan/UBSan shim passed with leak scanner disabled because
+LSan is unavailable under sandbox; shim itself checks all memblocks
+released. 45 existing ARMv7 AOT objects linked, verified ELF/VPK.
+No original ISO supplied locally; hardware/real Vita3K still untested.
+No change to original-disc verification, assets, or graphics path.
+
+**Private M22 VPK:** 5,352,928 bytes, SHA-256
+`96627d453ebe80f38bb7b7e5a3239df727c04565ba103a10ebe274f4bbd3ce1b`. Install over VRTP00001.

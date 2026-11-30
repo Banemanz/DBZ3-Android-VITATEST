@@ -22,10 +22,9 @@
 
 using namespace vita_recomp;
 #ifdef VITA_RECOMP_LOCAL_AOT
-// The default Vita newlib heap is 128 MiB. The actual guest commits about
-// 96 MiB before first disc access; allow the 160 MiB guest budget and
-// runtime metadata to grow while leaving GXM allocations in memblocks.
-extern "C" { unsigned int _newlib_heap_size_user = 192u*1024u*1024u; }
+// Guest RAM uses native memblock-backed segments; reserve newlib for
+// runtime metadata, small allocations, audio and transient CPU buffers.
+extern "C" { unsigned int _newlib_heap_size_user = 80u*1024u*1024u; }
 #endif
 namespace {
 constexpr char root[]="ux0:data/vita-recomp-probe";

@@ -59,3 +59,11 @@ python3 -m unittest discover -s vita/tests -p 'test_*.py' -v
 "$CXX" "${FLAGS[@]}" -Droundevenf=vita_test_roundevenf -c vita/src/armv7_math.cpp -o "$OUT/armv7-math.o"
 "$CXX" "${FLAGS[@]}" vita/tests/test_armv7_math.cpp "$OUT/armv7-math.o" -o "$OUT/test-armv7-math"
 "$OUT/test-armv7-math"
+
+# Compile the native memblock branch with a bounded host syscall shim.
+# Denying newlib's memalign catches regressions back to small heap chunks.
+"$CXX" -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -D__vita__ \
+    -I vita/tests/native_memory_fixture -I vita/include \
+    vita/src/guest_memory.cpp vita/tests/test_native_backing.cpp \
+    -Wl,--wrap=memalign -o "$OUT/test-native-backing"
+"$OUT/test-native-backing"

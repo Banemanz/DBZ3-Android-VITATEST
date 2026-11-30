@@ -65,6 +65,7 @@ public:
         const char* import=nullptr;
         uint32_t alloc_calls=0,alloc_fail=0,alloc_status=0,alloc_base=0,alloc_size=0,alloc_flags=0,alloc_debug=0;
         uint32_t alloc_peak=0,backing=0,metadata=0;
+        uint32_t backing_retained=0,backing_native=0,backing_reusable=0,backing_segments=0,alloc_reason=0,alloc_cached=0;
         uint32_t idle_polls=0,waiting=0,suspended=0;
     };
     ProgressSnapshot progress_snapshot() const noexcept;
@@ -177,8 +178,14 @@ private:
         std::atomic<const char*> import{nullptr};
         std::atomic<uint32_t> alloc_calls{0},alloc_fail{0},alloc_status{0},alloc_base{0},alloc_size{0},alloc_flags{0},alloc_debug{0};
         std::atomic<uint32_t> alloc_peak{0},backing{0},metadata{0};
+        std::atomic<uint32_t> backing_retained{0},backing_native{0},backing_reusable{0},backing_segments{0},alloc_reason{0},alloc_cached{0};
     } progress_;
     std::chrono::steady_clock::time_point last_yield_{};
+    struct VmFailure {
+        uint32_t bytes=0,flags=0,protect=0;
+        size_t backing=0,mapped=0;
+        std::chrono::steady_clock::time_point until{};
+    } vm_failure_;
     void publish_progress(uint32_t phase,uint32_t site=0,uint32_t mmio=0);
     bool mmio_read(uint32_t,unsigned,uint64_t&);
     bool mmio_write(uint32_t,unsigned,uint64_t);

@@ -51,6 +51,11 @@ public:
     // Entire page-aligned range is committed or rejected. Contiguous allocation
     // for ordinary buffers; aliases don't allocate a second copy of RAM.
     bool commit(uint32_t address, size_t size, bool writable = true);
+    // Virtual RAM uses small independently reclaimable logical slices carved
+    // from larger backing allocations. Physical/DMA mappings use commit().
+    bool commit_chunked(uint32_t address,size_t size,bool writable=true);
+    struct BackingStats {size_t retained=0,native=0,available=0,segments=0;};
+    BackingStats backing_stats()const noexcept;
     bool alias(uint32_t destination, uint32_t source, size_t size, bool writable = true);
     bool unmap(uint32_t address, size_t size);
     bool protect(uint32_t address, size_t size, bool writable);
@@ -121,13 +126,28 @@ public:
     static bool is_mmio(uint32_t a) noexcept { return a >= mmio_begin && a < mmio_end; }
 
 private:
-    struct Block {
+    static constexpr size_t slice_size=65536,segment_size=8*1024*1024;
+    static constexpr uint32_t no_slot=UINT32_MAX;
+    struct Backing {
         uint8_t* data=nullptr;
         size_t bytes=0;
         int32_t native_uid=-1;
-        ~Block();
-        size_t refs = 0;
+        std::array<uint8_t,segment_size/slice_size> occupied{};
+        uint32_t slots=0,live=0,first=no_slot;
+        ~Backing();
+        uint32_t claim() noexcept;
+        void release(uint32_t slot) noexcept;
     };
+    struct Block {
+        uint8_t* data=nullptr;
+        size_t bytes=0,refs=0;
+        std::shared_ptr<Backing> storage;
+        uint32_t slot=no_slot;
+        ~Block();
+        bool leader() const noexcept {return slot==no_slot||slot==storage->first;}
+    };
+    static std::shared_ptr<Backing> allocate_backing(size_t bytes,bool pooled,bool native_only=false);
+    void publish_block(uint32_t address,std::unique_ptr<Block> block,bool writable);
     struct Page {
         uint8_t* data = nullptr;
         Block* block = nullptr;

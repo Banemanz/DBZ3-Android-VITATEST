@@ -43,9 +43,9 @@ public:
                     s.sequence,unchanged*2,s.phase,s.thread,s.site,s.lr,s.import?s.import:"-",
                     s.imports,s.mmio,s.gpu_read,s.gpu_write,s.frames,s.yields);
                 std::fprintf(log_,
-                    "VM calls=%u failures=%u last=%08x base=%08x size=%08x flags=%08x debug=%u backing=%u peak=%u metadata=%u idle=%u wait=%u suspended=%u\n",
+                    "VM calls=%u failures=%u last=%08x base=%08x size=%08x flags=%08x debug=%u backing=%u peak=%u retained=%u native=%u reusable=%u segments=%u why=%u cached=%u metadata=%u idle=%u wait=%u suspended=%u\n",
                     s.alloc_calls,s.alloc_fail,s.alloc_status,s.alloc_base,s.alloc_size,s.alloc_flags,s.alloc_debug,
-                    s.backing,s.alloc_peak,s.metadata,s.idle_polls,s.waiting,s.suspended);
+                    s.backing,s.alloc_peak,s.backing_retained,s.backing_native,s.backing_reusable,s.backing_segments,s.alloc_reason,s.alloc_cached,s.metadata,s.idle_polls,s.waiting,s.suspended);
                 std::fflush(log_);
             }
         });}catch(...){std::fprintf(log_,"AOT WATCHDOG unavailable\n");std::fflush(log_);}
@@ -59,11 +59,20 @@ void run_local_aot(const std::string& root,const std::string& destination,render
     std::string detail;
     if(!installed_media_ready(destination,detail))throw std::runtime_error("ORIGINAL DISC INSTALL REQUIRED");
     using Exec=Execution<PPCContext>;
-    size_t budget=160u*1024u*1024u;
+    constexpr size_t mib=1024u*1024u;
+    size_t budget=256u*mib;
 #ifdef __vita__
     SceKernelFreeMemorySizeInfo info{};info.size=sizeof(info);
-    if(sceKernelGetFreeMemorySize(&info)>=0&&info.size_user>32*1024*1024)
-        budget+=std::min<size_t>(64u*1024u*1024u,size_t(info.size_user)-32u*1024u*1024u);
+    // Reported unallocated native RAM excludes the preallocated 80 MiB
+    // host heap. At most 56 MiB of that heap should be guest backing.
+    // Real memblock/malloc failure is always returned; this is a ceiling,
+    // not a promise to overcommit nonexistent physical RAM.
+    if(sceKernelGetFreeMemorySize(&info)>=0&&info.size_user>0){
+        size_t native=size_t(info.size_user);
+        size_t available=(native>24*mib?native-24*mib:0)+56*mib;
+        budget=std::clamp(available,native>=192*mib?256*mib:160*mib,288*mib);
+        if(log)std::fprintf(log,"NATIVE FREE USER RAM %u bytes\n",unsigned(native));
+    }
 #endif
     auto exec=std::make_unique<Exec>(budget);
     if(log)std::fprintf(log,"GUEST BACKING BUDGET %u bytes\n",unsigned(budget));

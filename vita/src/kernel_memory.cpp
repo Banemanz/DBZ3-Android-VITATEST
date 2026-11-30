@@ -77,14 +77,14 @@ bool VirtualArena::commit(uint32_t addr,uint32_t bytes,bool writable) {
         for(size_t i=start;i<limit;){
             if(states[i]!=PageState::reserved){++i;continue;}
             size_t first=i;
-            while(i<limit&&states[i]==PageState::reserved&&i-first<granularity/page)++i;
+            while(i<limit&&states[i]==PageState::reserved)++i;
             runs.push_back({it->first+uint32_t(first*page),uint32_t((i-first)*page)});
         }
     } catch(const std::bad_alloc&){return false;}
     size_t done=0;
     for(;done<runs.size();++done){
         auto r=runs[done];
-        if(!memory_.commit(r.start,r.bytes,writable)){
+        if(!memory_.commit_chunked(r.start,r.bytes,writable)){
             for(size_t j=0;j<done;++j)memory_.unmap(runs[j].start,runs[j].bytes);
             return false;
         }

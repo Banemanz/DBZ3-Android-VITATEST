@@ -636,12 +636,58 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
             backing->store<uint64_t>(base+gran-4,0x1122334455667788ull);
             backing->check_write(base+gran-4,8,4);
             t.expect("multi-block VM accepts crossing guest stores",backing->load<uint64_t>(base+gran-4)==0x1122334455667788ull);
-            t.expect("partial 64 KiB decommit releases real backing",heap.decommit(base+gran,gran)&&backing->committed_bytes()==2*gran&&backing->load<uint32_t>(base+gran-4)==0x11223344);
-            t.expect("recommit fresh backing zeroed",heap.commit(base+gran,gran)&&backing->load<uint32_t>(base+gran)==0);
+            t.expect("partial decommit returns pooled slot",heap.decommit(base+gran,gran)&&backing->committed_bytes()==2*gran&&backing->load<uint32_t>(base+gran-4)==0x11223344&&backing->backing_stats().retained==3*gran&&backing->backing_stats().available==gran);
+            t.expect("recommit reuses zeroed pooled storage",heap.commit(base+gran,gran)&&backing->load<uint32_t>(base+gran)==0&&backing->backing_stats().retained==3*gran&&backing->backing_stats().available==0);
             t.expect("recommit changes protection without erasing bytes",heap.commit(base,gran,false)&&backing->load<uint32_t>(base+gran-4)==0x11223344);
             t.fault("recommitted protection is enforced",FaultCode::protection,[&]{backing->store<uint32_t>(base,1);});
-            t.expect("decommit and release all reclaimable chunks",heap.release(base)&&backing->committed_bytes()==0);
+            t.expect("decommit and release all reclaimable chunks",heap.release(base)&&backing->committed_bytes()==0&&backing->backing_stats().retained==0);
+            // A slot with a surviving alias must not be reused prematurely.
+            t.expect("commit pooled backing for alias lifetime",backing->commit_chunked(0x40000000,3*gran));
+            backing->store<uint32_t>(0x40010000,0xabcdef01);
+            t.expect("alias pooled slice",backing->alias(0x90000000,0x40010000,gran,true));
+            t.expect("original unmap preserves aliased slot",backing->unmap(0x40010000,gran)&&backing->backing_stats().available==0&&backing->load<uint32_t>(0x90000000)==0xabcdef01);
+            t.expect("last alias releases slot",backing->unmap(0x90000000,gran)&&backing->backing_stats().available==gran);
+            t.expect("new address reuses slot without stale contents",backing->commit_chunked(0x40100000,gran)&&backing->load<uint32_t>(0x40100000)==0&&backing->backing_stats().retained==3*gran);
+            t.expect("pool released after all aliases and slots removed",backing->unmap(0x40000000,gran)&&backing->unmap(0x40020000,gran)&&backing->unmap(0x40100000,gran)&&backing->backing_stats().retained==0);
         }
+#ifndef __vita__
+        {
+            // Reproduce the actual startup-sized allocation pressure, but
+            // with synthetic guest pages only: 99.5 MiB live backing and
+            // the 150 MiB commit-only large-page CRT request.
+            constexpr size_t mib=1024*1024,prior=104337408;
+            constexpr uint32_t gran=65536,scratch=0x82000000;
+            auto mem=std::make_unique<GuestMemory>(256*mib);
+            mem->commit(scratch,p);
+            KernelAbi k(*mem);XexLayout layout{};
+            layout.image.entry=0x82001000;layout.stack_size=2*p;layout.tls_slots=64;
+            k.bootstrap(layout);
+            t.expect("startup pressure synthetic committed backing",mem->commit(0x90000000,prior-mem->committed_bytes())&&mem->committed_bytes()==prior);
+            auto call=[&](uint16_t id,KernelArgs a){KernelAbi::Result r;if(!k.invoke(id,a,r))throw std::runtime_error("startup heap fixture import");return r.value;};
+            const uint32_t bp=scratch+32,sp=scratch+36;
+            mem->store<uint32_t>(bp,0);mem->store<uint32_t>(sp,0x09600430);
+            k.trace_imports(true);
+            auto begin=std::chrono::steady_clock::now();
+            auto rc=call(0xcc,{bp,sp,0x60801000,4,0});
+            auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-begin).count();
+            auto base=mem->load<uint32_t>(bp),size=mem->load<uint32_t>(sp);
+            auto stats=mem->backing_stats();
+            t.expect("150 MiB CRT request succeeds on first attempt",rc==0&&size==0x09610000&&mem->committed_bytes()==prior+size);
+            t.expect("large virtual heap uses bounded backing segments",stats.segments<40&&stats.retained==mem->committed_bytes()&&stats.available==0);
+            t.print("BULK VM startup request elapsed=%u ms bytes=%u segments=%u\n",unsigned(elapsed),size,unsigned(stats.segments));
+            mem->store<uint32_t>(base,0xdeadbeef);mem->store<uint32_t>(base+size-4,0xaabbccdd);
+            t.expect("full span writable at both ends",mem->load<uint32_t>(base)==0xdeadbeef&&mem->load<uint32_t>(base+size-4)==0xaabbccdd);
+            mem->store<uint32_t>(bp,base+gran);mem->store<uint32_t>(sp,gran);
+            t.expect("large heap reusable decommit",call(0xdc,{bp,sp,0x4000,0})==0&&mem->backing_stats().available==gran);
+            mem->store<uint32_t>(bp,0);mem->store<uint32_t>(sp,gran);
+            t.expect("reuses decommitted capacity across reservation",call(0xcc,{bp,sp,0x60801000,4,0})==0&&mem->backing_stats().retained==stats.retained&&mem->load<uint32_t>(mem->load<uint32_t>(bp))==0);
+            auto extra=mem->load<uint32_t>(bp);
+            mem->store<uint32_t>(bp,base);mem->store<uint32_t>(sp,0);
+            t.expect("release initial heap leaves other reservation mapped",call(0xdc,{bp,sp,0x8000,0})==0&&mem->committed_bytes()==prior+gran&&mem->load<uint32_t>(extra)==0);
+            mem->store<uint32_t>(bp,extra);mem->store<uint32_t>(sp,0);
+            t.expect("final release returns backing to prior level",call(0xdc,{bp,sp,0x8000,0})==0&&mem->backing_stats().retained==prior&&mem->committed_bytes()==prior);
+        }
+#endif
         {
             auto km=std::make_unique<GuestMemory>(256*p);
             const uint32_t scratch=0x82000000;

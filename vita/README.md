@@ -784,3 +784,34 @@ are part of the host runtime test. The `VM` heartbeat reports allocation
 count, failures, last request flags/size/status, backing and peak estimates,
 and scheduler idle polls. No frame is fabricated; all original disc
 verification and fail-closed import checks remain intact.
+
+### M22 bulk guest memory
+
+Large virtual commits now use up to 8 MiB storage segments carved into
+independently mapped, reusable 64 KiB slices. The allocator acquires
+all backing before publishing pages or zeroing memory. Holes returned
+by virtual decommit are reused even across reservations; a segment is
+released to its backing allocator once its final slice/alias is gone.
+Physical and DMA allocations keep the existing contiguous contract.
+Backing accounting separates live guest bytes, actual retained bytes,
+native bytes, and reusable capacity, so partially free segments cannot
+silently exceed the real guest budget.
+
+The Vita build uses an 80 MiB newlib heap for host runtime and small
+allocations; larger buffers and virtual segments prefer native memblocks.
+Native segment allocation can shrink to fit fragmented memory before
+falling back to the heap. The guest budget is 160–288 MiB according to
+reported free native RAM, with a 256 MiB lower ceiling when at least
+192 MiB native RAM is reported free. Real allocation errors remain
+errors. The new VM heartbeat includes `retained`, `native`, `reusable`,
+`segments`, `why` (1 budget, 2 virtual address space, 3 host backing,
+4 narrowly cached backing failure) and `cached`. A 200 ms cache of an
+identical rounded request avoids re-acquiring/rolling back a huge
+allocation up to 64 times during one guest heap sizing probe.
+
+Tests include a host replay with 104,337,408 bytes precommitted and a
+150 MiB commit-only CRT allocation, plus a host syscall shim compiling the
+native memblock branch with a finite memory budget and disabled heap
+fallback. It verifies successful native allocation, smaller segments
+under fragmentation, and transactional failure/recovery. It is not an
+actual Vita3K execution test.

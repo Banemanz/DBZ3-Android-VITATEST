@@ -48,6 +48,9 @@ KernelAbi::ProgressSnapshot KernelAbi::progress_snapshot()const noexcept{
     s.alloc_status=p.alloc_status.load();s.alloc_base=p.alloc_base.load();s.alloc_size=p.alloc_size.load();
     s.alloc_flags=p.alloc_flags.load();s.alloc_debug=p.alloc_debug.load();
     s.alloc_peak=p.alloc_peak.load();s.backing=p.backing.load();s.metadata=p.metadata.load();
+    s.backing_retained=p.backing_retained.load();s.backing_native=p.backing_native.load();
+    s.backing_reusable=p.backing_reusable.load();s.backing_segments=p.backing_segments.load();
+    s.alloc_reason=p.alloc_reason.load();s.alloc_cached=p.alloc_cached.load();
     auto idle=scheduler_.idle_snapshot();s.idle_polls=idle.polls;s.waiting=idle.waiting;s.suspended=idle.suspended;
     return s;
 }
@@ -377,7 +380,7 @@ uint32_t KernelAbi::register_audio(uint32_t desc,uint32_t out){
 
 uint32_t KernelAbi::allocate(uint32_t bp,uint32_t sp,uint32_t flags,uint32_t protect,uint32_t debug){
     uint32_t base=0,size=0;
-    auto finish=[&](uint32_t status){
+    auto finish=[&](uint32_t status,uint32_t reason=0){
         if(trace_enabled_){
             auto& p=progress_;
             p.alloc_base.store(base);p.alloc_size.store(size);p.alloc_flags.store(flags);p.alloc_debug.store(debug);
@@ -385,8 +388,14 @@ uint32_t KernelAbi::allocate(uint32_t bp,uint32_t sp,uint32_t flags,uint32_t pro
             if(status)p.alloc_fail.fetch_add(1);
             auto backing=uint32_t(memory_.committed_bytes());p.backing.store(backing);
             p.alloc_peak.store(std::max(backing,p.alloc_peak.load()));
-            if(calls==1||!(calls&255)||(status&&p.alloc_fail.load()==1))
+            p.alloc_reason.store(reason);
+            if(reason==4)p.alloc_cached.fetch_add(1,std::memory_order_relaxed);
+            if(calls==1||!(calls&255)||!status||(status&&p.alloc_fail.load()==1)){
+                auto stats=memory_.backing_stats();
+                p.backing_retained.store(uint32_t(stats.retained));p.backing_native.store(uint32_t(stats.native));
+                p.backing_reusable.store(uint32_t(stats.available));p.backing_segments.store(uint32_t(stats.segments));
                 p.metadata.store(uint32_t(memory_.metadata_bytes()));
+            }
         }
         return status;
     };
@@ -408,12 +417,24 @@ uint32_t KernelAbi::allocate(uint32_t bp,uint32_t sp,uint32_t flags,uint32_t pro
     // region (Xenia/ReXGlue AllocFixed). Do not overwrite existing ranges.
     bool fresh=!base||(flags&reserve)||!arena.allocation_size(start);
     uint32_t address=start;
-    if(fresh&&(flags&commit)&&bytes>memory_.budget_bytes()-memory_.committed_bytes())return finish(no_memory);
-    if(fresh){address=arena.reserve(uint32_t(bytes),start,flags&top_down,protect);if(!address)return finish(no_memory);}
+    if(fresh&&(flags&commit)&&bytes>memory_.budget_bytes()-memory_.committed_bytes())return finish(no_memory,1);
+    // The guest may probe a heap by reducing its request by 1 KiB, even
+    // though 64 consecutive requests round to the identical 64 KiB size.
+    // Briefly remember a real backing failure at this exact size/state.
+    // Expire promptly and retry immediately after guest memory changes.
+    const bool probe=!base&&(flags&commit);
+    const auto now=std::chrono::steady_clock::now();
+    if(probe&&vm_failure_.bytes==bytes&&vm_failure_.flags==flags&&vm_failure_.protect==protect&&
+       vm_failure_.backing==memory_.committed_bytes()&&vm_failure_.mapped==memory_.mapped_pages()&&
+       now<vm_failure_.until)return finish(no_memory,4);
+    if(fresh){address=arena.reserve(uint32_t(bytes),start,flags&top_down,protect);if(!address)return finish(no_memory,2);}
     if(flags&commit&&!arena.commit(address,uint32_t(bytes),protect==4)){
         if(fresh)arena.release(address);
-        return finish(no_memory);
+        if(probe)vm_failure_={uint32_t(bytes),flags,protect,memory_.committed_bytes(),memory_.mapped_pages(),
+                              std::chrono::steady_clock::now()+std::chrono::milliseconds(200)};
+        return finish(no_memory,3);
     }
+    vm_failure_={};
     memory_.store<uint32_t>(bp,address);memory_.store<uint32_t>(sp,uint32_t(bytes));
     return finish(0);
 }

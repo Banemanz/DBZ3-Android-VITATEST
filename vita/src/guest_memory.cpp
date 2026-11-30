@@ -47,49 +47,155 @@ void GuestMemory::prepare_tables(uint32_t a, size_t n) {
     for (unsigned i = a >> 22; i <= last; ++i)
         if (!tables_[i]) tables_[i] = std::make_unique<Table>();
 }
-GuestMemory::Block::~Block(){
+GuestMemory::Backing::~Backing(){
 #ifdef __vita__
     if(native_uid>=0){sceKernelFreeMemBlock(native_uid);return;}
 #endif
     std::free(data);
 }
-bool GuestMemory::commit(uint32_t a, size_t n, bool writable) {
-    if (!page_range(a,n) || n > budget_ - committed_ ||
-        n > std::numeric_limits<size_t>::max() - (page_size - 1) || !vacant(a,n)) return false;
-    try {
-        prepare_tables(a,n);
-        auto b = std::make_unique<Block>();
+uint32_t GuestMemory::Backing::claim() noexcept {
+    for(uint32_t i=0;i<slots;++i)if(!occupied[i]){
+        occupied[i]=1;++live;first=std::min(first,i);return i;
+    }
+    return no_slot;
+}
+void GuestMemory::Backing::release(uint32_t slot) noexcept {
+    occupied[slot]=0;--live;
+    if(first==slot){
+        first=no_slot;
+        for(uint32_t i=slot+1;i<slots;++i)if(occupied[i]){first=i;break;}
+    }
+}
+GuestMemory::Block::~Block(){
+    if(storage&&slot!=no_slot)storage->release(slot);
+}
+std::shared_ptr<GuestMemory::Backing> GuestMemory::allocate_backing(size_t n,bool pooled,bool native_only){
+    auto b=std::make_shared<Backing>();
+    b->bytes=n;
+    if(pooled)b->slots=uint32_t(n/slice_size);
 #ifdef __vita__
-        // Offload large contiguous buffers to native main-RAM memblocks
-        // when available, preserving headroom for GXM and runtime allocations.
-        // Small guest commits stay in the heap to avoid excessive kernel IDs.
-        SceKernelFreeMemorySizeInfo info{};info.size=sizeof(info);
-        if(n>=1024*1024&&sceKernelGetFreeMemorySize(&info)>=0&&
-           info.size_user>0&&uint64_t(info.size_user)>=n+32ull*1024*1024){
-            auto uid=sceKernelAllocMemBlock("VitaGuestBacking",SCE_KERNEL_MEMBLOCK_TYPE_USER_RW,n,nullptr);
-            if(uid>=0){
-                void* address=nullptr;
-                if(sceKernelGetMemBlockBase(uid,&address)>=0&&address){
-                    b->native_uid=uid;b->data=static_cast<uint8_t*>(address);
-                }else sceKernelFreeMemBlock(uid);
-            }
+    // Large allocations belong in native memory, not thousands of newlib
+    // heap chunks. Preserve native room for runtime/GXM and allow fallback
+    // if the reported free-memory query is unavailable.
+    SceKernelFreeMemorySizeInfo info{};info.size=sizeof(info);
+    if(n>=256*1024&&(sceKernelGetFreeMemorySize(&info)<0||
+       (info.size_user>0&&uint64_t(info.size_user)>=n+24ull*1024*1024))){
+        auto uid=sceKernelAllocMemBlock("VitaGuestBacking",SCE_KERNEL_MEMBLOCK_TYPE_USER_RW,n,nullptr);
+        if(uid>=0){
+            void* address=nullptr;
+            if(sceKernelGetMemBlockBase(uid,&address)>=0&&address){
+                b->native_uid=uid;b->data=static_cast<uint8_t*>(address);
+            }else sceKernelFreeMemBlock(uid);
         }
-        if(!b->data)b->data=static_cast<uint8_t*>(memalign(page_size,n));
+    }
+    if(!b->data&&!native_only)b->data=static_cast<uint8_t*>(memalign(page_size,n));
 #else
-        b->data=static_cast<uint8_t*>(std::aligned_alloc(page_size,n));
+    if(!native_only)b->data=static_cast<uint8_t*>(std::aligned_alloc(page_size,n));
 #endif
-        if(!b->data)return false;
+    return b->data?b:nullptr;
+}
+GuestMemory::BackingStats GuestMemory::backing_stats()const noexcept {
+    BackingStats s{};
+    for(auto& b:blocks_)if(b->leader()){
+        auto& storage=*b->storage;
+        s.retained+=storage.bytes;
+        if(storage.native_uid>=0)s.native+=storage.bytes;
+        s.available+=size_t(storage.slots-storage.live)*slice_size;
+        ++s.segments;
+    }
+    return s;
+}
+void GuestMemory::publish_block(uint32_t a,std::unique_ptr<Block> block,bool writable){
+    auto* owner=block.get();
+    auto n=owner->bytes;
+    owner->refs=n/page_size;
+    blocks_.push_back(std::move(block));
+    for(size_t off=0;off<n;off+=page_size)
+        *page(a+uint32_t(off))={owner->data+off,owner,writable};
+    committed_+=n;mapped_+=n/page_size;
+}
+bool GuestMemory::commit(uint32_t a,size_t n,bool writable){
+    if(!page_range(a,n)||n>budget_-committed_||!vacant(a,n))return false;
+    auto retained=backing_stats().retained;
+    if(retained>budget_||n>budget_-retained)return false;
+    try{
+        prepare_tables(a,n);
+        auto b=std::make_unique<Block>();
+        b->storage=allocate_backing(n,false);
+        if(!b->storage)return false;
+        b->data=b->storage->data;b->bytes=n;
         std::memset(b->data,0,n);
-        b->bytes = n;
-        b->refs = n / page_size;
-        auto owner = b.get();
-        blocks_.push_back(std::move(b));
-        for (size_t off = 0; off < n; off += page_size)
-            *page(a + uint32_t(off)) = {owner->data + off, owner, writable};
-        committed_ += n;
-        mapped_ += n / page_size;
+        publish_block(a,std::move(b),writable);
         return true;
-    } catch (const std::bad_alloc&) { return false; }
+    }catch(const std::bad_alloc&){return false;}
+}
+bool GuestMemory::commit_chunked(uint32_t a,size_t n,bool writable){
+    if(n<slice_size)return commit(a,n,writable);
+    if(!page_range(a,n)||n>budget_-committed_||!vacant(a,n))return false;
+    // One transaction: reserve the vector and allocate all backing before
+    // publishing any guest mappings. Failed attempts release every claimed
+    // slot and newly allocated segment automatically.
+    try{
+        prepare_tables(a,n);
+        const size_t count=n/slice_size+bool(n%slice_size);
+        std::vector<std::unique_ptr<Block>> pending;
+        pending.reserve(count);
+        blocks_.reserve(blocks_.size()+count);
+        auto stats=backing_stats();
+        size_t retained=stats.retained;
+        std::vector<std::shared_ptr<Backing>> pools;
+        pools.reserve(stats.segments+count/(segment_size/slice_size)+1);
+        for(auto& b:blocks_)if(b->leader()&&b->storage->live<b->storage->slots)
+            pools.push_back(b->storage);
+        size_t remaining=n;
+        size_t pool_index=0;
+        while(remaining>=slice_size){
+            while(pool_index<pools.size()&&pools[pool_index]->live==pools[pool_index]->slots)++pool_index;
+            if(pool_index==pools.size()){
+                if(retained>budget_||budget_-retained<slice_size)return false;
+                size_t bytes=std::min({remaining,segment_size,budget_-retained});
+                bytes-=bytes%slice_size;
+                std::shared_ptr<Backing> storage;
+                // Fragmentation may prevent a big memblock allocation.
+                // Try smaller native segments before consuming the newlib
+                // heap; then allow a genuine heap-backed fallback.
+#ifdef __vita__
+                for(size_t attempt=bytes;attempt>=256*1024;attempt=(attempt/2)/slice_size*slice_size){
+                    storage=allocate_backing(attempt,true,true);
+                    if(storage){bytes=attempt;break;}
+                }
+#endif
+                if(!storage)while(bytes>=slice_size){
+                    storage=allocate_backing(bytes,true);
+                    if(storage)break;
+                    bytes=(bytes/2)/slice_size*slice_size;
+                }
+                if(!storage)return false;
+                retained+=bytes;pools.push_back(std::move(storage));
+            }
+            auto b=std::make_unique<Block>();
+            b->storage=pools[pool_index];b->slot=b->storage->claim();
+            if(b->slot==no_slot)throw std::logic_error("guest backing pool exhausted");
+            b->data=b->storage->data+size_t(b->slot)*slice_size;b->bytes=slice_size;
+            pending.push_back(std::move(b));
+            remaining-=slice_size;
+        }
+        if(remaining){
+            if(retained>budget_||remaining>budget_-retained)return false;
+            auto b=std::make_unique<Block>();
+            b->storage=allocate_backing(remaining,false);
+            if(!b->storage)return false;
+            b->data=b->storage->data;b->bytes=remaining;pending.push_back(std::move(b));
+        }
+        // Clear only after the complete request has real backing, avoiding
+        // repeatedly zeroing hundreds of MiB on failed allocation probes.
+        uint32_t address=a;
+        for(auto& b:pending){
+            auto bytes=b->bytes;std::memset(b->data,0,bytes);
+            publish_block(address,std::move(b),writable);address+=uint32_t(bytes);
+        }
+        return true;
+    }catch(const std::bad_alloc&){return false;}
 }
 bool GuestMemory::alias(uint32_t dst, uint32_t src, size_t n, bool writable) {
     if (!page_range(dst,n) || !page_range(src,n) || !vacant(dst,n) || !present(src,n)) return false;
@@ -129,7 +235,7 @@ bool GuestMemory::protect(uint32_t a, size_t n, bool writable) {
     return true;
 }
 size_t GuestMemory::metadata_bytes() const noexcept {
-    size_t bytes = sizeof(tables_) + blocks_.size() * sizeof(Block)
+    size_t bytes = sizeof(tables_) + blocks_.size() * sizeof(Block) + backing_stats().segments * sizeof(Backing)
                  + blocks_.capacity() * sizeof(std::unique_ptr<Block>);
     for (const auto& t : tables_) if (t) bytes += sizeof(Table);
     return bytes;

@@ -21,7 +21,8 @@ std::vector<XexImport> read_xex_imports(const XexLayout&,const GuestMemory&);
 struct VariableImport { std::string library; uint16_t ordinal; uint32_t guest_address; };
 // All-or-nothing: refuse missing/duplicate variables or invalid pointers.
 void bind_xex_variables(const XexLayout&,const std::vector<XexImport>&,
-                        const std::vector<VariableImport>&,GuestMemory&);
+                        const std::vector<VariableImport>&,GuestMemory&,
+                        std::vector<VariableImport>* diagnostic_guards=nullptr);
 // XEX security descriptors, rather than PE SizeOfImage/section alignment,
 // describe the real runtime mapping (64 KiB pages on most 360 titles).
 LoadedImage map_xex_image(const XexLayout&,const uint8_t* image,size_t length,GuestMemory& memory);

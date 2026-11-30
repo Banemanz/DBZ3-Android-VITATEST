@@ -74,10 +74,27 @@ const Texture& texture_for(const Frame& f,uint16_t slot){
     if(slot>f.textures.size()||!f.textures[slot-1])throw std::invalid_argument("invalid frame texture slot");
     return *f.textures[slot-1];
 }
+Viewport default_viewport(uint32_t w,uint32_t h){return {w*.5f,w*.5f,-h*.5f,h*.5f,1,0};}
+Scissor effective_scissor(const Draw& d,uint32_t w,uint32_t h){
+    if(!d.scissor)return {0,0,w,h};
+    auto s=*d.scissor;
+    if(s.left>s.right||s.top>s.bottom||s.right>w||s.bottom>h)
+        throw std::invalid_argument("scissor outside target");
+    return s;
+}
 void validate_draw(const Draw& d){
     if(d.blend>Blend::additive||d.material>Material::texture||d.depth>Depth::always||
        d.cull>Cull::counterclockwise||d.filter>Filter::linear||d.address_u>Address::repeat||d.address_v>Address::repeat)
         throw std::invalid_argument("invalid draw state");
+    if(d.viewport){
+        auto v=*d.viewport;
+        for(float n:{v.xs,v.xo,v.ys,v.yo,v.zs,v.zo})if(!std::isfinite(n)||std::abs(n)>16384)
+            throw std::invalid_argument("invalid viewport");
+        if(v.xs<=0||v.ys>=0||v.zs<0||v.zo<0||v.zs+v.zo>1.f)
+            throw std::invalid_argument("unsupported viewport orientation/depth");
+    }
+    if(d.scissor&&(d.scissor->left>d.scissor->right||d.scissor->top>d.scissor->bottom))
+        throw std::invalid_argument("invalid scissor bounds");
     if(d.tinted&&d.material!=Material::texture)throw std::invalid_argument("tinted nontexture draw");
     for(float n:d.tint)if(!std::isfinite(n)||n<0||n>1)throw std::invalid_argument("invalid tint");
     for(float n:d.transform)if(!std::isfinite(n)||std::abs(n)>1e6f)throw std::invalid_argument("invalid draw matrix");
@@ -186,7 +203,7 @@ bool fully_overwrites_target(const Frame& f) noexcept{
     if(f.draws.empty())return false;
     const auto& d=f.draws.front();
     if(d.count!=6||uint64_t(d.first)+6>f.indices.size()||d.blend!=Blend::opaque||
-       d.cull!=Cull::none||d.depth!=Depth::always)return false;
+       d.cull!=Cull::none||d.depth!=Depth::always||d.viewport||d.scissor)return false;
     unsigned masks[2]={};
     for(unsigned i=0;i<6;++i){
         auto index=f.indices[d.first+i];
@@ -213,7 +230,9 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
         depth.assign(pixels.size(),1.f);
     }
     struct P {float x,y,z,iw,u,v;Pixel c;};
-    auto convert=[&](const Clip& v){float iw=1/v.w;return P{(v.x*iw+1)*.5f*w,(1-v.y*iw)*.5f*h,v.z*iw,iw,v.u,v.v,v.c};};
+    auto convert=[&](const Clip& v,const std::optional<Viewport>& vp){float iw=1/v.w;
+        if(!vp)return P{(v.x*iw+1)*.5f*w,(1-v.y*iw)*.5f*h,v.z*iw,iw,v.u,v.v,v.c};
+        return P{v.x*iw*vp->xs+vp->xo,v.y*iw*vp->ys+vp->yo,v.z*iw*vp->zs+vp->zo,iw,v.u,v.v,v.c};};
     auto edge=[](const P& a,const P& b,float x,float y){return (x-a.x)*(b.y-a.y)-(y-a.y)*(b.x-a.x);};
     auto triangle=[&](P a,P b,P c,const Draw& d,const Texture* tex){
         float area=edge(a,b,c.x,c.y);if(std::abs(area)<1e-6f)return;
@@ -222,10 +241,11 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
         if(area<0){std::swap(b,c);area=-area;}
         auto top_left=[](const P& p,const P& q){return p.y<q.y||(p.y==q.y&&p.x>q.x);};
         auto inside=[&](float e,const P& p,const P& q){return e>0||(e==0&&top_left(p,q));};
-        int minx=std::max(0,int(std::floor(std::min({a.x,b.x,c.x})))),
-            maxx=std::min(int(w)-1,int(std::ceil(std::max({a.x,b.x,c.x}))));
-        int miny=std::max(0,int(std::floor(std::min({a.y,b.y,c.y})))),
-            maxy=std::min(int(h)-1,int(std::ceil(std::max({a.y,b.y,c.y}))));
+        auto sc=effective_scissor(d,w,h);
+        int minx=std::max(int(sc.left),int(std::floor(std::min({a.x,b.x,c.x})))),
+            maxx=std::min(int(sc.right)-1,int(std::ceil(std::max({a.x,b.x,c.x}))));
+        int miny=std::max(int(sc.top),int(std::floor(std::min({a.y,b.y,c.y})))),
+            maxy=std::min(int(sc.bottom)-1,int(std::ceil(std::max({a.y,b.y,c.y}))));
         for(int y=miny;y<=maxy;++y)for(int x=minx;x<=maxx;++x){
             float aa=edge(b,c,x+.5f,y+.5f),bb=edge(c,a,x+.5f,y+.5f),cc=edge(a,b,x+.5f,y+.5f);
             if(!inside(aa,b,c)||!inside(bb,c,a)||!inside(cc,a,b))continue;
@@ -248,6 +268,7 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
         }
     };
     for(const auto& d:f.draws){
+        const auto& vp=d.viewport;
         const Texture* tex=d.material==Material::texture?&texture_for(f,d.texture_slot):nullptr;
         for(uint32_t i=d.first;i<d.first+d.count;i+=3){
             std::array<Clip,16> a{},b{};size_t n=3;
@@ -265,10 +286,70 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                 n=out;std::swap(a,b);
             }
             if(n<3)continue;
-            auto p=convert(a[0]);
-            for(size_t j=1;j+1<n;++j)triangle(p,convert(a[j]),convert(a[j+1]),d,tex);
+            auto p=convert(a[0],vp);
+            for(size_t j=1;j+1<n;++j)triangle(p,convert(a[j],vp),convert(a[j+1],vp),d,tex);
         }
     }
+}
+Frame clip_scissors(const Frame& frame,uint32_t w,uint32_t h){
+    validate(frame);
+    Frame out;out.vertices=frame.vertices;out.texture=frame.texture;out.textures=frame.textures;
+    out.indices.reserve(frame.indices.size());out.draws.reserve(frame.draws.size());
+    constexpr uint32_t generated=UINT32_MAX;
+    struct Point {Vertex v;Clip transformed;uint32_t index;};
+    auto emit=[&](const Point& p)->uint16_t{
+        if(p.index!=generated)return uint16_t(p.index);
+        if(out.vertices.size()>=max_vertices)throw std::runtime_error("scissor vertex budget");
+        auto i=uint16_t(out.vertices.size());out.vertices.push_back(p.v);return i;
+    };
+    for(auto d:frame.draws){
+        auto sc=effective_scissor(d,w,h);
+        if(sc.left==sc.right||sc.top==sc.bottom)continue;
+        uint32_t original=d.first,end=original+d.count;
+        d.first=out.indices.size();d.scissor.reset();
+        if(sc.left==0&&sc.top==0&&sc.right==w&&sc.bottom==h){
+            if(out.indices.size()+d.count>max_indices)throw std::runtime_error("scissor index budget");
+            out.indices.insert(out.indices.end(),frame.indices.begin()+original,frame.indices.begin()+end);
+        }else{
+            auto vp=d.viewport.value_or(default_viewport(w,h));
+            auto distance=[&](const Clip& c,unsigned plane)->double{
+                double x=double(c.x)*vp.xs+double(c.w)*vp.xo,y=double(c.y)*vp.ys+double(c.w)*vp.yo;
+                switch(plane){case 0:return x-double(sc.left)*c.w;case 1:return double(sc.right)*c.w-x;
+                case 2:return y-double(sc.top)*c.w;default:return double(sc.bottom)*c.w-y;}
+            };
+            auto intersect=[&](const Point& a,const Point& b,double da,double db){
+                double t=std::clamp(da/(da-db),0.,1.);
+                if(t==0)return a;
+                if(t==1)return b;
+                auto f=[&](float x,float y){return float(double(x)+(double(y)-x)*t);};
+                auto v=lerp(a.transformed,b.transformed,float(t));
+                Vertex p={f(a.v.x,b.v.x),f(a.v.y,b.v.y),f(a.v.z,b.v.z),pack(v.c),f(a.v.u,b.v.u),f(a.v.v,b.v.v)};
+                // Keep intermediate color in floating point across successive planes.
+                return Point{p,v,generated};
+            };
+            for(uint32_t i=original;i<end;i+=3){
+                std::array<Point,12> a{},b{};size_t n=3;
+                for(unsigned j=0;j<3;++j){auto index=frame.indices[i+j];auto v=frame.vertices[index];a[j]={v,transform(v,d.transform),index};}
+                for(unsigned plane=0;plane<4&&n;++plane){
+                    size_t count=0;
+                    for(size_t j=0;j<n;++j){
+                        auto& p=a[j];auto& q=a[(j+1)%n];double dp=distance(p.transformed,plane),dq=distance(q.transformed,plane);
+                        if(dp>=0)b[count++]=p;
+                        if((dp>=0)!=(dq>=0))b[count++]=intersect(p,q,dp,dq);
+                    }
+                    n=count;std::swap(a,b);
+                }
+                if(n<3)continue;
+                if(out.indices.size()+3*(n-2)>max_indices)throw std::runtime_error("scissor index budget");
+                uint16_t indices[12];for(size_t j=0;j<n;++j)indices[j]=emit(a[j]);
+                for(size_t j=1;j+1<n;++j)out.indices.insert(out.indices.end(),{indices[0],indices[j],indices[j+1]});
+            }
+        }
+        d.count=out.indices.size()-d.first;
+        if(d.count)out.draws.push_back(d);
+    }
+    if(!out.draws.empty())validate(out);
+    return out;
 }
 std::vector<uint32_t> reference_draw(const Frame& f,uint32_t w,uint32_t h){
     ReferenceSurface surface;

@@ -7,7 +7,7 @@ cd "$(dirname "$0")/../.."
 : "${VITA_REXSDK:?Set pinned ReXGlue source directory}"
 : "${1:?Pass local prepared ARMv7-generated directory}"
 GEN=$(realpath "$1")
-OUT="$(pwd)/out/vita/codegen-objects"
+OUT="${VITA_AUDIT_OUT:-$(pwd)/out/vita/codegen-objects}"
 mkdir -p "$OUT"
 python3 tools/vita/prepare_sdk_headers.py "$VITA_REXSDK" out/vita/sdk-headers
 export VITA_AUDIT_CXX="$VITASDK/bin/arm-vita-eabi-g++" VITA_AUDIT_HEADERS="$(pwd)/out/vita/sdk-headers" VITA_AUDIT_INC="$(pwd)/vita/include" VITA_AUDIT_SIMDE="$VITA_REXSDK/thirdparty/simde" VITA_AUDIT_LOG="$OUT"

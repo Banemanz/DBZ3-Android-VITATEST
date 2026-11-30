@@ -41,9 +41,40 @@ if [[ -n "${VITA_GXM_SHADERS:-}" ]]; then
     EXTRA_LIBS+=(-lSceGxm_stub)
     VPK_FILES+=(-a "vita/third_party/libvita2d-LICENSE.txt=licenses/libvita2d.txt")
 fi
-"$BIN/arm-vita-eabi-g++" "${FLAGS[@]}" -O2 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
-  -pthread -ffp-contract=off -Wall -Wextra -Werror -I vita/include -I vita/tests \
-  vita/src/guest_memory.cpp vita/src/kernel_memory.cpp vita/src/gpu_ring.cpp vita/src/guest_scheduler.cpp vita/src/kernel_deferred.cpp vita/src/audio_transport.cpp vita/src/kernel_abi.cpp vita/src/kernel_objects.cpp vita/src/save_file.cpp vita/src/kernel_pool.cpp vita/src/platform_abi.cpp vita/src/kernel_content.cpp vita/src/kernel_module.cpp vita/src/kernel_rtl.cpp vita/src/kernel_format.cpp vita/src/disc_io.cpp vita/src/image_loader.cpp vita/src/xex_layout.cpp vita/src/data_check.cpp vita/src/media_install.cpp vita/src/screen.cpp vita/tests/self_test.cpp "${EXTRA_SOURCES[@]}" vita/src/vita_main.cpp \
+if [[ -n "${VITA_LOCAL_AOT_OBJECT_DIR:-}" ]]; then
+    : "${VITA_REXSDK:?Local AOT requires ReXGlue SDK}"
+    : "${VITA_GXM_SHADERS:?Local AOT requires native GXM backend}"
+    shopt -s nullglob
+    AOT_OBJECTS=("$VITA_LOCAL_AOT_OBJECT_DIR"/*_init.cpp.o "$VITA_LOCAL_AOT_OBJECT_DIR"/*_recomp.*.cpp.o)
+    (( ${#AOT_OBJECTS[@]} > 1 )) || { echo "No local AOT object set" >&2; exit 1; }
+    python3 tools/vita/prepare-local-aot-link.py "$BIN/arm-vita-eabi-nm" "$OUT/local-import-traps.cpp" "${AOT_OBJECTS[@]}"
+    FLAGS+=(-DVITA_RECOMP_LOCAL_AOT)
+    EXTRA_SOURCES+=(vita/src/local_aot.cpp vita/src/armv7_math.cpp "$OUT/local-import-traps.cpp" "${AOT_OBJECTS[@]}")
+fi
+CXX_FLAGS=("${FLAGS[@]}" -O2 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard
+  -pthread -ffp-contract=off -Wall -Wextra -Werror -I vita/include -I vita/tests)
+SOURCES=(vita/src/guest_memory.cpp vita/src/kernel_memory.cpp vita/src/gpu_ring.cpp vita/src/guest_scheduler.cpp vita/src/kernel_deferred.cpp vita/src/audio_transport.cpp vita/src/kernel_abi.cpp vita/src/kernel_objects.cpp vita/src/save_file.cpp vita/src/kernel_pool.cpp vita/src/platform_abi.cpp vita/src/kernel_content.cpp vita/src/kernel_module.cpp vita/src/kernel_rtl.cpp vita/src/kernel_format.cpp vita/src/disc_io.cpp vita/src/image_loader.cpp vita/src/xex_layout.cpp vita/src/data_check.cpp vita/src/media_install.cpp vita/src/screen.cpp vita/tests/self_test.cpp "${EXTRA_SOURCES[@]}" vita/src/vita_main.cpp)
+OBJECTS=()
+mkdir -p "$OUT/runtime-objects"
+JOBS="${VITA_BUILD_JOBS:-1}"
+[[ "$JOBS" =~ ^[1-9][0-9]*$ ]] && (( JOBS <= 16 )) || { echo "Invalid VITA_BUILD_JOBS" >&2; exit 1; }
+PIDS=()
+drain() {
+    local failed=0 p
+    for p in "${PIDS[@]}"; do wait "$p" || failed=1; done
+    PIDS=()
+    (( failed == 0 )) || { echo "Runtime object compilation failed" >&2; exit 1; }
+}
+for src in "${SOURCES[@]}"; do
+    if [[ "$src" == *.o ]]; then OBJECTS+=("$src"); continue; fi
+    obj="$OUT/runtime-objects/$(printf '%03d' "${#OBJECTS[@]}")-$(basename "$src").o"
+    OBJECTS+=("$obj")
+    "$BIN/arm-vita-eabi-g++" "${CXX_FLAGS[@]}" -c "$src" -o "$obj" &
+    PIDS+=("$!")
+    if (( ${#PIDS[@]} >= JOBS )); then drain; fi
+done
+drain
+"$BIN/arm-vita-eabi-g++" "${CXX_FLAGS[@]}" "${OBJECTS[@]}" \
   -Wl,-Map,"$OUT/armv7-probe.map" -o "$OUT/armv7-probe.elf" \
   -lSceAudio_stub -lSceDisplay_stub -lSceCtrl_stub -lSceSysmem_stub -lSceIofilemgr_stub -lSceProcessmgr_stub -lSceKernelThreadMgr_stub "${EXTRA_LIBS[@]}"
 "$BIN/arm-vita-eabi-readelf" -h "$OUT/armv7-probe.elf" | tee "$OUT/armv7-probe-elf.txt"
@@ -51,7 +82,9 @@ grep -q 'ELF32' "$OUT/armv7-probe-elf.txt"
 grep -q 'Machine:.*ARM' "$OUT/armv7-probe-elf.txt"
 "$BIN/vita-elf-create" "$OUT/armv7-probe.elf" "$OUT/armv7-probe.velf"
 "$BIN/vita-make-fself" -s "$OUT/armv7-probe.velf" "$OUT/eboot.bin"
-"$BIN/vita-mksfoex" -s TITLE_ID=VRTP00001 "Vita Recomp Runtime Probe" "$OUT/param.sfo"
+APP_NAME="Vita Recomp Runtime Probe"
+if [[ -n "${VITA_LOCAL_AOT_OBJECT_DIR:-}" ]]; then APP_NAME="Vita Recomp Local AOT Test"; fi
+"$BIN/vita-mksfoex" -s TITLE_ID=VRTP00001 "$APP_NAME" "$OUT/param.sfo"
 "$BIN/vita-pack-vpk" -s "$OUT/param.sfo" -b "$OUT/eboot.bin" "${VPK_FILES[@]}" "$OUT/VitaRecompProbe.vpk"
 python3 - "$OUT/VitaRecompProbe.vpk" <<'PY'
 import sys, zipfile

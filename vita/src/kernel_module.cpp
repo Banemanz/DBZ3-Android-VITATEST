@@ -45,7 +45,9 @@ void KernelModule::load(const XexLayout& layout,const std::string& name){
              {"xboxkrnl.exe",0x1b,module+0x140},{"xboxkrnl.exe",0xe,module+0x160},
              {"xboxkrnl.exe",0x17,module+0x180},{"xboxkrnl.exe",0x59,module+0x104},
              {"xboxkrnl.exe",0x1be,module+0x1a0},{"xboxkrnl.exe",0x1bf,module+0x1a4},
-             {"xboxkrnl.exe",0x1c1,module+0x1b0}};
+             {"xboxkrnl.exe",0x1c1,module+0x1b0},
+             {"xboxkrnl.exe",0xad,module+0x500},{"xboxkrnl.exe",0x1c0,module+0x518}};
+        memory_.store<uint32_t>(module+0x518,500); // guest Xenos clock metadata
         memory_.store<uint32_t>(module+0x140+0x18,0x54687264); // Thrd
         memory_.store<uint32_t>(module+0x160+0x18,0x45766e74); // Evnt
         memory_.store<uint32_t>(module+0x180+0x18,0x53656d61); // Sema
@@ -84,6 +86,9 @@ std::string KernelModule::read_name(uint32_t ptr)const{
         requested+=char(c);
     }
     return {};
+}
+void KernelModule::refresh_timestamp(uint32_t milliseconds){
+    if(module_)memory_.store<uint32_t>(module_+0x510,milliseconds);
 }
 void KernelModule::validate_exports(const std::vector<Export>& exports){
     if(exports.size()>4096)throw std::invalid_argument("too many linked exports");

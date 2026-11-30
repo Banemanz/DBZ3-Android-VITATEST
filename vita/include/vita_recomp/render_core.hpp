@@ -4,6 +4,7 @@
 #include <vector>
 #include <memory>
 #include <cstddef>
+#include <optional>
 namespace vita_recomp::render {
 constexpr uint32_t width=960,height=544,display_pitch=1024;
 constexpr uint32_t max_vertices=65535,max_indices=196608,max_draws=1024;
@@ -18,6 +19,13 @@ enum class Depth:uint8_t {never,less,equal,less_equal,greater,not_equal,greater_
 enum class Cull:uint8_t {none,clockwise,counterclockwise};
 enum class Filter:uint8_t {point,linear};
 enum class Address:uint8_t {clamp,repeat};
+struct Viewport {
+    float xs, xo, ys, yo, zs, zo;
+    bool operator==(const Viewport& b)const noexcept{
+        return xs==b.xs&&xo==b.xo&&ys==b.ys&&yo==b.yo&&zs==b.zs&&zo==b.zo;
+    }
+};
+struct Scissor {uint32_t left,top,right,bottom;};
 struct Draw {
     uint32_t first,count;
     Material material;Blend blend;bool depth_write;
@@ -27,6 +35,8 @@ struct Draw {
     std::array<float,4> tint{1,1,1,1};
     bool tinted=false;
     Matrix transform=identity; // row-vector: [x y z 1] * matrix, depth [0,w]
+    std::optional<Viewport> viewport{};
+    std::optional<Scissor> scissor{};
 };
 struct Texture {uint32_t width=0,height=0;std::vector<uint32_t> rgba;};
 struct Frame {
@@ -76,7 +86,12 @@ Frame texture_frame(Texture image);
 uint32_t texture_pitch(uint32_t width);
 size_t texture_storage(const Texture&);
 const Texture& texture_for(const Frame&,uint16_t slot);
+Viewport default_viewport(uint32_t width,uint32_t height);
+Scissor effective_scissor(const Draw&,uint32_t width,uint32_t height);
 void validate_draw(const Draw&);
+// Lower exact pixel scissors into homogeneous geometry clipping for native
+// GXM; no reliance on tile-granularity scissor or emulator stencil masks.
+Frame clip_scissors(const Frame&,uint32_t width,uint32_t height);
 void validate(const Frame&);
 // A deterministic independently drawn reference; not an Xenos shader emulator.
 Frame test_scene(float phase=0);

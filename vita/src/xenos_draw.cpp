@@ -26,17 +26,38 @@ template<class T>void grow(std::vector<T>& v,size_t n,size_t max){
 }
 Draw state(const GpuRing& ring,uint32_t w,uint32_t h){
     Draw d{0,0,Material::color,Blend::opaque,false};
-    // A single externally bound color/depth target, complete viewport,
-    // no stencil/alpha test/restart/tessellation/scissor subrect support.
+    // Viewport transform enabled for all six components. The screen
+    // extent is independent of per-draw window/scissor changes.
     if(mandatory(ring,0x2208)!=4||mandatory(ring,0x2104)!=15||
-       mandatory(ring,0x2202)!=0||mandatory(ring,0x2206)!=0x3f||
-       as_float(mandatory(ring,0x210f))!=w*.5f||as_float(mandatory(ring,0x2110))!=w*.5f||
-       as_float(mandatory(ring,0x2111))!=-h*.5f||as_float(mandatory(ring,0x2112))!=h*.5f||
-       as_float(mandatory(ring,0x2113))!=1||as_float(mandatory(ring,0x2114))!=0||
-       mandatory(ring,0x2081)!=0x80000000u||mandatory(ring,0x2082)!=(w|(h<<16)))
+       mandatory(ring,0x2202)!=0||mandatory(ring,0x2206)!=0x3f)
         throw std::invalid_argument("unsupported target state");
     uint32_t mode=mandatory(ring,0x2205),z=mandatory(ring,0x2200),blend=mandatory(ring,0x2201);
-    if((mode&~7u)||(mode&3)==3||(z&~0x76u))throw std::invalid_argument("unsupported raster state");
+    if((mode&~0x10007u)||(mode&3)==3||(z&~0x76u))throw std::invalid_argument("unsupported raster state");
+    Viewport vp{as_float(mandatory(ring,0x210f)),as_float(mandatory(ring,0x2110)),
+        as_float(mandatory(ring,0x2111)),as_float(mandatory(ring,0x2112)),
+        as_float(mandatory(ring,0x2113)),as_float(mandatory(ring,0x2114))};
+    auto tl=mandatory(ring,0x2081),br=mandatory(ring,0x2082);
+    if((tl&0x4000c000u)||(br&0xc000c000u))throw std::invalid_argument("invalid window scissor");
+    auto signed15=[](uint32_t v){v&=0x7fff;return int32_t(v)-(v&0x4000?0x8000:0);};
+    uint32_t offset=0;
+    if(!(tl&0x80000000)||(mode&0x10000))offset=mandatory(ring,0x2080);
+    if(offset&0x80008000u)throw std::invalid_argument("invalid window offset");
+    int32_t ox=signed15(offset),oy=signed15(offset>>16);
+    if(mode&0x10000){vp.xo+=ox;vp.yo+=oy;}
+    if(!(vp==default_viewport(w,h)))d.viewport=vp;
+    int32_t left=tl&0x3fff,top=(tl>>16)&0x3fff,right=br&0x3fff,bottom=(br>>16)&0x3fff;
+    if(!(tl&0x80000000)){left+=ox;right+=ox;top+=oy;bottom+=oy;}
+    uint32_t st=0,sb=0;
+    bool have_t=ring.read_register(0x200e,st),have_b=ring.read_register(0x200f,sb);
+    if(have_t!=have_b||(st&0x80008000)||(sb&0x80008000))throw std::invalid_argument("invalid screen scissor");
+    if(have_t){
+        left=std::max(left,signed15(st));top=std::max(top,signed15(st>>16));
+        right=std::min(right,signed15(sb));bottom=std::min(bottom,signed15(sb>>16));
+    }
+    left=std::clamp(left,0,int32_t(w));right=std::clamp(right,left,int32_t(w));
+    top=std::clamp(top,0,int32_t(h));bottom=std::clamp(bottom,top,int32_t(h));
+    if(left||top||right!=int32_t(w)||bottom!=int32_t(h))
+        d.scissor=Scissor{uint32_t(left),uint32_t(top),uint32_t(right),uint32_t(bottom)};
     if(mode&3){
         bool clockwise=(mode&4)!=0;
         if(mode&2)clockwise=!clockwise;
@@ -262,7 +283,8 @@ Pm4Fixture::Pm4Fixture():memory_(256*1024),physical_(memory_),ring_(memory_,phys
     registers(commands_,0x2208,{4});
     registers(commands_,0x2100,{0xffffff,0,0});
     registers(commands_,0x2104,{15});
-    registers(commands_,0x2081,{0x80000000u,width|(height<<16)});
+    registers(commands_,0x200e,{0,width|(height<<16)});
+    registers(commands_,0x2080,{0,0x80000000u,width|(height<<16)});
     registers(commands_,0x210f,{bits(width*.5f),bits(width*.5f),bits(-height*.5f),bits(height*.5f),bits(1),bits(0)});
     // Submit init once; the same shader/fetch state persists across frames.
     for(auto v:commands_){memory_.store<uint32_t>(virt_+4*wptr_,v);wptr_=(wptr_+1)%1024;}
@@ -339,7 +361,7 @@ void EdramFixture::execute(){
     if(result.state!=GpuRing::State::idle)
         throw std::runtime_error("EDRAM fixture ring stopped at "+std::to_string(result.header)+" cursor "+std::to_string(ring_.read_pointer()));
 }
-void EdramFixture::render(float phase){
+void EdramFixture::render(float phase,bool clip_composite){
     auto bind_target=[&](const TargetSpec& t){
         registers(commands_,0x2000,{t.pitch,t.color_base,t.depth_base});
         registers(commands_,0x200e,{0,t.width|(t.height<<16)});
@@ -391,7 +413,16 @@ void EdramFixture::render(float phase){
     // disabled because this is a composition pass.
     bind_target(big_target);bind_vertices();bind_texture(0x8000,128,96,2);
     registers(commands_,0x2200,{0,0x00010001,0});
-    upload(false);matrix(1,1,0,0,.5f);draw();
+    upload(false);matrix(1,1,0,0,.5f);
+    if(clip_composite){
+        // Signed window offset enabled for both viewport and window
+        // scissor; intentionally non-tile-aligned boundaries.
+        registers(commands_,0x2205,{1u<<16});
+        registers(commands_,0x2080,{0x7ff6u|(7u<<16),177u|(106u<<16),487u|(345u<<16)});
+        registers(commands_,0x210f,{bits(200),bits(352),bits(-150),bits(228),bits(.5f),bits(.25f)});
+    }
+    draw();
+    if(clip_composite)registers(commands_,0x2205,{0});
     packet(commands_,0x26,{0});
     execute();
     if(fence_value()!=0x6070a0b0||!bridge_.complete())

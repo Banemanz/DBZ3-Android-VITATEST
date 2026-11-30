@@ -299,6 +299,7 @@ uint32_t KernelAbi::free(uint32_t bp,uint32_t sp,uint32_t flags,uint32_t debug){
     memory_.store<uint32_t>(bp,base);memory_.store<uint32_t>(sp,size);return 0;
 }
 void KernelAbi::checkpoint(){
+    module_.refresh_timestamp(uint32_t(guest_timebase()/50000));
     if(scheduler_.current()&&!guest_global_lock_held()&&memory_.load<uint8_t>(thread().pcr+0x18)<2)
         scheduler_.yield();
 }
@@ -311,6 +312,7 @@ bool KernelAbi::supports(uint16_t id) noexcept {
     }
 }
 GuestScheduler::Deadline KernelAbi::pump_services(){
+    module_.refresh_timestamp(uint32_t(guest_timebase()/50000));
     auto earliest=deferred_.pump();
     auto now=GuestScheduler::Clock::now();
     if(gpu_.pending()){

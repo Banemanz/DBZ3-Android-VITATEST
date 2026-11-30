@@ -9,11 +9,10 @@ uint32_t need(const GpuRing& r,uint32_t n){
     uint32_t value;if(!r.read_register(n,value))throw std::invalid_argument("missing EDRAM register");return value;
 }
 TargetSpec target(const GpuRing& r){
-    uint32_t surface=need(r,0x2000),color=need(r,0x2001),depth=need(r,0x2002),br=need(r,0x2082);
+    uint32_t surface=need(r,0x2000),color=need(r,0x2001),depth=need(r,0x2002),br=need(r,0x200f);
     // Reject MSAA, HiZ settings, exp bias, gamma and non-RGBA8/D24S8.
-    if((surface&~0x3fffu)||(color&~0x7ffu)||(depth&~0x7ffu)||(br&0xc000c000u)||
-       need(r,0x2080)!=0||need(r,0x2081)!=0x80000000u||
-       need(r,0x200e)!=0||need(r,0x200f)!=br)
+    if((surface&~0x3fffu)||(color&~0x7ffu)||(depth&~0x7ffu)||(br&0xc000c000u)||!br||
+       (need(r,0x200e)&0x80008000u))
         throw std::invalid_argument("unsupported EDRAM target state");
     TargetSpec t{color,depth,surface,br&0x3fff,br>>16};
     validate_target(t);return t;

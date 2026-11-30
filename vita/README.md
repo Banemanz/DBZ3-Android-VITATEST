@@ -1,10 +1,12 @@
 # Vita experimental runtime
 
 This target is independent of the Android build. It is an early native media installer and runtime for existing static
-recompilation on a 32-bit ARMv7 host, not a playable game. The VPK
+recompilation on a 32-bit ARMv7 host, not a playable game. The default probe VPK
 contains no game binary, generated game code, game-derived shaders or assets.
+M15 additionally supports an explicit local link with an existing, user-supplied
+ARMv7 AOT object set; that build is for private owner testing, not CI or distribution.
 
-## Status (M1–M14)
+## Status (M1–M15)
 
 - Sparse 32-bit guest address space with a 4 KiB-page two-level table; handles
   endian scalar loads/stores, unaligned accesses, non-contiguous page crossings
@@ -597,3 +599,31 @@ For reference, the fork's Renut hook census identifies 27 mapped hooks out of
 74 PS), of which the earlier frame capture exercised around 33. Use the
 existing hook guards and extraction tools as references; do not bypass the
 verification or bundle their output.
+
+
+## M15 — per-draw viewport/scissor and optional local AOT launch
+
+The GPU bridge distinguishes render-target extent from viewport and window
+scissor, applies signed window offsets, intersects the screen scissor, and
+preserves depth range. Non-tile-aligned scissors are lowered into bounded
+homogeneous triangle clipping for GXM; this avoids reliance on tile-aligned
+region clipping or emulator-specific stencil behavior. The default viewport
+continues to use the previous reference raster arithmetic. Triangle runs the
+multipass EDRAM fixture with a deliberately offset, clipped composition.
+
+The default build remains the generic probe. When all 44 already-generated
+translation units and the mapping-table translation unit have been compiled
+with the current ARMv7 runtime overlay, optionally set
+`VITA_LOCAL_AOT_OBJECT_DIR` to that object directory when invoking
+`tools/vita/build-probe.sh`. Set `VITA_BUILD_JOBS` to parallelize runtime
+compilation. The linker enumerates missing runtime imports, emitting explicit
+stop-on-call traps, never synthetic successes. The original game data remains
+external; the local launch checks the importer receipt and exact original
+executable hash, validates the linked image and function mapping, binds
+implemented variables, and faults if any guarded unresolved variable is
+dereferenced. Square attempts the actual translated entrypoint; Triangle is
+still the independent graphics fixture. Unsupported graphics initialization,
+shader and presentation operations remain blockers; a successful native
+link is not proof of playable game execution.
+
+Do not commit generated code, local objects, local AOT VPKs or disc files.

@@ -106,7 +106,8 @@ std::vector<XexImport> read_xex_imports(const XexLayout& layout,const GuestMemor
     return result;
 }
 void bind_xex_variables(const XexLayout& l,const std::vector<XexImport>& imports,
-                        const std::vector<VariableImport>& variables,GuestMemory& mem){
+                        const std::vector<VariableImport>& variables,GuestMemory& mem,
+                        std::vector<VariableImport>* diagnostic_guards){
     using Key=std::pair<std::string,uint16_t>;
     std::map<Key,uint32_t> exports;
     for(const auto& v:variables){
@@ -118,9 +119,19 @@ void bind_xex_variables(const XexLayout& l,const std::vector<XexImport>& imports
     struct Patch{uint32_t addr,target;bool writable;};
     std::vector<Patch> patches;
     std::set<uint32_t> addresses;
+    std::vector<VariableImport> guards;
     for(const auto& i:imports)if(!i.thunk_address){
         auto v=exports.find({i.library,i.ordinal});
-        need(v!=exports.end(),"UNRESOLVED VARIABLE IMPORT");
+        if(v==exports.end()){
+            need(diagnostic_guards&&guards.size()<256,"UNRESOLVED VARIABLE IMPORT");
+            uint32_t guard=0x6df00000u+uint32_t(guards.size())*GuestMemory::page_size;
+            bool inaccessible=false;
+            try{(void)mem.raw_read(guard,4,4);}
+            catch(const Fault& fault){inaccessible=fault.code()==FaultCode::unmapped;}
+            need(inaccessible,"VARIABLE GUARD NOT UNMAPPED");
+            guards.push_back({i.library,i.ordinal,guard});
+            v=exports.emplace(Key{i.library,i.ordinal},guard).first;
+        }
         need(i.value_address>=l.image.base&&!(i.value_address&3)&&
              uint64_t(i.value_address)+4<=uint64_t(l.image.base)+l.image.size&&addresses.insert(i.value_address).second,
              "INVALID VARIABLE SLOT");
@@ -140,6 +151,7 @@ void bind_xex_variables(const XexLayout& l,const std::vector<XexImport>& imports
         mem.store<uint32_t>(p.addr,p.target);
         need(mem.protect(page,GuestMemory::page_size,p.writable),"CANNOT RESTORE IMPORT PROTECTION");
     }
+    if(diagnostic_guards)*diagnostic_guards=std::move(guards);
 }
 LoadedImage map_xex_image(const XexLayout& layout,const uint8_t* image,size_t len,GuestMemory& mem) {
     const auto i=layout.image;

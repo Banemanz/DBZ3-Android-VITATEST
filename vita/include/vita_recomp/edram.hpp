@@ -42,7 +42,7 @@ private:
 class EdramFixture {
 public:
     explicit EdramFixture(TargetRenderer&);
-    void render(float phase);
+    void render(float phase,bool clip_composite=false);
     Texture frame(float phase);
     Texture resolved_texture()const;
     Texture resample_resolve(bool overwrite);

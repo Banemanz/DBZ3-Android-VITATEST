@@ -25,3 +25,7 @@ fi
 "$CXX" "${FLAGS[@]}" vita/src/guest_memory.cpp vita/src/kernel_memory.cpp vita/src/gpu_ring.cpp vita/src/guest_scheduler.cpp vita/src/kernel_deferred.cpp vita/src/audio_transport.cpp vita/src/kernel_abi.cpp vita/src/kernel_objects.cpp vita/src/save_file.cpp vita/src/kernel_pool.cpp vita/src/platform_abi.cpp vita/src/kernel_content.cpp vita/src/kernel_module.cpp vita/src/kernel_rtl.cpp vita/src/kernel_format.cpp vita/src/disc_io.cpp vita/src/image_loader.cpp vita/src/xex_layout.cpp vita/src/data_check.cpp vita/src/media_install.cpp vita/src/screen.cpp vita/src/render_core.cpp vita/src/graphics_device.cpp vita/src/xenos_fetch.cpp vita/src/xenos_shader.cpp vita/src/xenos_draw.cpp vita/src/edram.cpp vita/tests/test_loader.cpp -o "$OUT/host-loader"
 "$OUT/host-loader" "$OUT/host-import-screen.ppm"
 python3 -m unittest discover -s vita/tests -p 'test_*.py' -v
+
+"$CXX" "${FLAGS[@]}" -Droundevenf=vita_test_roundevenf -c vita/src/armv7_math.cpp -o "$OUT/armv7-math.o"
+"$CXX" "${FLAGS[@]}" vita/tests/test_armv7_math.cpp "$OUT/armv7-math.o" -o "$OUT/test-armv7-math"
+"$OUT/test-armv7-math"

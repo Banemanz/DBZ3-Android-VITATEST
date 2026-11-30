@@ -319,6 +319,12 @@ public:
                SceGxmDepthStencilSurface* ds,SceGxmSyncObject* object,uint32_t w,uint32_t h,
                bool seed,const SceGxmTexture* previous){
         std::vector<SceGxmTexture> descriptors;
+        std::optional<Frame> clipped;
+        if(frame&&std::any_of(frame->draws.begin(),frame->draws.end(),[](const Draw& d){return bool(d.scissor);})){
+            clipped=clip_scissors(*frame,w,h);
+            if(clipped->draws.empty()){frame=nullptr;seed=true;}
+            else frame=&*clipped;
+        }
         if(frame){
             validate(*frame);
             std::memcpy(vertices->data,frame->vertices.data(),frame->vertices.size()*sizeof(Vertex));
@@ -352,7 +358,13 @@ public:
         }
         SceGxmVertexProgram* last_vertex=nullptr;SceGxmFragmentProgram* last_fragment=nullptr;
         int last_depth=-1,last_write=-1,last_cull=-1;
+        auto last_viewport=default_viewport(w,h);
         if(frame)for(const auto& call:frame->draws){
+            auto vp=call.viewport.value_or(default_viewport(w,h));
+            if(!(vp==last_viewport)){
+                sceGxmSetViewport(ctx,vp.xo,vp.xs,vp.yo,vp.ys,vp.zo,vp.zs);
+                last_viewport=vp;
+            }
             auto& p=call.material==Material::texture?(call.tinted?tinted:tex):color;
             auto fragment=call.blend==Blend::opaque?p.opaque:call.blend==Blend::alpha?p.alpha:p.additive;
             if(last_vertex!=p.vertex){
@@ -485,7 +497,7 @@ GxmSceneStats show_gxm_scene(GxmBackend& backend){
     for(;;++frame){
         SceCtrlData pad{};sceCtrlPeekBufferPositive(0,&pad,1);
         if(pad.buttons&(SCE_CTRL_CIRCLE|SCE_CTRL_START))break;
-        fixture.render(float(frame)*.035f);backend.present_target(EdramFixture::big_target);
+        fixture.render(float(frame)*.035f,true);backend.present_target(EdramFixture::big_target);
     }
     auto& bridge=fixture.bridge();
     return {frame,bridge.submissions(),bridge.resolves(),bridge.resolved_texture_hits(),backend.native_resolve_samples()-initial};

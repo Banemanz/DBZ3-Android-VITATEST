@@ -33,6 +33,7 @@ public:
     }
     uint32_t execution_info()const {return header_field(header_,0x40006);}
     uint32_t privilege(uint32_t bit)const;
+    void refresh_timestamp(uint32_t milliseconds);
     const std::vector<VariableImport>& variables()const {return variables_;}
 private:
     GuestMemory& memory_;

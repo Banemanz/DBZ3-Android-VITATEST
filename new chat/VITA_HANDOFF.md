@@ -816,3 +816,39 @@ commands, exact toolchain/SDK pins, limitations and milestones.
   204/204 runtime, 215/215 loader/graphics, 7/7 overlays; reference
   identical to real-SDK run. Second clean ARM build produced identical
   eboot.bin (SHA-256 a476ad3a1312da1d9e62550aca63f050bb9dd3864eeee791d86fba640765ab9f).
+
+## M15 — viewport/scissor and opt-in local entry launch
+
+- Generic runtime changes: signed 15-bit window offsets and per-draw viewport
+  with explicit depth range; half-open screen/window scissor intersection;
+  fixed EDRAM extent separate from window scissor. Native GXM executes
+  bounded homogeneous geometry clipping for precise pixel scissors instead
+  of depending on tile-aligned region clipping. The CPU reference preserves
+  original arithmetic for a default viewport. Triangle exercises the new
+  path on the existing multipass fixture.
+- Optional local AOT build: previously generated local translation units
+  are compiled against the current ARMv7 overlay. Build script accepts
+  `VITA_LOCAL_AOT_OBJECT_DIR` and `VITA_BUILD_JOBS`. The default public
+  probe does not link any title AOT. Missing imported functions generate
+  explicit faulting wrappers. The loader validates the linked image extent
+  and mapping table, prepares the original mapped XEX and guest kernel,
+  attaches GXM/EDRAM and mounts validated extracted media. Square attempts
+  the entrypoint only after the original ISO import receipt and exact
+  XEX hash have been checked. Unimplemented variable imports are guarded
+  by unmapped addresses; normal strict binding remains unchanged. Added
+  guest timestamp and virtual guest GPU clock exports.
+- This is an entry-attempt milestone, not proof of in-game rendering;
+  graphics initialization, presentation, unsupported shader paths and
+  remaining kernel imports still require implementation and emulator tests.
+  Never commit or publish local game-derived AOT, objects, executables,
+  or media. Only generic runtime source and tests belong in the repository.
+- Local builds: all 45 AOT translation units ARMv7 compiled (9,253,290
+  bytes of text across the unlinked object set); 11,806 unique in-image
+  function mappings; 54 unresolved imported functions linked as explicit
+  failure traps. Vita newlib lacks C23 roundevenf; added exact IEEE-754
+  binary32 round-to-nearest-even support independent of rounding mode.
+  Native ELF32 ARM EABI5 hard-float link and VPK archive verified.
+- Linux real-SDK host: 209/209 runtime, 224/224 loader/graphics, 7/7
+  overlay tests and 124,584 independent math comparisons passed.
+  The viewport/scissor reference image is 960x544; actual game execution
+  and Vita GXM hardware/emulator behavior are not yet verified.

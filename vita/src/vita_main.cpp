@@ -3,6 +3,7 @@
 #include "vita_recomp/media_install.hpp"
 #include "vita_recomp/owned_image.hpp"
 #include "vita_recomp/kernel_abi.hpp"
+#include "vita_recomp/local_aot.hpp"
 #ifdef VITA_RECOMP_GXM
 #include "vita_recomp/render_core.hpp"
 #include "vita_recomp/graphics_device.hpp"
@@ -100,7 +101,10 @@ int main() {
         if(log){std::fprintf(log,"MEDIA %s\n",detail.c_str());std::fflush(log);}
         if(failed)screen.message("RUNTIME FAILURE",summary,"SEE PROBE.LOG FOR THE FIRST FAILED CHECK","START TO EXIT");
         else if(ready) {
-#ifdef VITA_RECOMP_OWNED_IMAGE
+#ifdef VITA_RECOMP_LOCAL_AOT
+            screen.message("ORIGINAL MEDIA VERIFIED",summary,"LOCAL AOT CORE LINKED. EXPERIMENTAL BOOT.",
+                "SQUARE: LAUNCH   TRIANGLE: GXM   START: EXIT");
+#elif defined(VITA_RECOMP_OWNED_IMAGE)
             screen.message("LOADING EXECUTABLE IMAGE","CHECKING AND MAPPING ORIGINAL XEX","NO AOT CORE LINKED YET","PLEASE WAIT");
             present_status();
             try {
@@ -169,6 +173,22 @@ int main() {
                 screen.message("GXM INITIALIZATION OR DRAW FAILED",e.what(),"SEE PROBE.LOG","TRIANGLE RETRY, START EXIT");
                 present_status();
             }
+        }
+#endif
+#ifdef VITA_RECOMP_LOCAL_AOT
+        if(!failed&&ready&&(pressed&SCE_CTRL_SQUARE)){
+            screen.message("LAUNCHING LOCAL AOT","ORIGINAL DISC INSTALL VERIFIED","EXPERIMENTAL BOOT. UNIMPLEMENTED IMPORTS STOP.","PLEASE WAIT");
+            present_status();
+            try{
+                graphics.reset();graphics=std::make_unique<render::GxmBackend>(address);
+                run_local_aot(root,destination,*graphics,log);
+                screen.message("AOT ENTRY RETURNED","SEE PROBE.LOG","SQUARE: RETRY","START: EXIT");
+            }catch(const std::exception& e){
+                if(log){std::fprintf(log,"AOT STOPPED %s\n",e.what());std::fflush(log);}
+                graphics.reset();
+                screen.message("AOT STOPPED",e.what(),"SEE PROBE.LOG","SQUARE: RETRY   START: EXIT");
+            }
+            present_status();
         }
 #endif
         if(!failed&&!ready&&(pressed&SCE_CTRL_CROSS)) {

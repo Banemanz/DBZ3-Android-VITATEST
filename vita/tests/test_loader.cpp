@@ -184,6 +184,14 @@ int main(int argc,char** argv){
     check(imports.size()==2&&imports[0].thunk_address==0x82001010&&!imports[1].thunk_address,"import pairing by ordinal");
     rejects([&]{bind_xex_variables(import_layout,imports,{},page_mem);},"missing variable import fails closed");
     check(page_mem.load<uint32_t>(0x82001014)==0x43,"missing variable leaves original unchanged");
+    std::vector<VariableImport> guards;
+    bind_xex_variables(import_layout,imports,{},page_mem,&guards);
+    check(guards.size()==1&&guards[0].ordinal==0x43&&guards[0].guest_address==0x6df00000,
+          "diagnostic missing variable uses an inaccessible guard");
+    rejects([&]{(void)page_mem.load<uint32_t>(guards[0].guest_address);},"unimplemented variable guard faults");
+    // Restore the original test slot before testing the strict path.
+    page_mem.protect(imports.back().value_address&~4095u,4096,true);
+    page_mem.store<uint32_t>(imports.back().value_address,0x43);
     bind_xex_variables(import_layout,imports,{{"test.exe",0x43,0x82002000}},page_mem);
     check(page_mem.load<uint32_t>(0x82001014)==0x82002000&&page_mem.load<uint32_t>(0x82002010)==0x42,"guest variable relocation");
     rejects([&]{page_mem.store<uint32_t>(0x82001014,0);},"import relocation restores code page protection");
@@ -504,6 +512,42 @@ int main(int argc,char** argv){
         rejects([&]{validate_draw(bad);},"tint cannot attach to unrelated shader");
         auto invalid=std::make_shared<const std::vector<uint32_t>>(std::initializer_list<uint32_t>{0,0,0});
         check(!specialize_shader(invalid,invalid),"shader without EXEC_END is not rendered with substitute");
+    }
+    // Per-draw viewport and exact arbitrary scissors, with native
+    // homogeneous geometry lowering compared to the independent raster.
+    {
+        using namespace render;
+        auto f=clear_frame(0xffc7a432);
+        f.draws[0].viewport=Viewport{20,32,-15,24,.5f,.25f};
+        f.draws[0].scissor=Scissor{17,13,41,33};
+        auto pixels=reference_draw(f,64,48);
+        bool exact=true;
+        for(unsigned y=0;y<48;++y)for(unsigned x=0;x<64;++x)
+            exact&=pixels[y*64+x]==((x>=17&&x<41&&y>=13&&y<33)?0xffc7a432u:0xff000000u);
+        check(exact,"viewport/scissor raster covers only exact half-open bounds");
+        check(!fully_overwrites_target(f),"partial viewport/scissor cannot skip target restore");
+        auto lowered=clip_scissors(f,64,48);
+        check(!lowered.draws[0].scissor&&lowered.vertices.size()>f.vertices.size()&&
+              reference_draw(lowered,64,48)==pixels,"homogeneous native scissor lowering matches independent raster");
+        f.draws[0].scissor=Scissor{17,13,17,33};
+        check(clip_scissors(f,64,48).draws.empty(),"empty scissor generates no native draws");
+        f.draws[0].viewport->ys=10;
+        rejects([&]{validate(f);},"unsupported viewport orientation refused");
+        ReferenceTargetRenderer backend;
+        EdramFixture fixture(backend);
+        fixture.render(.5f,true);
+        auto actual=backend.snapshot(EdramFixture::big_target);
+        auto expected=texture_frame(fixture.resolved_texture());
+        expected.draws[0].viewport=Viewport{200,342,-150,235,.5f,.25f};
+        expected.draws[0].scissor=Scissor{167,113,477,352};
+        check(actual.rgba==reference_draw(expected,960,544)&&fixture.bridge().target_count()==2,
+              "PM4 window offset and non-tile scissor preserve target extent");
+        if(argc==2){
+            std::ofstream ppm(std::string(argv[1])+".scissor.ppm",std::ios::binary);
+            ppm<<"P6\n"<<actual.width<<" "<<actual.height<<"\n255\n";
+            for(auto c:actual.rgba){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}
+            check(bool(ppm),"viewport/scissor semantic reference saved");
+        }
     }
     // Persistent EDRAM targets plus actual rectangle resolve packets.
     {

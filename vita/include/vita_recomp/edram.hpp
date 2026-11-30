@@ -4,6 +4,8 @@
 namespace vita_recomp::render {
 // Canonical 32bpp physical EDRAM words, independent of host surfaces.
 // Sample order: 0=(0,0),1=(0,1),2=(1,0),3=(1,1).
+// RGBA8 resolve writeback, exact Xenos swizzle and guest byte order.
+void pack_resolve_rgba8(uint8_t* out,size_t span,const Texture&,uint32_t tiled_pitch,Scissor rect,unsigned endian,bool rb_swap);
 size_t edram_sample_address(const TargetSpec&,bool depth,uint32_t x,uint32_t y,unsigned sample=0);
 class EdramBacking {
 public:
@@ -28,8 +30,14 @@ public:
     // Hybrid renderer: native color is authoritative until a CPU transition.
     void prepare_native(const TargetSpec&,bool preserve);
     void adopt_native_color(const TargetSpec&,Texture);
-    std::optional<std::pair<float,uint8_t>> uniform_depth(const TargetSpec&) const;
+    std::optional<std::pair<float,uint8_t>> uniform_depth(const TargetSpec&);
     void update_metadata(const TargetSpec&,const Frame&);
+    // Defer reference coverage until a CPU/physical consumer actually needs
+    // depth or unwritten MSAA lanes. Full-plane clears can retire it for free.
+    void defer_metadata(const TargetSpec&,const Frame&);
+    size_t deferred_metadata_count() const noexcept;
+    size_t metadata_replayed() const noexcept{return metadata_replayed_;}
+    size_t metadata_dropped() const noexcept{return metadata_dropped_;}
     bool all_color_samples_written(const TargetSpec&) const;
     size_t backing_bytes()const noexcept{return backing_?backing_->bytes():0;}
     void submit(const TargetSpec&,const Frame&,bool preserve) override;
@@ -48,11 +56,18 @@ public:
     size_t presents()const noexcept{return presents_;}
     size_t submissions()const noexcept{return submissions_;}
 private:
-    struct Entry {TargetSpec spec;ReferenceSurface surface;};
+    struct Entry {
+        TargetSpec spec;ReferenceSurface surface;
+        std::vector<Frame> pending;size_t pending_bytes=0;
+        bool full_color=false;
+    };
     std::vector<Entry> targets_;
     std::unique_ptr<EdramBacking> backing_;
     Entry& open_target(const TargetSpec&);
     void archive(Entry&);
+    void flush_metadata(Entry&);
+    void drop_metadata(Entry&);
+    size_t metadata_replayed_=0,metadata_dropped_=0;
     size_t submissions_=0,presents_=0;
     std::shared_ptr<const Texture> last_presented_;
 };
@@ -62,7 +77,7 @@ class EdramBridge final:public GpuRing::DrawSink {
 public:
     explicit EdramBridge(TargetRenderer& backend,bool programmable=false,FILE* log=nullptr):backend_(backend),log_(log){targets_.reserve(max_targets);pending_.enable_programmable(programmable);}
     bool draw(const GpuRing&,const GpuRing::DrawPacket&) override;
-    bool complete()const noexcept override{return pending_.complete();}
+    bool complete()const noexcept override{return pending_.complete()&&backend_.gpu_idle();}
     const char* failure_detail()const noexcept override{return error_.c_str();}
     bool synchronize() override;
     bool present(const GpuRing&,uint32_t,uint32_t,uint32_t) override;
@@ -94,6 +109,7 @@ private:
     bool tiles_used(const TargetSpec&) const;
     void mark_tiles(const TargetSpec&);
     Entry* find(const TargetSpec&);
+    bool submit_pending();
     bool resolve(const GpuRing&,const GpuRing::DrawPacket&);
 };
 // Original multipass PM4 fixture, no title shaders/assets. Produces an

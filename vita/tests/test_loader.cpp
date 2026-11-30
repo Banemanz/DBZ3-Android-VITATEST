@@ -560,6 +560,38 @@ int main(int argc,char** argv){
             if(at>=seen.size()||seen[at])valid=false;
             else seen[at]=true;}
         check(valid&&std::all_of(seen.begin(),seen.end(),[](bool v){return v;}),"64x64 tiled address bijection");
+        // Independent per-pixel address oracle vs macro-tile block pack.
+        Texture resolve_image{100,79,std::vector<uint32_t>(100*79)};
+        for(size_t i=0;i<resolve_image.rgba.size();++i)resolve_image.rgba[i]=uint32_t(i*2654435761u+0x12345678u);
+        Scissor resolve_rect{12,7,96,77};bool pack_exact=true;
+        for(unsigned endian=0;endian<4;++endian)for(bool swap:{false,true}){
+            std::vector<uint8_t> want(128*96*4,0xa5),got=want;
+            for(unsigned y=resolve_rect.top;y<resolve_rect.bottom;++y)for(unsigned x=resolve_rect.left;x<resolve_rect.right;++x){
+                auto p=resolve_image.rgba[y*100+x];
+                auto offset=xenos_tiled_offset(x,y,128,4);
+                if(swap)p=(p&0xff00ff00u)|((p&255)<<16)|((p>>16)&255);
+                constexpr unsigned lanes[]={0,1,3,2};
+                for(unsigned c=0;c<4;++c)want[offset+(c^lanes[endian])]=uint8_t(p>>(8*c));
+            }
+            pack_resolve_rgba8(got.data(),got.size(),resolve_image,128,resolve_rect,endian,swap);
+            pack_exact&=want==got;
+        }
+        check(pack_exact,"M35 macro-tiled RGBA resolve preserves all byte orders, R/B swap and untouched padding");
+        Texture large_resolve{640,480,std::vector<uint32_t>(640*480)};
+        for(size_t i=0;i<large_resolve.rgba.size();++i)large_resolve.rgba[i]=uint32_t(i*2654435761u);
+        std::vector<uint8_t> packed(640*480*4),oracle(packed.size());
+        auto tick=std::chrono::steady_clock::now();
+        for(unsigned y=0;y<480;++y)for(unsigned x=0;x<640;x+=4){
+            uint32_t off=xenos_tiled_offset(x,y,640,4),block[4];
+            for(unsigned k=0;k<4;++k)block[k]=__builtin_bswap32(large_resolve.rgba[y*640+x+k]);
+            for(unsigned k=0;k<4;++k)for(unsigned c=0;c<4;++c)oracle[off+k*4+c]=uint8_t(block[k]>>(8*c));
+        }
+        auto old_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-tick).count();
+        tick=std::chrono::steady_clock::now();pack_resolve_rgba8(packed.data(),packed.size(),large_resolve,640,{0,0,640,480},2,false);
+        auto pack_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-tick).count();
+        check(oracle==packed,"M35 640x480 full resolve matches old word packing");
+        std::printf("BENCH 640x480 tiled writeback old=%lld us macro=%lld us\n",(long long)old_us,(long long)pack_us);
+
         VertexFetch raw{0,16,0};
         std::array<uint8_t,16> data{0,0x3c,0,0xc0,1,0,0,0x80,0xff,0xff,0,0x80,0xff,3,0,0xc0};
         auto h=read_vertex_fetch_bytes(data.data(),raw,0,8,0,32,0x688);
@@ -642,6 +674,16 @@ int main(int argc,char** argv){
         using namespace render;
         auto mem=std::make_unique<GuestMemory>(512*1024);
         PhysicalArena physical(*mem);GpuRing ring(*mem,physical);
+        struct AsyncFenceFixture : TargetRenderer {
+            bool pending=true;unsigned waits=0;
+            void submit(const TargetSpec&,const Frame&,bool) override{pending=true;}
+            Texture snapshot(const TargetSpec&) override{return {};}
+            bool gpu_idle()const noexcept override{return !pending;}
+            void wait_gpu() override{if(pending){pending=false;++waits;}}
+        } async;
+        EdramBridge async_bridge(async);
+        check(!async_bridge.complete()&&async_bridge.synchronize()&&async_bridge.complete()&&async.waits==1,
+            "M35 guest fence drains queued native work even without pending PM4 draws");
         ReferenceTargetRenderer backend;EdramBridge bridge(backend);
         auto v=physical.allocate(0x10000,4,0,0xffffffff,4096),p=physical.physical_address(v);
         ring.initialize(p,9);ring.set_draw_sink(&bridge);uint32_t at=0;
@@ -994,12 +1036,14 @@ int main(int argc,char** argv){
         partial.draws[0].scissor=Scissor{10,15,22,25};
         ReferenceTargetRenderer hybrid_ms(true);
         hybrid_ms.submit(flat,texture_frame(pattern),false);hybrid_ms.discard(flat);hybrid_ms.restore_edram_target(ms);
-        hybrid_ms.update_metadata(ms,partial);
+        hybrid_ms.defer_metadata(ms,partial);
+        check(hybrid_ms.deferred_metadata_count()==1&&hybrid_ms.metadata_replayed()==0,"M35 MSAA coverage deferred until nonzero sample consumer");
         b.submit(ms,partial,true);
         hybrid_ms.adopt_native_color(ms,b.snapshot(ms));
         bool hybrid_exact=!hybrid_ms.all_color_samples_written(ms);
         for(uint8_t select:{0,1,2,3,4,5,6})
             hybrid_exact&=hybrid_ms.resolve_samples(ms,select,false)->rgba==b.resolve_samples(ms,select,false)->rgba;
+        check(hybrid_ms.deferred_metadata_count()==0&&hybrid_ms.metadata_replayed()==1,"M35 MSAA sample consumer replays exactly once");
         hybrid_ms.discard(ms);hybrid_ms.restore_edram_target(flat);
         b.discard(ms);b.restore_edram_target(flat);
         check(hybrid_exact&&hybrid_ms.snapshot(flat).rgba==b.snapshot(flat).rgba,
@@ -1007,6 +1051,47 @@ int main(int argc,char** argv){
         hybrid_ms.discard(flat);hybrid_ms.restore_edram_target(ms);
         hybrid_ms.update_metadata(ms,clear_frame(0xff123456));
         check(hybrid_ms.all_color_samples_written(ms),"M34 full coverage MSAA shortcut proves all color lanes");
+        // Native depth writes remain journaled until CPU depth tests,
+        // raw depth resolve, archive, or reset. Compare with eager replay.
+        TargetSpec deferred_spec{0,512,640,640,480,0};
+        ReferenceTargetRenderer deferred(true),eager(true);
+        auto depth_quad=clear_frame(0xff112233);
+        depth_quad.draws[0].depth_write=true;depth_quad.draws[0].color_mask=0;
+        depth_quad.draws[0].scissor=Scissor{13,17,627,459};
+        for(auto& v:depth_quad.vertices)v.z=.3f;
+        deferred.prepare_native(deferred_spec,false);eager.prepare_native(deferred_spec,false);
+        deferred.defer_metadata(deferred_spec,depth_quad);eager.update_metadata(deferred_spec,depth_quad);
+        check(deferred.deferred_metadata_count()==1&&deferred.snapshot(deferred_spec).rgba==eager.snapshot(deferred_spec).rgba,
+            "M35 color snapshot does not replay depth-only coverage");
+        check(deferred.resolve_samples(deferred_spec,0,true)->rgba==eager.resolve_samples(deferred_spec,0,true)->rgba&&
+            deferred.metadata_replayed()==1,"M35 depth resolve materializes pending writes");
+        deferred.defer_metadata(deferred_spec,depth_quad);eager.update_metadata(deferred_spec,depth_quad);
+        auto overlay=clear_frame(0xff993377);overlay.draws[0].depth=Depth::less;
+        for(auto& v:overlay.vertices)v.z=.5f;
+        deferred.submit(deferred_spec,overlay,true);eager.submit(deferred_spec,overlay,true);
+        check(deferred.snapshot(deferred_spec).rgba==eager.snapshot(deferred_spec).rgba&&deferred.metadata_replayed()==2,
+            "M35 CPU fallback sees deferred native depth");
+        auto start=std::chrono::steady_clock::now();
+        for(unsigned i=0;i<8;++i){eager.update_metadata(deferred_spec,depth_quad);eager.clear_depth(deferred_spec,1.f,7);}
+        auto eager_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
+        start=std::chrono::steady_clock::now();
+        for(unsigned i=0;i<8;++i){deferred.defer_metadata(deferred_spec,depth_quad);deferred.clear_depth(deferred_spec,1.f,7);}
+        auto deferred_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
+        check(deferred.deferred_metadata_count()==0&&deferred.metadata_dropped()==8&&
+            deferred.resolve_samples(deferred_spec,0,true)->rgba==eager.resolve_samples(deferred_spec,0,true)->rgba,
+            "M35 full depth/stencil clear discards superseded metadata with exact depth");
+        std::printf("BENCH 8 x 640x480 depth metadata eager=%lld us deferred-clear=%lld us\n",(long long)eager_us,(long long)deferred_us);
+        deferred.defer_metadata(deferred_spec,depth_quad);eager.update_metadata(deferred_spec,depth_quad);
+        auto replacement=depth_quad;auto& rd=replacement.draws.front();rd.scissor.reset();
+        rd.stencil_front.pass=rd.stencil_back.pass=StencilOp::replace;
+        rd.stencil_front.write_mask=rd.stencil_back.write_mask=255;
+        rd.stencil_front.reference=rd.stencil_back.reference=19;
+        for(auto& v:replacement.vertices)v.z=.625f;
+        deferred.defer_metadata(deferred_spec,replacement);eager.update_metadata(deferred_spec,replacement);
+        check(deferred.deferred_metadata_count()==1&&deferred.metadata_dropped()==9&&
+            deferred.resolve_samples(deferred_spec,0,true)->rgba==eager.resolve_samples(deferred_spec,0,true)->rgba,
+            "M35 full native depth/stencil overwrite drops previous journal without requiring color writes");
+
         auto roundtrip=b.snapshot(flat);
         exact=true;
         for(unsigned y=0;y<flat.height;++y)for(unsigned x=0;x<flat.width;++x){
@@ -1773,6 +1858,40 @@ int main(int argc,char** argv){
             write_export|mask|retain,0,maxv|(3u<<30)}),false,error);
         check(constant_program&&constant_program->input_read_mask==0&&varying_program&&
               varying_program->input_read_mask==1,"pixel register dependency analysis distinguishes constant/varying exports");
+        if(varying_program){
+            auto f=clear_frame(0xff191919);auto p=std::make_shared<ProgrammableDraw>();
+            p->pixel=varying_program;p->varying_mask=1;p->first_vertex=uint32_t(f.vertices.size());
+            const ShaderVec positions[]={{-1,1,.3f,1},{1,1,.3f,1},{2,-2,.6f,2},{-1,-1,.3f,1}};
+            const ShaderVec colors[]={{.13f,.81f,.29f,1.f},{.93f,.19f,.4f,.74f},{.31f,.46f,.89f,.61f},{.22f,.67f,.39f,.84f}};
+            for(unsigned j=0;j<4;++j){ShaderVertex v{positions[j],{}};v.varying[0]=colors[j];p->vertices.push_back(v);f.vertices.emplace_back();}
+            Draw d{uint32_t(f.indices.size()),6,Material::color,Blend::opaque,false};d.programmable=p;d.depth=Depth::always;
+            for(unsigned j:{0,1,2,0,2,3})f.indices.push_back(uint16_t(p->first_vertex+j));
+            f.draws.push_back(d);Frame native=f;Draw lowered;
+            check(lower_native_draw(f,d,native,lowered)==NativeLower::unsupported,"M35 incompatible float color profile stays on interpreter");
+            auto plan=lower_native_draw(f,d,native,lowered,{true,true,true,true});
+            check(plan==NativeLower::supported&&lowered.float_color&&lowered.clip_position&&native.vertices[p->first_vertex+2].w==2,
+                "M35 floating varying COLOR preserved with homogeneous W");
+            if(plan==NativeLower::supported){
+                native.draws.back()=lowered;
+                auto want=reference_draw(f,96,64),got=reference_draw(native,96,64);
+                bool close=true;
+                for(size_t i=0;i<want.size();++i)for(unsigned lane=0;lane<4;++lane)
+                    close&=std::abs(int((want[i]>>(lane*8))&255)-int((got[i]>>(lane*8))&255))<=1;
+                check(close,"M35 float color lowering matches reference to one U8 unit");
+                native.draws.back().scissor=Scissor{10,11,79,53};
+                auto clipping=clip_scissors(native,96,64);
+                want=reference_draw(native,96,64);got=reference_draw(clipping,96,64);close=true;
+                for(size_t i=0;i<want.size();++i)for(unsigned lane=0;lane<4;++lane)
+                    close&=std::abs(int((want[i]>>(lane*8))&255)-int((got[i]>>(lane*8))&255))<=1;
+                check(close,"M35 float varying color survives exact scissor clip");
+                if(argc==2){
+                    auto image=reference_draw(native,96,64);
+                    std::ofstream ppm(std::string(argv[1])+".m35-float-color.ppm",std::ios::binary);
+                    ppm<<"P6\n96 64\n255\n";for(auto c:image){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}
+                    check(bool(ppm),"M35 float color synthetic image");
+                }
+            }
+        }
         if(constant_program){
             Frame f=clear_frame(0xff101010);
             auto p=std::make_shared<ProgrammableDraw>();p->pixel=constant_program;
@@ -1959,6 +2078,32 @@ int main(int argc,char** argv){
                 check(reference_draw(f,64,64)==reference_draw(lowered,64,64),"M34 inline shader kill agrees with native alpha cutoff");
             }
 
+            // Independent one-sampler scale+bias arithmetic, including
+            // negative scale (inversion) with the normalized output range
+            // proven by endpoint analysis.
+            auto affine=decode_program(shader({
+                1u|(3u<<12)|(1u<<16),0x2000u,0,
+                1u|(2u<<12)|(1u<<19)|(1u<<28),0x0002f688u,0x4000u,
+                2u|mask|retain,0,(2u<<16)|(1u<<8)|(1u<<24)|(1u<<31),
+                write_export|mask|retain,0,(2u<<16)|(2u<<8)|(1u<<31)}),false,error);
+            p->uniforms.values[1]={-.5f,.5f,.25f,.75f};p->uniforms.values[2]={.75f,.25f,.5f,.125f};
+            p->pixel=affine;d.alpha_test.reset();d.stencil_front=d.stencil_back={};f.draws.back()=d;lowered=f;
+            auto af=affine?lower_native_draw(f,d,lowered,native,{true,true,true,true,true,true},&views):NativeLower::unsupported;
+            check(af==NativeLower::supported&&native.affine_texture&&native.clip_position&&native.texture_bias==p->uniforms.values[2],
+                "M35 texture affine/inversion expression lowers to GPU scale+bias");
+            if(af==NativeLower::supported){
+                lowered.draws.back()=native;
+                auto want=reference_draw(f,64,64),got=reference_draw(lowered,64,64);bool close=true;
+                for(size_t i=0;i<want.size();++i)for(unsigned lane=0;lane<4;++lane)
+                    close&=std::abs(int((want[i]>>(lane*8))&255)-int((got[i]>>(lane*8))&255))<=1;
+                check(close,"M35 texture affine output agrees with guest programmable reference");
+            }
+            lowered=f;check(affine&&lower_native_draw(f,d,lowered,native,{true,true,true,true},&views)==NativeLower::unsupported,
+                "M35 unavailable texture affine shader retains safe fallback");
+            p->uniforms.values[2][0]=1.f;
+            p->uniforms.values[1][0]=1.f;
+            lowered=f;check(affine&&lower_native_draw(f,d,lowered,native,{true,true,true,true,true,true},&views)==NativeLower::unsupported,
+                "M35 out-of-range affine output is not submitted to fixed native blending");
         }else check(false,"M33 single texture shader decodes");
         auto multi=shader({
             1u|(3u<<12)|(5u<<16),0x2000u,0,

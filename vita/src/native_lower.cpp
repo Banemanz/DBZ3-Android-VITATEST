@@ -319,15 +319,25 @@ NativeLower lower_native_draw(const Frame& source,const Draw& d,Frame& destinati
             }
         }else return NativeLower::unsupported;
     }
-    if(!common_w&&!textured){
-        // Uniform color/depth-only geometry has no varying interpolation.
-        for(unsigned j=0;j<4;++j)if((needed&(1u<<j))&&plan->color[j].kind!=Kind::constant)
-            return NativeLower::unsupported;
+    bool float_color=false;
+    if(!textured){
+        // Preserve interpolated colors at full precision, and W whenever
+        // perspective-correct COLOR is required. Keep the proven packed
+        // path for draws that fit it exactly.
+        for(unsigned j=0;j<4;++j)if((needed&(1u<<j))&&plan->color[j].kind==Kind::varying){
+            if(!common_w)float_color=true;
+            for(const auto& v:p.vertices){
+                float c=value(plan->color[j],v);
+                if(!unit(c))return NativeLower::unsupported;
+                if(std::abs(c*255.f-std::round(c*255.f))>1e-4f)float_color=true;
+            }
+        }
+        if(float_color&&!caps.float_color)return NativeLower::unsupported;
     }
-    const bool clip=textured&&!common_w;
-    if(clip&&!caps.clip_uv)return NativeLower::unsupported;
+    const bool clip=(textured&&!common_w)||float_color;
+    if(clip&&!float_color&&!caps.clip_uv)return NativeLower::unsupported;
     std::shared_ptr<const Texture> texture;
-    ShaderVec tint{1,1,1,1};uint16_t channels=0;
+    ShaderVec tint{1,1,1,1},bias{};uint16_t channels=0;bool affine_texture=false;
     if(textured){
         if(plan->sampler<0)return NativeLower::unsupported;
         const auto& s=p.samplers[plan->sampler];
@@ -338,12 +348,15 @@ NativeLower lower_native_draw(const Frame& source,const Draw& d,Frame& destinati
                 if(a.kind==Kind::constant){
                     component=5;tint[j]=std::clamp(a.bias,0.f,1.f);
                     if(a.bias==0){component=j;tint[j]=0;}
-                }else if(a.kind==Kind::sample&&a.bias==0&&unit(a.scale)){
-                    component=a.component;tint[j]=a.scale;
+                }else if(a.kind==Kind::sample&&unit(a.bias)&&unit(a.bias+a.scale)){
+                    component=a.component;tint[j]=a.scale;bias[j]=a.bias;
+                    affine_texture|=a.bias!=0||a.scale<0;
                 }else return NativeLower::unsupported;
             }
             channels|=uint16_t(component<<(3*j));
         }
+        if(affine_texture&&(alpha_cut||!(clip?caps.clip_affine_texture:caps.affine_texture)))
+            return NativeLower::unsupported;
         if(channels!=0x688){
             if(!views)return NativeLower::unsupported;
             texture=views->get(texture,channels);
@@ -351,7 +364,8 @@ NativeLower lower_native_draw(const Frame& source,const Draw& d,Frame& destinati
         }
         lowered.material=Material::texture;
         lowered.filter=plan->filter;lowered.address_u=s.u;lowered.address_v=s.v;
-        lowered.tint=tint;lowered.tinted=tint!=ShaderVec{1,1,1,1}||alpha_cut;
+        lowered.tint=tint;lowered.texture_bias=bias;lowered.affine_texture=affine_texture;
+        lowered.tinted=tint!=ShaderVec{1,1,1,1}||alpha_cut||affine_texture;
     }else{lowered.material=Material::color;lowered.texture_slot=0;lowered.tinted=false;}
     // Keep lowered vertices transactional: a rejected draw must never
     // alter vertices used by any other draw or fallback.
@@ -377,10 +391,10 @@ NativeLower lower_native_draw(const Frame& source,const Draw& d,Frame& destinati
                 // Vertex quantization before interpolation is only allowed
                 // for U8-exact varying values (constant output may round).
                 if(!unit(c[j]))return NativeLower::unsupported;
-                if(a.kind==Kind::varying&&std::abs(c[j]*255.f-std::round(c[j]*255.f))>1e-4f)
+                if(!float_color&&a.kind==Kind::varying&&std::abs(c[j]*255.f-std::round(c[j]*255.f))>1e-4f)
                     return NativeLower::unsupported;
             }
-            out.rgba=color_word(c);
+            out.rgba=color_word(c);out.float_rgba=c;
         }
         vertices.push_back(out);
     }
@@ -399,7 +413,7 @@ NativeLower lower_native_draw(const Frame& source,const Draw& d,Frame& destinati
     }
     std::copy(vertices.begin(),vertices.end(),destination.vertices.begin()+p.first_vertex);
     lowered.programmable.reset();lowered.alpha_test=alpha_cut?compare:std::nullopt;lowered.alpha_ref=cutoff;
-    lowered.clip_position=clip;lowered.depth_clamp=false;
+    lowered.clip_position=clip;lowered.float_color=float_color;lowered.depth_clamp=false;
     lowered.transform=identity;
     return NativeLower::supported;
 }

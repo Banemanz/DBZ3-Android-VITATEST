@@ -1751,3 +1751,43 @@ regeneration check passed. The final ARM VPK passed ZIP integrity validation:
 `a34c539854a803d6b399641f7704e7824d4890248d7e61ee7cfcd07daf49654b`.
 This is a private, locally linked test package; the AOT and required disc data
 are not in the source commit. Native execution remains to be checked in Vita3K.
+
+## M35 — accelerate native-only sequences instead of duplicating work
+
+Follow vita/README.md M35 and the current branch. Deferred bounded
+reference metadata journals avoid a CPU raster pass after native GXM
+draws except when exact reference metadata is consumed. Exact full-depth
+replacement can discard work; full color overwrite proves all lanes.
+One offscreen scene may remain in flight until shared stream reuse,
+resource hazards, readback or an explicit guest fence. The new generic
+homogeneous float color and texture affine scale+bias GXP profiles are
+runtime-probed, with conservative fallback. Tiled writeback has a
+macro-address and 16-byte NEON path with bit-exact scalar parity.
+No general multi-sampler or nonlinear translator yet. Device timings
+remain unknown; preserve the verified disc ISO requirement and private
+AOT handling.
+
+Full regression: runtime 293/293, loader 436/436, tooling 11,
+ARM math 124584, native backing shim and GXP regeneration passed.
+Final scalar and SIMDe loader retests 437/437 each. Logs:
+out/vita/m35-final-host.log, m35-latest-host.log, m35-latest-neon.log,
+m35-final-shader.log. Host microbenchmarks (not emulator FPS):
+1431→680 us tiled 640×480 writeback; 20491→1712 us eight redundant
+depth-metadata batches. Synthetic reference screenshot shows an
+independently authored float-color gradient, not gameplay.
+
+Build using the same private environment as M34:
+VITASDK=../sdk-download/vitasdk, VITA_REXSDK=../rex-sdk,
+VITA_GXM_SHADERS=../libvita2d, VITA_XMA_FFMPEG=out/vita/m19-ffmpeg-arm,
+VITA_LOCAL_AOT_OBJECT_DIR=out/vita/m20-private-objects (absolute paths
+recommended), bash tools/vita/build-probe.sh. Do not commit AOT,
+game media or generated private executable. Install over VRTP00001,
+preserving the verified existing data.
+
+Final package: ../VitaRecomp-M35-Local-AOT.vpk, 5,453,218 bytes,
+SHA-256 e8df9303add080ea9c84f159cbfa6ab0a2a3e8c2d475e9c7b38c3737020db3cb.
+Reference image: ../VitaRecomp-M35-Reference.png.
+Build log out/vita/m35-final-relink.log. ARM ELF linked all local AOT
+mappings, new GXP profiles, depth replacement helper and NEON code.
+ZIP integrity validated. No local Vita3K/hardware execution available;
+owner should compare GPU NATIVE PROFILES, GPU HYBRID and GPU FRAME logs.

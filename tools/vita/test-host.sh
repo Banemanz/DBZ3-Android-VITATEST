@@ -55,6 +55,19 @@ drain
 "$OUT/host-probe"
 "$CXX" "${FLAGS[@]}" "${OBJECTS[@]}" vita/tests/test_loader.cpp "${CODEC_LIBS[@]}" -o "$OUT/host-loader"
 "$OUT/host-loader" "$OUT/host-import-screen.ppm"
+# Optional exact resolve-fixture replay through the ARM NEON code using
+# the pinned ReXGlue SIMDe headers on an ordinary x86 Linux host.
+if [[ "${VITA_TEST_SIMDE_NEON:-0}" == 1 ]]; then
+    : "${VITA_REXSDK:?SIMDe NEON fixture needs ReXGlue SDK}"
+    "$CXX" "${FLAGS[@]}" -DVITA_RECOMP_TEST_NEON -c vita/src/edram.cpp -o "$OUT/edram-neon.o"
+    NEON_OBJECTS=()
+    for obj in "${OBJECTS[@]}"; do
+        if [[ "$obj" == */edram.cpp.o ]]; then NEON_OBJECTS+=("$OUT/edram-neon.o")
+        else NEON_OBJECTS+=("$obj"); fi
+    done
+    "$CXX" "${FLAGS[@]}" "${NEON_OBJECTS[@]}" vita/tests/test_loader.cpp "${CODEC_LIBS[@]}" -o "$OUT/host-loader-neon"
+    "$OUT/host-loader-neon" "$OUT/host-neon-screen.ppm"
+fi
 python3 -m unittest discover -s vita/tests -p 'test_*.py' -v
 
 "$CXX" "${FLAGS[@]}" -Droundevenf=vita_test_roundevenf -c vita/src/armv7_math.cpp -o "$OUT/armv7-math.o"

@@ -5,7 +5,7 @@ namespace vita_recomp::render {
 // to existing GXM color/texture/tint shaders. Unknown expressions remain
 // programmable. No title-specific shader signatures or guessed outputs.
 enum class NativeLower : uint8_t { unsupported, supported, invisible };
-struct NativeCapabilities {bool clip_uv=false,alpha_cut=false,clip_alpha_cut=false;};
+struct NativeCapabilities {bool clip_uv=false,alpha_cut=false,clip_alpha_cut=false,float_color=false,affine_texture=false,clip_affine_texture=false;};
 // A target can retain valid native depth even when a CPU color-only
 // operation invalidates the native color. Synchronization is independent.
 struct HybridValidity {

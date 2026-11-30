@@ -116,7 +116,8 @@ void validate_draw(const Draw& d){
        d.color_mask>15||!valid_blend_word(effective_blend_word(d)))
         throw std::invalid_argument("invalid draw state");
     if(d.alpha_test&&((!d.programmable&&(d.material!=Material::texture||(*d.alpha_test!=Depth::greater_equal&&*d.alpha_test!=Depth::greater)))||*d.alpha_test>Depth::always||!std::isfinite(d.alpha_ref)))throw std::invalid_argument("invalid alpha test");
-    if(d.clip_position&&(d.programmable||d.material!=Material::texture||d.transform!=identity))throw std::invalid_argument("invalid native clip draw");
+    if(d.clip_position&&(d.programmable||(d.material!=Material::texture&&!d.float_color)||d.transform!=identity))throw std::invalid_argument("invalid native clip draw");
+    if(d.float_color&&(d.programmable||d.material!=Material::color||!d.clip_position))throw std::invalid_argument("invalid float color draw");
     if(d.depth_clamp&&!d.programmable)throw std::invalid_argument("depth clamp needs programmable path");
     if(d.viewport){
         auto v=*d.viewport;
@@ -128,7 +129,14 @@ void validate_draw(const Draw& d){
     if(d.scissor&&(d.scissor->left>d.scissor->right||d.scissor->top>d.scissor->bottom))
         throw std::invalid_argument("invalid scissor bounds");
     if(d.tinted&&d.material!=Material::texture)throw std::invalid_argument("tinted nontexture draw");
-    for(float n:d.tint)if(!std::isfinite(n)||n<0||n>1)throw std::invalid_argument("invalid tint");
+    if(d.affine_texture&&(d.programmable||!d.tinted||d.material!=Material::texture||d.alpha_test))
+        throw std::invalid_argument("invalid affine texture draw");
+    for(unsigned k=0;k<4;++k){
+        float b=d.texture_bias[k],s=d.tint[k];
+        if(d.affine_texture&&(!std::isfinite(b)||std::min(b,b+s)<0||std::max(b,b+s)>1))
+            throw std::invalid_argument("invalid affine output range");
+    }
+    for(float n:d.tint)if(!std::isfinite(n)||n<(d.affine_texture?-1.f:0.f)||n>1)throw std::invalid_argument("invalid tint");
     for(float n:d.transform)if(!std::isfinite(n)||std::abs(n)>1e6f)throw std::invalid_argument("invalid draw matrix");
 }
 void validate(const Frame& f){
@@ -151,7 +159,9 @@ void validate(const Frame& f){
         if(!d.count||d.count%3||uint64_t(d.first)+d.count>f.indices.size())
             throw std::invalid_argument("invalid draw range");
         if(!d.programmable)for(uint32_t i=d.first;i<d.first+d.count;++i){
-            float w=f.vertices[f.indices[i]].w;
+            const auto& vertex=f.vertices[f.indices[i]];
+            if(d.float_color)for(float c:vertex.float_rgba)if(!std::isfinite(c)||c<0||c>1)throw std::invalid_argument("invalid float varying color");
+            float w=vertex.w;
             if(w<=0||(!d.clip_position&&w!=1.f))throw std::invalid_argument("invalid native vertex W");
         }
         if(d.programmable){
@@ -217,11 +227,11 @@ Frame status_frame(const uint32_t* pixels,uint32_t pitch){
 }
 namespace {
 struct Clip {float x,y,z,w,u,v;Pixel c;ShaderVaryings varying{};};
-Clip transform(Vertex v,const Matrix& m){
+Clip transform(const Vertex& v,const Matrix& m,bool float_color=false){
     return {v.x*m[0]+v.y*m[4]+v.z*m[8]+v.w*m[12],
             v.x*m[1]+v.y*m[5]+v.z*m[9]+v.w*m[13],
             v.x*m[2]+v.y*m[6]+v.z*m[10]+v.w*m[14],
-            v.x*m[3]+v.y*m[7]+v.z*m[11]+v.w*m[15],v.u,v.v,unpack(v.rgba)};
+            v.x*m[3]+v.y*m[7]+v.z*m[11]+v.w*m[15],v.u,v.v,float_color?Pixel{v.float_rgba[0]*255.f,v.float_rgba[1]*255.f,v.float_rgba[2]*255.f,v.float_rgba[3]*255.f}:unpack(v.rgba)};
 }
 Clip lerp(const Clip& a,const Clip& b,float t,uint16_t mask=0){
     auto f=[&](float x,float y){return x+(y-x)*t;};
@@ -332,13 +342,16 @@ bool fully_overwrites_target(const Frame& f) noexcept{
     const auto& d=f.draws.front();
     return d.color_mask==15&&effective_blend_word(d)==0x00010001&&full_quad(f,d);
 }
-bool fully_overwrites_planes(const Frame& f) noexcept{
-    if(!fully_overwrites_target(f))return false;
+bool fully_overwrites_depth_stencil(const Frame& f) noexcept{
+    if(f.draws.empty()||!full_quad(f,f.draws.front()))return false;
     const auto& d=f.draws.front();
     auto overwrite=[](const StencilFace& s){
         return s.write_mask==255&&(s.pass==StencilOp::zero||s.pass==StencilOp::replace);
     };
     return d.depth_write&&overwrite(d.stencil_front)&&overwrite(d.stencil_back);
+}
+bool fully_overwrites_planes(const Frame& f) noexcept{
+    return fully_overwrites_target(f)&&fully_overwrites_depth_stencil(f);
 }
 std::optional<PlaneClear> uniform_plane_clear(const Frame& f,std::optional<PlaneClear> prior) noexcept{
     PlaneClear value=prior.value_or(PlaneClear{0,0,0});
@@ -361,7 +374,7 @@ std::optional<PlaneClear> uniform_plane_clear(const Frame& f,std::optional<Plane
             uniform_color&=v2.rgba==v.rgba;uniform_depth&=p2.z/p2.w==z;
         }
         if(d.color_mask){
-            if(d.color_mask==15&&effective_blend_word(d)==0x00010001&&d.material==Material::color&&uniform_color){value.rgba=v.rgba;known|=1u;}
+            if(d.color_mask==15&&effective_blend_word(d)==0x00010001&&d.material==Material::color&&!d.float_color&&uniform_color){value.rgba=v.rgba;known|=1u;}
             else known&=~1u;
         }
         if(d.depth_write){
@@ -492,7 +505,10 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
             }else if(tex)src=sample(*tex,wa*a.u+wb*b.u+wc*c.u,wa*a.v+wb*b.v+wc*c.v,d.filter,d.address_u,d.address_v);
             else src={wa*a.c.r+wb*b.c.r+wc*c.c.r,wa*a.c.g+wb*b.c.g+wc*c.c.g,
                       wa*a.c.b+wb*b.c.b+wc*c.c.b,wa*a.c.a+wb*b.c.a+wc*c.c.a};
-            if(d.tinted){src.r*=d.tint[0];src.g*=d.tint[1];src.b*=d.tint[2];src.a*=d.tint[3];}
+            if(d.affine_texture){
+                auto apply=[&](float c,unsigned k){return std::clamp(c/255.f*d.tint[k]+d.texture_bias[k],0.f,1.f)*255.f;};
+                src={apply(src.r,0),apply(src.g,1),apply(src.b,2),apply(src.a,3)};
+            }else if(d.tinted){src.r*=d.tint[0];src.g*=d.tint[1];src.b*=d.tint[2];src.a*=d.tint[3];}
             if(d.alpha_test&&!alpha_passes(*d.alpha_test,src.a/255.f,d.alpha_ref))continue;
             if(!early&&!tests())continue;
             if(metadata_only){
@@ -553,7 +569,7 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
         }
         // Full-screen solid color fills are common in D3D clears and
         // resolve resets. Preserve depth/stencil and partial write masks.
-        if(!metadata_only&&d.material==Material::color&&!d.tinted&&!d.depth_write&&d.color_mask==15&&
+        if(!metadata_only&&d.material==Material::color&&!d.float_color&&!d.tinted&&!d.depth_write&&d.color_mask==15&&
            d.stencil_front.pass==StencilOp::keep&&d.stencil_back.pass==StencilOp::keep&&
            effective_blend_word(d)==0x00010001&&full_quad(f,d)){
             const uint32_t color=f.vertices[f.indices[d.first]].rgba;
@@ -584,7 +600,7 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                 if(d.programmable){
                     const auto& v=d.programmable->vertices[idx-d.programmable->first_vertex];
                     a[j]={v.position[0],v.position[1],v.position[2],v.position[3],0,0,{},v.varying};
-                }else a[j]=transform(f.vertices[idx],d.transform);
+                }else a[j]=transform(f.vertices[idx],d.transform,d.float_color);
             }
             // Sutherland-Hodgman in clip space, including positive w.
             for(unsigned plane=0;plane<(d.depth_clamp?5u:7u)&&n;++plane){
@@ -638,12 +654,13 @@ Frame clip_scissors(const Frame& frame,uint32_t w,uint32_t h){
                 auto f=[&](float x,float y){return float(double(x)+(double(y)-x)*t);};
                 auto v=lerp(a.transformed,b.transformed,float(t));
                 Vertex p={f(a.v.x,b.v.x),f(a.v.y,b.v.y),f(a.v.z,b.v.z),pack(v.c),f(a.v.u,b.v.u),f(a.v.v,b.v.v),f(a.v.w,b.v.w)};
+                if(d.float_color)for(unsigned k=0;k<4;++k)p.float_rgba[k]=f(a.v.float_rgba[k],b.v.float_rgba[k]);
                 // Keep intermediate color in floating point across successive planes.
                 return Point{p,v,generated};
             };
             for(uint32_t i=original;i<end;i+=3){
                 std::array<Point,12> a{},b{};size_t n=3;
-                for(unsigned j=0;j<3;++j){auto index=frame.indices[i+j];auto v=frame.vertices[index];a[j]={v,transform(v,d.transform),index};}
+                for(unsigned j=0;j<3;++j){auto index=frame.indices[i+j];auto v=frame.vertices[index];a[j]={v,transform(v,d.transform,d.float_color),index};}
                 for(unsigned plane=0;plane<4&&n;++plane){
                     size_t count=0;
                     for(size_t j=0;j<n;++j){

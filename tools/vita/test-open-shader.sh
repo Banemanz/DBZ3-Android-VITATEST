@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Optional, pinned host-only shader compiler experiment. No SDK shader compiler
-# or title shader binaries; generated GXP is not linked to the Vita probe.
+# or title shader binaries; only generic profiles are linked to the Vita probe.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 : "${VITA_OPENSHACCCG:?Set VITA_OPENSHACCCG to a checkout of frangarcj/open-shacccg}"
@@ -45,10 +45,10 @@ for shader, stage, names in (("matrix-uv", "vertex", ["inputPosition", "inputTex
     assert [p["name"] for p in info["parameters"]] == names
     print(f"PASS deterministic {stage} GXP, SHA256 {hashlib.sha256(code).hexdigest()}")
 PY
-# M34 generic native GXP profiles are committed as deterministic source
+# Generic native GXP profiles are committed as deterministic source
 # arrays; regenerate using the same pinned upstream core and compare.
 "$CXX" -O2 -std=c++17 -Wall -Wextra -Werror -I"$VITA_OPENSHACCCG/include" -I"$VITA_OPENSHACCCG/src" \
     tools/vita/generate-native-shaders.cpp "$OUT/core/libopen.a" -o "$OUT/generate-native-shaders"
 "$OUT/generate-native-shaders" "$OUT/native_shaders_generated.hpp"
 cmp "$OUT/native_shaders_generated.hpp" vita/include/vita_recomp/native_shaders_generated.hpp
-echo "PASS M34 native generic GXP profiles reproducible"
+echo "PASS M35 native generic GXP profiles reproducible"

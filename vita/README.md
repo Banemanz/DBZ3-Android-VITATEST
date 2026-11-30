@@ -1558,3 +1558,62 @@ regeneration check passed. The final ARM VPK passed ZIP integrity validation:
 `a34c539854a803d6b399641f7704e7824d4890248d7e61ee7cfcd07daf49654b`.
 This is a private, locally linked test package; the AOT and required disc data
 are not in the source commit. Native execution remains to be checked in Vita3K.
+
+## M35 — deferred CPU coverage, asynchronous GXM submission and affine profiles
+
+M35 targets CPU work that M34 still performed even after successful native
+draws. The original verified-disc installation gate and 960×544 scanout
+are unchanged.
+
+* Native draw runs journal reference depth/stencil/MSAA write coverage
+  rather than immediately rasterizing it a second time on the CPU. Replay
+  is required before a CPU consumer, depth resolve, nonuniform MSAA resolve
+  or EDRAM archival. Proven full-depth/stencil replacement discards older
+  redundant metadata work; complete color overwrites mark all sample lanes.
+  Journals are bounded (2 MiB/32 batches per target). Alpha-tested draws
+  retain the required texture, not unrelated texture data. The physical
+  sample coverage model and representative-sample MSAA limitation remain.
+* At most one native offscreen scene can remain in flight across guest
+  execution. The next scene, resource mutation/retirement, readback and
+  guest-visible fences drain it when needed. Shared GPU streams are not
+  overwritten while in use. This is not multi-frame pipelining.
+* Generic open-shacccg float4 clip position/float4 color profiles support
+  unquantized interpolated colors, homogeneous W and clipping. Generic
+  texture affine fragments recognize bounded sample × scale + bias,
+  including negative scale, without arbitrary shader interpretation.
+  The proof rejects expressions whose endpoints cannot be represented
+  by the normalized native path. Existing simpler U8/tint paths remain.
+  New profiles are opt-in only after registration/linking and native
+  output probes; GPU rejection retains the exact reference fallback.
+* Tiled guest-visible 32-bit resolve writeback uses macro-tile address
+  reuse and 16-byte copy/swizzle paths, including ARM NEON. All packing,
+  endian modes, partial rectangles and destination padding are preserved.
+  Guest-visible memory is still written synchronously, not assumed
+  coherent with an uncompleted GPU transfer.
+* GPU NATIVE PROFILES adds float_color, affine and clip_affine status.
+  GPU HYBRID includes metadata_pending, metadata_replayed and
+  metadata_dropped counters. Frame timing is retained.
+
+Validation: full host suite 293/293 runtime, 436/436 loader/graphics,
+11 tooling checks, 124584 ARM math cases and native backing shim.
+Final scalar and SIMDe NEON loader retests both passed 437/437.
+Deterministic generic GXP regeneration passed. In the latest host
+640×480 synthetic fixtures, tiled writeback was 1431 us old versus
+680 us new; eight redundant metadata passes took 20491 us eager
+versus 1712 us deferred. These are isolated host timings, not measured
+device FPS. Use VITA_TEST_SIMDE_NEON=1 with test-host.sh where SIMDe
+headers are installed to exercise the vector packing paths on Linux.
+
+Remaining work includes native general multi-sampler/nonlinear shader
+translation, nonuniform depth preload, GPU-side guest-visible resolves,
+multi-scene stream ownership, and actual Vita3K performance/visual
+validation. GXM profiles compile/link but their on-device probes and
+title rendering have not been verified locally. No title-specific
+shader or media data is included in these source changes.
+
+Final M35 ARM hard-float package: 5,453,218 bytes, SHA-256
+`e8df9303add080ea9c84f159cbfa6ab0a2a3e8c2d475e9c7b38c3737020db3cb`.
+ZIP integrity and linked AOT mappings, new GXP programs, depth-overwrite
+helper and ARM NEON swizzle instructions verified. Build log:
+out/vita/m35-final-relink.log. Private package includes the 45 supplied
+local AOT objects and 17 explicit fail-closed runtime imports.

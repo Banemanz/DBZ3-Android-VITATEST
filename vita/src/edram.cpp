@@ -1,7 +1,14 @@
 #include "vita_recomp/edram.hpp"
+#include "vita_recomp/native_lower.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#if defined(VITA_RECOMP_TEST_NEON)
+#define SIMDE_ENABLE_NATIVE_ALIASES
+#include <simde/arm/neon.h>
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <chrono>
 #include <stdexcept>
 namespace vita_recomp::render {
@@ -151,6 +158,72 @@ uint32_t depth_word(float z,uint8_t stencil){
 uint32_t depth_mask(uint16_t writes){return (writes&16u?0xffffff00u:0u)|(writes>>8);}
 float unpack_depth(uint32_t packed){return float(packed>>8)/16777215.f;}
 }
+void pack_resolve_rgba8(uint8_t* out,size_t span,const Texture& image,uint32_t pitch,Scissor r,unsigned endian,bool rb_swap){
+    if(!out||endian>3||!pitch||pitch%32||r.left>r.right||r.top>r.bottom||
+       r.right>image.width||r.bottom>image.height||r.right>pitch||
+       (r.left&3)||(r.right&3)||image.rgba.size()!=size_t(image.width)*image.height)
+        throw std::invalid_argument("resolve pack bounds");
+    // The 4-byte macro address is exactly 4096 times the macro tile
+    // index. All pipe/bank/micro addresses are invariant within a tile.
+    static constexpr auto offsets=[]{
+        std::array<uint16_t,32*8> a{};
+        for(unsigned y=0;y<32;++y)for(unsigned x=0;x<32;x+=4){
+            unsigned linear=((y/2%8)*8+x%8)*4,pipe=(x/8)^((y/8%2)*2);
+            a[y*8+x/4]=uint16_t((linear&15)|((y&1)<<4)|((linear&16)<<1)|
+                (pipe<<6)|((linear&224)<<3)|((y/16)<<11));
+        }
+        return a;
+    }();
+    if(r.left==r.right||r.top==r.bottom)return;
+    const size_t last_tile=size_t((r.bottom-1)/32)*(pitch/32)+(r.right-1)/32;
+    if((last_tile+1)*4096>span)throw std::invalid_argument("resolve pack extent");
+    for(unsigned ty=r.top/32;ty<=(r.bottom-1)/32;++ty)
+      for(unsigned tx=r.left/32;tx<=(r.right-1)/32;++tx){
+        uint8_t* tile=out+(size_t(ty)*(pitch/32)+tx)*4096;
+        const unsigned x0=std::max(r.left,tx*32),x1=std::min(r.right,(tx+1)*32);
+        const unsigned y0=std::max(r.top,ty*32),y1=std::min(r.bottom,(ty+1)*32);
+        for(unsigned y=y0;y<y1;++y){
+            const uint32_t* src=image.rgba.data()+size_t(y)*image.width+x0;
+            const auto* lane=offsets.data()+(y%32)*8+(x0%32)/4;
+            for(unsigned x=x0;x<x1;x+=4,src+=4,++lane){
+                uint8_t* dst=tile+*lane;
+#if (defined(__ARM_NEON)||defined(VITA_RECOMP_TEST_NEON)) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+                auto value=vld1q_u32(src);
+                if(rb_swap){
+                    const auto keep=vandq_u32(value,vdupq_n_u32(0xff00ff00u));
+                    const auto r=vshlq_n_u32(vandq_u32(value,vdupq_n_u32(255)),16);
+                    const auto b=vandq_u32(vshrq_n_u32(value,16),vdupq_n_u32(255));
+                    value=vorrq_u32(keep,vorrq_u32(r,b));
+                }
+                auto raw=vreinterpretq_u8_u32(value);
+                if(endian==1)raw=vrev16q_u8(raw);
+                else if(endian==2)raw=vrev32q_u8(raw);
+                else if(endian==3)raw=vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(raw)));
+                vst1q_u8(dst,raw);
+#elif defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+                if(!rb_swap&&!endian){std::memcpy(dst,src,16);continue;}
+                uint32_t packed[4];
+                for(unsigned i=0;i<4;++i){
+                    uint32_t rgba=src[i];
+                    if(rb_swap)rgba=(rgba&0xff00ff00u)|((rgba&255)<<16)|((rgba>>16)&255);
+                    if(endian==1)rgba=((rgba&0x00ff00ffu)<<8)|((rgba&0xff00ff00u)>>8);
+                    else if(endian==2)rgba=__builtin_bswap32(rgba);
+                    else if(endian==3)rgba=(rgba<<16)|(rgba>>16);
+                    packed[i]=rgba;
+                }
+                std::memcpy(dst,packed,16);
+#else
+                constexpr unsigned lanes[]={0,1,3,2};
+                for(unsigned i=0;i<4;++i){
+                    uint32_t rgba=src[i];
+                    if(rb_swap)rgba=(rgba&0xff00ff00u)|((rgba&255)<<16)|((rgba>>16)&255);
+                    for(unsigned c=0;c<4;++c)dst[(i*4+c)^lanes[endian]]=uint8_t(rgba>>(8*c));
+                }
+#endif
+            }
+        }
+      }
+}
 size_t edram_sample_address(const TargetSpec& t,bool depth,uint32_t x,uint32_t y,unsigned sample){
     validate_target(t);
     if(x>=t.width||y>=t.height||sample>=(1u<<t.samples_log2))throw std::invalid_argument("EDRAM sample coordinate");
@@ -173,7 +246,7 @@ ReferenceTargetRenderer::Entry& ReferenceTargetRenderer::open_target(const Targe
     validate_target(t);
     if(targets_.size()>=max_targets)throw std::invalid_argument("new target budget");
     for(const auto& e:targets_)if(targets_overlap(t,e.spec))throw std::invalid_argument("reference target alias");
-    Entry e{t,{}};
+    Entry e{t,{},{},0,false};
     auto& s=e.surface;const size_t n=size_t(t.width)*t.height;
     s.color={t.width,t.height,std::vector<uint32_t>(n,initial_color)};
     s.depth.assign(n,1.f);s.stencil.assign(n,0);
@@ -196,6 +269,7 @@ void ReferenceTargetRenderer::restore_edram_target(const TargetSpec& t){
     (void)open_target(t);
 }
 void ReferenceTargetRenderer::archive(Entry& e){
+    flush_metadata(e);
     if(!backing_)return;
     const auto& t=e.spec;const auto& s=e.surface;
     if(s.writes.size()!=s.color.rgba.size())throw std::logic_error("EDRAM write mask invariant");
@@ -219,9 +293,15 @@ void ReferenceTargetRenderer::submit(const TargetSpec& t,const Frame& f,bool pre
         // clearing of any archived physical sample. Native-only remains
         // the old deterministic initial surface.
         auto& entry=open_target(t);
-        reference_submit(f,entry.surface,t.width,t.height,true,bool(backing_));++submissions_;return;
+        reference_submit(f,entry.surface,t.width,t.height,true,bool(backing_));
+        if(fully_overwrites_target(f))entry.full_color=true;
+        ++submissions_;return;
     }
-    reference_submit(f,it->surface,t.width,t.height,preserve,bool(backing_));++submissions_;
+    if(!preserve||fully_overwrites_planes(f))drop_metadata(*it);
+    else flush_metadata(*it);
+    reference_submit(f,it->surface,t.width,t.height,preserve,bool(backing_));
+    if(!preserve||fully_overwrites_target(f))it->full_color=true;
+    ++submissions_;
 }
 void ReferenceTargetRenderer::prepare_native(const TargetSpec& t,bool preserve){
     auto it=std::find_if(targets_.begin(),targets_.end(),[&](const auto& e){return e.spec==t;});
@@ -230,6 +310,7 @@ void ReferenceTargetRenderer::prepare_native(const TargetSpec& t,bool preserve){
         (void)open_target(t);return;
     }
     if(!preserve){
+        drop_metadata(*it);it->full_color=true;
         auto& s=it->surface;
         std::fill(s.color.rgba.begin(),s.color.rgba.end(),initial_color);
         std::fill(s.depth.begin(),s.depth.end(),1.f);std::fill(s.stencil.begin(),s.stencil.end(),0);
@@ -249,8 +330,9 @@ void ReferenceTargetRenderer::adopt_native_color(const TargetSpec& t,Texture ima
     }
     throw std::invalid_argument("unknown native color target");
 }
-std::optional<std::pair<float,uint8_t>> ReferenceTargetRenderer::uniform_depth(const TargetSpec& t) const{
-    for(const auto& e:targets_)if(e.spec==t){
+std::optional<std::pair<float,uint8_t>> ReferenceTargetRenderer::uniform_depth(const TargetSpec& t){
+    for(auto& e:targets_)if(e.spec==t){
+        flush_metadata(e);
         const auto& s=e.surface;
         const auto z=s.depth.front();const auto st=s.stencil.front();
         if(std::all_of(s.depth.begin(),s.depth.end(),[&](float v){return v==z;})&&
@@ -261,14 +343,75 @@ std::optional<std::pair<float,uint8_t>> ReferenceTargetRenderer::uniform_depth(c
 }
 bool ReferenceTargetRenderer::all_color_samples_written(const TargetSpec& t) const{
     for(const auto& e:targets_)if(e.spec==t){
-        if(!t.samples_log2||!backing_)return true;
+        if(!t.samples_log2||!backing_||e.full_color)return true;
         return std::all_of(e.surface.writes.begin(),e.surface.writes.end(),[](uint16_t v){return (v&15)==15;});
     }
     throw std::invalid_argument("unknown native color target");
 }
+void ReferenceTargetRenderer::drop_metadata(Entry& e){
+    metadata_dropped_+=e.pending.size();e.pending.clear();e.pending_bytes=0;
+}
+void ReferenceTargetRenderer::flush_metadata(Entry& e){
+    for(const auto& f:e.pending){
+        reference_submit(f,e.surface,e.spec.width,e.spec.height,true,bool(backing_),true,e.spec.samples_log2&&!e.full_color);
+        ++metadata_replayed_;
+    }
+    e.pending.clear();e.pending_bytes=0;
+}
+size_t ReferenceTargetRenderer::deferred_metadata_count() const noexcept{
+    size_t n=0;for(const auto& e:targets_)n+=e.pending.size();return n;
+}
 void ReferenceTargetRenderer::update_metadata(const TargetSpec& t,const Frame& f){
     for(auto& e:targets_)if(e.spec==t){
-        reference_submit(f,e.surface,t.width,t.height,true,bool(backing_),true,t.samples_log2!=0);return;
+        flush_metadata(e);
+        reference_submit(f,e.surface,t.width,t.height,true,bool(backing_),true,t.samples_log2&&!e.full_color);
+        if(t.samples_log2&&fully_overwrites_target(f))e.full_color=true;
+        return;
+    }
+    throw std::invalid_argument("unknown native metadata target");
+}
+void ReferenceTargetRenderer::defer_metadata(const TargetSpec& t,const Frame& f){
+    for(auto& e:targets_)if(e.spec==t){
+        // A guaranteed full color quad covers every lane, irrespective of
+        // previous samples. Color writes are a union; no raster needed.
+        if(t.samples_log2&&fully_overwrites_target(f)){
+            e.full_color=true;
+            for(auto& mask:e.surface.writes)mask|=15;
+        }
+        if((!t.samples_log2||e.full_color)&&fully_overwrites_depth_stencil(f))drop_metadata(e);
+        const bool color=t.samples_log2&&!e.full_color;
+        Frame pending;
+        for(auto d:f.draws){
+            if(!native_writes_depth(d)&&!(color&&d.color_mask))continue;
+            if(d.programmable)throw std::invalid_argument("unlowered deferred metadata");
+            if(d.material==Material::texture){
+                // The metadata-only early-depth path never samples color.
+                // Preserve actual alpha textures only when kill may occur.
+                if(!d.alpha_test){
+                    pending.texture=Texture{1,1,{0xffffffff}};d.texture_slot=0;
+                }else{
+                    std::shared_ptr<const Texture> image=d.texture_slot?f.textures.at(d.texture_slot-1):
+                        std::make_shared<const Texture>(f.texture);
+                    auto it=std::find(pending.textures.begin(),pending.textures.end(),image);
+                    if(it==pending.textures.end()){pending.textures.push_back(image);d.texture_slot=uint16_t(pending.textures.size());}
+                    else d.texture_slot=uint16_t(it-pending.textures.begin()+1);
+                }
+            }
+            pending.draws.push_back(d);
+        }
+        if(pending.draws.empty())return;
+        pending.vertices=f.vertices;pending.indices=f.indices;
+        size_t bytes=pending.vertices.size()*sizeof(Vertex)+pending.indices.size()*sizeof(uint16_t)+
+            pending.draws.size()*sizeof(Draw)+pending.texture.rgba.size()*4;
+        for(auto& tex:pending.textures)bytes+=texture_storage(*tex);
+        // Bound retained resource ownership. Large batches replay immediately.
+        constexpr size_t budget=2*1024*1024;
+        if(e.pending_bytes+bytes>budget||e.pending.size()>=32)flush_metadata(e);
+        if(bytes>budget){
+            reference_submit(pending,e.surface,t.width,t.height,true,bool(backing_),true,color);
+            ++metadata_replayed_;
+        }else{e.pending_bytes+=bytes;e.pending.push_back(std::move(pending));}
+        return;
     }
     throw std::invalid_argument("unknown native metadata target");
 }
@@ -278,6 +421,14 @@ void ReferenceTargetRenderer::clear_region(const TargetSpec& t,Scissor r,std::op
         throw std::invalid_argument("target clear bounds");
     for(auto& entry:targets_)if(entry.spec==t){
         auto& s=entry.surface;
+        const bool full=!r.left&&!r.top&&r.right==t.width&&r.bottom==t.height;
+        if(full&&color)entry.full_color=true;
+        if(depth){
+            if(full&&(!t.samples_log2||entry.full_color))drop_metadata(entry);
+            else flush_metadata(entry);
+        }
+        // Color-only clears need no depth replay. Pending writes only OR
+        // coverage masks and never overwrite the actual shadow colors.
         for(uint32_t y=r.top;y<r.bottom;++y){
             size_t i=size_t(y)*t.width+r.left,n=r.right-r.left;
             if(color)std::fill_n(s.color.rgba.begin()+i,n,*color);
@@ -303,7 +454,6 @@ std::shared_ptr<const Texture> ReferenceTargetRenderer::resolve_samples(const Ta
     auto it=std::find_if(targets_.begin(),targets_.end(),[&](const auto& e){return e.spec==t;});
     if(it==targets_.end())throw std::invalid_argument("unknown reference resolve source");
     if(!is_depth&&(!backing_||!t.samples_log2))return capture(t);
-    const auto& s=it->surface;
     // Xenos sample selection is sanitized to the actual sample count.
     unsigned first=0,count=1;
     if(t.samples_log2==1){
@@ -315,7 +465,9 @@ std::shared_ptr<const Texture> ReferenceTargetRenderer::resolve_samples(const Ta
     }
     // The representative raster surface starts from sample zero and all
     // writes update it. Its color is already the exact sample-zero image.
-    if(!is_depth&&first==0&&count==1)return capture(t);
+    if(!is_depth&&((first==0&&count==1)||it->full_color))return capture(t);
+    if(is_depth||!it->full_color)flush_metadata(*it);
+    const auto& s=it->surface;
     auto out=std::make_shared<Texture>(Texture{t.width,t.height,std::vector<uint32_t>(size_t(t.width)*t.height)});
     const PhysicalPlane plane(t,is_depth);
     for(uint32_t y=0;y<t.height;++y)for(uint32_t x=0;x<t.width;++x){
@@ -374,6 +526,10 @@ EdramBridge::Entry* EdramBridge::bind_transfer(const TargetSpec& spec,bool resto
     return &targets_.back();
 }
 bool EdramBridge::synchronize(){
+    if(!submit_pending())return false;
+    backend_.wait_gpu();return true;
+}
+bool EdramBridge::submit_pending(){
     if(pending_.complete())return true;
     if(!active_)throw std::logic_error("EDRAM work without target");
     auto entry=find(*active_);
@@ -382,7 +538,7 @@ bool EdramBridge::synchronize(){
     Frame frame;
     try{frame=pending_.finish();}
     catch(const std::exception& e){throw std::runtime_error(std::string("retirement frame: ")+e.what());}
-    // submit must actually retire. Backend failure is fatal, not an
+    // submit owns the accepted frame until GPU completion. Backend failure is fatal, not an
     // unsupported packet or green-screen substitute.
     try{backend_.submit(entry->spec,frame,entry->initialized);}
     catch(const std::exception& e){throw std::runtime_error(std::string("target submission: ")+e.what());}
@@ -465,14 +621,14 @@ bool EdramBridge::draw(const GpuRing& r,const GpuRing::DrawPacket& packet){
             if(!backend_.edram_transfers()&&targets_.size()-overlaps>=max_targets){error_="EDRAM native target budget";return false;}
         }
         if(!active_||!(*active_==spec)){
-            synchronize();
+            submit_pending();
             pending_.begin(0,spec.width,spec.height,false);active_=spec;
         }
         if(!pending_.draw(r,packet)){
             // The Xbox ring can contain more draws/resources than one
             // bounded Vita scene. Retry once after retiring the old batch,
             // without consuming the guest packet or dropping its target.
-            if(!entry||!pending_.needs_retire()||!synchronize()||!pending_.draw(r,packet)){
+            if(!entry||!pending_.needs_retire()||!submit_pending()||!pending_.draw(r,packet)){
                 error_=pending_.failure_detail();return false;
             }
         }
@@ -608,33 +764,7 @@ bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
     // One tiled-address calculation per 16 bytes; common 8-in-32 mode
     // becomes four word byte swaps, with no per-byte scattered stores.
     const bool unchanged=identity&&pending_.unchanged_resolve(dest,out,span,image);
-    if(!unchanged)for(uint32_t y=rect.y0;y<rect.y1;++y)for(uint32_t x=rect.x0;x<rect.x1;x+=4){
-        uint32_t at=xenos_tiled_offset(x,y,tiled_pitch,4);
-        if(at>span-16)throw std::logic_error("resolve tile extent invariant");
-        const auto src=image.rgba.data()+size_t(y)*spec.width+x;
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-        if(!rb_swap&&!dest.endian){std::memcpy(out+at,src,16);continue;}
-        uint32_t packed[4];
-        for(unsigned i=0;i<4;++i){
-            uint32_t rgba=src[i];
-            if(rb_swap)rgba=(rgba&0xff00ff00u)|((rgba&255)<<16)|((rgba>>16)&255);
-            switch(dest.endian){
-                case 1:rgba=((rgba&0x00ff00ffu)<<8)|((rgba&0xff00ff00u)>>8);break;
-                case 2:rgba=__builtin_bswap32(rgba);break;
-                case 3:rgba=(rgba<<16)|(rgba>>16);break;
-            }
-            packed[i]=rgba;
-        }
-        std::memcpy(out+at,packed,16);
-#else
-        constexpr uint32_t lanes[]={0,1,3,2};
-        for(unsigned i=0;i<4;++i){
-            uint32_t rgba=src[i];
-            if(rb_swap)rgba=(rgba&0xff00ff00u)|((rgba&255)<<16)|((rgba>>16)&255);
-            for(unsigned c=0;c<4;++c)out[(at+i*4+c)^lanes[dest.endian]]=uint8_t(rgba>>(8*c));
-        }
-#endif
-    }
+    if(!unchanged)pack_resolve_rgba8(out,span,image,tiled_pitch,{rect.x0,rect.y0,rect.x1,rect.y1},dest.endian,rb_swap);
     if(identity)pending_.remember_resolve(dest,out,span,std::move(captured));
     ++resolves_;
     if(flags){

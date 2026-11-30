@@ -23,11 +23,12 @@ constexpr bool bounded_surface(uint32_t w,uint32_t h) noexcept {
 struct Vertex {
     // Four contiguous floats for the optional homogeneous GXM stream.
     float x=0,y=0,z=0,w=1;uint32_t rgba=0;float u=0,v=0;
+    ShaderVec float_rgba{}; // unquantized native COLOR varying
     constexpr Vertex()=default;
     constexpr Vertex(float x_,float y_,float z_,uint32_t c,float u_,float v_,float w_=1):
         x(x_),y(y_),z(z_),w(w_),rgba(c),u(u_),v(v_){}
 };
-static_assert(sizeof(Vertex)==28);
+static_assert(sizeof(Vertex)==44);
 using Matrix=std::array<float,16>;
 constexpr Matrix identity={1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
 enum class Material:uint8_t {color,texture};
@@ -84,6 +85,9 @@ struct Draw {
     std::optional<Depth> alpha_test{};
     float alpha_ref=0;
     bool clip_position=false; // native float4 position / UV passthrough
+    ShaderVec texture_bias{}; // affine texture output after filtering
+    bool affine_texture=false;
+    bool float_color=false; // float4 homogeneous COLOR profile
     bool depth_clamp=false; // programmable D24 depth when guest clipping is disabled
 };
 uint32_t effective_blend_word(const Draw&) noexcept;
@@ -119,10 +123,13 @@ uint32_t target_tiles(const TargetSpec&);
 uint32_t target_max_nonaliased_height(uint32_t pitch,uint8_t samples_log2,uint32_t color,uint32_t depth);
 bool targets_overlap(const TargetSpec&,const TargetSpec&);
 void validate_target(const TargetSpec&);
-// Storage-preserving scene submission; a successful return means retired.
+// Storage-preserving scene submission. Asynchronous renderers explicitly
+// expose pending work and must drain it at guest fences and CPU readback.
 class TargetRenderer {
 public:
     virtual ~TargetRenderer()=default;
+    virtual bool gpu_idle()const noexcept{return true;}
+    virtual void wait_gpu(){}
     virtual void submit(const TargetSpec&,const Frame&,bool preserve)=0;
     virtual Texture snapshot(const TargetSpec&)=0;
     virtual void clear_depth(const TargetSpec&,float,uint8_t=0){throw std::logic_error("backend depth clear unavailable");}
@@ -158,6 +165,8 @@ Frame clear_frame(uint32_t rgba);
 bool fully_overwrites_target(const Frame&) noexcept;
 // Stronger proof for replacing an aliased logical EDRAM mapping.
 bool fully_overwrites_planes(const Frame&) noexcept;
+// Independent proof that old depth AND stencil cannot affect the result.
+bool fully_overwrites_depth_stencil(const Frame&) noexcept;
 struct PlaneClear {uint32_t rgba;float depth;uint8_t stencil;};
 // Track uniform color/depth/stencil through full-plane writes (including
 // separate depth-only clear draws) without copying EDRAM.
@@ -186,6 +195,8 @@ public:
     GxmBackend(const GxmBackend&)=delete;
     GxmBackend& operator=(const GxmBackend&)=delete;
     void draw(const Frame&);
+    bool gpu_idle()const noexcept override;
+    void wait_gpu() override;
     void submit(const TargetSpec&,const Frame&,bool preserve) override;
     void discard(const TargetSpec&) override;
     bool edram_transfers()const noexcept override{return programmable_;}

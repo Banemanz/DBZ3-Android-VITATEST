@@ -120,6 +120,7 @@ public:
     virtual Texture snapshot(const TargetSpec&)=0;
     virtual void clear_depth(const TargetSpec&,float,uint8_t=0){throw std::logic_error("backend depth clear unavailable");}
     virtual bool present(std::shared_ptr<const Texture>){return false;}
+    virtual bool present_frame(const Frame&){return false;}
     virtual void discard(const TargetSpec&){throw std::logic_error("backend target discard unavailable");}
     // Capability is opt-in: the native-only fixture retains fail-closed
     // target ownership semantics. AOT can restore a full raw tile image.
@@ -188,6 +189,7 @@ public:
     void clear_depth(const TargetSpec&,float,uint8_t stencil=0) override;
     std::shared_ptr<const Texture> capture(const TargetSpec&) override;
     bool present(std::shared_ptr<const Texture>) override;
+    bool present_frame(const Frame&) override;
     void present_target(const TargetSpec&);
     size_t native_resolve_samples() const noexcept;
     bool software_mode() const noexcept;

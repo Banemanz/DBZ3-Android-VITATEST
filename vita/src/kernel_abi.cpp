@@ -33,6 +33,14 @@ void KernelAbi::publish_progress(uint32_t phase,uint32_t site,uint32_t mmio){
     p.gpu_read.store(gpu_.read_pointer(),std::memory_order_relaxed);
     p.gpu_write.store(gpu_.write_pointer(),std::memory_order_relaxed);
     p.frames.store(uint32_t(gpu_.presented_frames()),std::memory_order_relaxed);
+    auto w=gpu_.wait_status();
+    p.gpu_wait_header.store(w.header,std::memory_order_relaxed);
+    p.gpu_wait_address.store(w.address,std::memory_order_relaxed);
+    p.gpu_wait_value.store(w.value,std::memory_order_relaxed);
+    p.gpu_wait_ref.store(w.reference,std::memory_order_relaxed);
+    p.gpu_wait_mask.store(w.mask,std::memory_order_relaxed);
+    p.gpu_wait_info.store(w.info,std::memory_order_relaxed);
+    p.gpu_wait_state.store(uint32_t(w.state),std::memory_order_relaxed);
     p.sequence.fetch_add(1,std::memory_order_release);
 }
 KernelAbi::ProgressSnapshot KernelAbi::progress_snapshot()const noexcept{
@@ -51,6 +59,8 @@ KernelAbi::ProgressSnapshot KernelAbi::progress_snapshot()const noexcept{
     s.backing_retained=p.backing_retained.load();s.backing_native=p.backing_native.load();
     s.backing_reusable=p.backing_reusable.load();s.backing_segments=p.backing_segments.load();
     s.alloc_reason=p.alloc_reason.load();s.alloc_cached=p.alloc_cached.load();
+    s.gpu_wait={p.gpu_wait_header.load(),p.gpu_wait_address.load(),p.gpu_wait_value.load(),
+        p.gpu_wait_ref.load(),p.gpu_wait_mask.load(),p.gpu_wait_info.load(),GpuRing::State(p.gpu_wait_state.load())};
     auto idle=scheduler_.idle_snapshot();s.idle_polls=idle.polls;s.waiting=idle.waiting;s.suspended=idle.suspended;
     return s;
 }
@@ -300,8 +310,15 @@ void KernelAbi::ensure_dpc_worker(uint32_t routine){
     dpc_worker_=true;
 }
 
+void KernelAbi::set_thread_cpu(Thread& t,uint8_t cpu){
+    if(cpu>=6)throw std::invalid_argument("guest CPU index");
+    t.active_cpu=cpu;
+    memory_.store<uint8_t>(t.kthread+0xbf,cpu);
+    memory_.store<uint8_t>(t.pcr+0x10c,cpu);
+    memory_.store<uint32_t>(t.pcr+0x110,1u<<cpu);
+}
 void KernelAbi::graphics_interrupt(uint32_t routine,uint32_t data){
-    if(!routine){video_irq_=video_irq_data_=video_irq_pending_=0;gpu_.set_interrupt_sink({});return;}
+    if(!routine){video_irq_=video_irq_data_=0;video_irq_pending_.clear();gpu_.set_interrupt_sink({});return;}
     if(!video_engines_||!lookup_||!run_||!lookup_(routine))
         throw std::invalid_argument("graphics interrupt requires initialized backend and callable guest routine");
     if(!video_irq_worker_){
@@ -311,19 +328,26 @@ void KernelAbi::graphics_interrupt(uint32_t routine,uint32_t data){
             auto next=Clock::now()+period;
             for(;;){
                 auto result=scheduler_.wait([this]()->std::optional<uint32_t>{
-                    return !video_irq_||video_irq_pending_?std::optional<uint32_t>(0):std::nullopt;
+                    return !video_irq_||!video_irq_pending_.empty()?std::optional<uint32_t>(0):std::nullopt;
                 },next);
                 if(!video_irq_){video_irq_worker_=false;return 0u;}
                 if(result&&result!=GuestScheduler::timeout){video_irq_worker_=false;return result;}
-                uint32_t source;
+                uint32_t source;uint8_t cpu=2;
                 auto now=Clock::now();
                 if(now>=next){source=0;next=now+period;} // virtual 60 Hz vblank, no backlog flood
-                else if(video_irq_pending_){source=1;--video_irq_pending_;}
+                else if(!video_irq_pending_.empty()){source=1;cpu=video_irq_pending_.front();video_irq_pending_.pop_front();}
                 else continue;
+                set_thread_cpu(workers_.at(scheduler_.current()),cpu);
                 auto irql=thread().pcr+0x18;
                 memory_.store<uint8_t>(irql,2);
                 gpu_.set_vblank(source==0);
-                try{run_(video_irq_,{source,video_irq_data_,0,0});}
+                try{
+                    if(source==0&&gpu_.pending()){
+                        auto p=gpu_.pump();
+                        if(p.state==GpuRing::State::unsupported)throw std::runtime_error("unsupported GPU packet "+gpu_.pending_packet());
+                    }
+                    run_(video_irq_,{source,video_irq_data_,0,0});
+                }
                 catch(...){gpu_.set_vblank(false);memory_.store<uint8_t>(irql,0);video_irq_worker_=false;throw;}
                 gpu_.set_vblank(false);
                 memory_.store<uint8_t>(irql,0);
@@ -333,13 +357,14 @@ void KernelAbi::graphics_interrupt(uint32_t routine,uint32_t data){
         if(status)throw std::runtime_error("graphics interrupt worker creation failed");
         video_irq_worker_=true;
     }
-    video_irq_=routine;video_irq_data_=data;video_irq_pending_=0;
+    video_irq_=routine;video_irq_data_=data;video_irq_pending_.clear();
     gpu_.set_interrupt_sink([this](uint32_t mask){
         if(!video_irq_)return false;
         uint32_t count=0;
-        for(;mask;mask>>=1)count+=mask&1;
-        if(count>64-video_irq_pending_)return false;
-        video_irq_pending_+=count;return true;
+        for(uint32_t bits=mask;bits;bits>>=1)count+=bits&1;
+        if(count>64-video_irq_pending_.size())return false;
+        for(uint8_t cpu=0;cpu<6;++cpu)if(mask&(1u<<cpu))video_irq_pending_.push_back(cpu);
+        return true;
     });
 }
 
@@ -849,13 +874,15 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
             // engines; no claim to execute Xbox PFP/ME hardware microcode.
             video_engines_=gpu_.has_sink();r.value=video_engines_?1:0;break;
         case 0x1c5:{
-            // Identity scanout scaler. No generated hardware scaling
-            // microcode; reject nonidentity geometry or nonzero origins.
-            if(a[0]||a[2]||!a[1]||a[1]!=a[3]||a[1]!=a[4]||
-               !render::bounded_surface(a[1]&0xffff,a[1]>>16)||
-               !a[10]||a[10]>4096){r.value=0;break;}
+            // The Xbox scaler's generated hardware program cannot execute on
+            // GXM. Lower the source/destination rectangle into an ordered
+            // virtual command (same reserved capacity). Swap consumes it
+            // only after the guest has submitted this command list.
+            GpuRing::Scaler scaler{a[0],a[1],a[2],a[3],a[4]};
+            if(!gpu_.has_sink()||!GpuRing::valid_scaler(scaler)||a[10]<7||a[10]>4096){r.value=0;break;}
             memory_.check_write(a[9],4*a[10],4);
-            for(uint32_t n=0;n<a[10];++n)memory_.store<uint32_t>(a[9]+4*n,0x80000000);
+            const uint32_t words[]={0xc0056500u,GpuRing::scaler_signature,a[0],a[1],a[2],a[3],a[4]};
+            for(uint32_t n=0;n<a[10];++n)memory_.store<uint32_t>(a[9]+4*n,n<7?words[n]:0x80000000u);
             r.value=a[10];break;}
         case 0x1d3:
             // Fixed RGB32 progressive display only. Other physical display
@@ -916,6 +943,7 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
                     selected.active_cpu=0;
                     while(!(a[1]&(1u<<selected.active_cpu)))++selected.active_cpu;
                 }
+                set_thread_cpu(selected,uint8_t(selected.active_cpu));
             }else{
                 r.value=uint32_t(int32_t(int8_t(memory_.load<uint8_t>(p+0x70))));
                 if(id==0x99){

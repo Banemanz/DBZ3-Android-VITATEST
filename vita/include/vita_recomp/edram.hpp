@@ -33,6 +33,11 @@ public:
     bool present(std::shared_ptr<const Texture> image) override{
         last_presented_=std::move(image);++presents_;return true;
     }
+    bool present_frame(const Frame& frame) override{
+        ReferenceSurface surface;
+        reference_submit(frame,surface,width,height,false);
+        return present(std::make_shared<const Texture>(std::move(surface.color)));
+    }
     const std::shared_ptr<const Texture>& last_presented()const noexcept{return last_presented_;}
     size_t presents()const noexcept{return presents_;}
     size_t submissions()const noexcept{return submissions_;}

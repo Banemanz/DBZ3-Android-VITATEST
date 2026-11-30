@@ -45,6 +45,13 @@ public:
         reg_readback=0x1c3,reg_read=0x1c4,reg_write=0x1c5;
     explicit GpuRing(GuestMemory& m,PhysicalArena& p):memory_(m),physical_(p){}
     ~GpuRing(){if(installed_)memory_.set_mmio({});}
+    struct Scaler {
+        uint32_t source_xy=0,source_wh=0,output_xy=0,output_wh=0,front_wh=0;
+        bool active()const noexcept{return front_wh!=0;}
+    };
+    static constexpr uint32_t scaler_signature=0x5343414c; // local ordered SCAL command
+    static bool valid_scaler(const Scaler&)noexcept;
+    const Scaler& scaler()const noexcept{return scaler_;}
     static constexpr uint32_t swap_signature=0x53574150; // "SWAP", ReXGlue/Xenia PM4 extension.
     // Translate the D3D frontbuffer fetch base from a CPU alias into GPU
     // physical space and build exactly the 64 reserved PM4 words.
@@ -52,7 +59,9 @@ public:
                                          uint32_t format,uint32_t colorspace,uint32_t w,uint32_t h)const;
     bool has_sink()const noexcept{return sink_!=nullptr;}
     uint64_t presented_frames()const noexcept{return presented_frames_;}
-    void set_vblank(bool active)noexcept{vblank_=active;}
+    void set_vblank(bool active)noexcept{if(active&&!vblank_)++vblank_counter_;vblank_=active;}
+    struct WaitStatus {uint32_t header=0,address=0,value=0,reference=0,mask=0,info=0; State state=State::idle;};
+    WaitStatus wait_status()const noexcept{return wait_status_;}
     void shutdown();
     void initialize(uint32_t physical,uint32_t size_log2);
     void enable_writeback(uint32_t physical,uint32_t block_log2);
@@ -83,6 +92,9 @@ private:
     uint32_t address_=0,capacity_=0,read_=0,write_=0,writeback_=0,frequency_=0,since_writeback_=0;
     bool installed_=false,vblank_=false,draw_failed_=false;
     uint64_t presented_frames_=0;
+    uint32_t vblank_counter_=0;
+    WaitStatus wait_status_{};
+    Scaler scaler_{};
     // Xenos CP bin predicate state. It spans nested indirect buffers.
     uint64_t bin_mask_=0xffffffffull,bin_select_=0xffffffffull;
     uint32_t mapped(uint32_t p,uint32_t bytes,bool writable)const;
@@ -90,6 +102,9 @@ private:
     uint32_t word(uint32_t offset)const;
     void advance(uint32_t words);
     void store_register(uint32_t index,uint32_t value);
+    // Validate all side effects in a register packet before publishing any.
+    template<typename Index,typename Value> State register_writes(uint32_t count,Index index,Value value);
+    State cohere();
     void writeback(bool force);
     static bool valid_shadow(uint32_t i);
     bool register_range(uint32_t offset,uint32_t count,bool typed,uint32_t& first)const;

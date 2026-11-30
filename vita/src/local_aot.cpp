@@ -46,6 +46,10 @@ public:
                     "VM calls=%u failures=%u last=%08x base=%08x size=%08x flags=%08x debug=%u backing=%u peak=%u retained=%u native=%u reusable=%u segments=%u why=%u cached=%u metadata=%u idle=%u wait=%u suspended=%u\n",
                     s.alloc_calls,s.alloc_fail,s.alloc_status,s.alloc_base,s.alloc_size,s.alloc_flags,s.alloc_debug,
                     s.backing,s.alloc_peak,s.backing_retained,s.backing_native,s.backing_reusable,s.backing_segments,s.alloc_reason,s.alloc_cached,s.metadata,s.idle_polls,s.waiting,s.suspended);
+                if(s.gpu_wait.state!=GpuRing::State::idle)
+                    std::fprintf(log_,"GPU WAIT state=%u header=%08x address=%08x value=%08x ref=%08x mask=%08x info=%08x\n",
+                        unsigned(s.gpu_wait.state),s.gpu_wait.header,s.gpu_wait.address,s.gpu_wait.value,
+                        s.gpu_wait.reference,s.gpu_wait.mask,s.gpu_wait.info);
                 std::fflush(log_);
             }
         });}catch(...){std::fprintf(log_,"AOT WATCHDOG unavailable\n");std::fflush(log_);}

@@ -328,7 +328,24 @@ bool EdramBridge::present(const GpuRing& r,uint32_t physical,uint32_t w,uint32_t
     catch(const Fault&){return false;}
     // GPU submission has already been synchronized by the ordered swap
     // packet. Native presentation errors propagate, never advance the cursor.
-    if(!backend_.present(std::move(image)))return false;
+    const auto& scale=r.scaler();
+    if(scale.active()){
+        // Scaler coordinates are in guest frontbuffer/display units. A
+        // textured quad performs the transform natively; no CPU resizing
+        // or extra 544p texture allocation on Vita.
+        const auto lo=[](uint32_t v){return float(v&0xffffu);};
+        const auto hi=[](uint32_t v){return float(v>>16);};
+        auto f=texture_frame(std::move(image));
+        for(auto& v:f.vertices){
+            const float u=v.u, vv=v.v;
+            v.x=2.f*(lo(scale.output_xy)+u*lo(scale.output_wh))/width-1.f;
+            v.y=1.f-2.f*(hi(scale.output_xy)+vv*hi(scale.output_wh))/height;
+            v.u=(lo(scale.source_xy)+u*lo(scale.source_wh))/lo(scale.front_wh);
+            v.v=(hi(scale.source_xy)+vv*hi(scale.source_wh))/hi(scale.front_wh);
+        }
+        f.draws[0].filter=Filter::linear;
+        if(!backend_.present_frame(f))return false;
+    }else if(!backend_.present(std::move(image)))return false;
     ++presents_;return true;
 }
 bool EdramBridge::draw(const GpuRing& r,const GpuRing::DrawPacket& packet){

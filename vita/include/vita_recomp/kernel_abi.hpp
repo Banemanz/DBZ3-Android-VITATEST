@@ -67,6 +67,7 @@ public:
         uint32_t alloc_peak=0,backing=0,metadata=0;
         uint32_t backing_retained=0,backing_native=0,backing_reusable=0,backing_segments=0,alloc_reason=0,alloc_cached=0;
         uint32_t idle_polls=0,waiting=0,suspended=0;
+        GpuRing::WaitStatus gpu_wait{};
     };
     ProgressSnapshot progress_snapshot() const noexcept;
     // Bounded pre-failure import history. Enabled only during private AOT
@@ -176,6 +177,8 @@ private:
         std::atomic<uint32_t> sequence{0},site{0},thread{0},lr{0},phase{0},mmio{0};
         std::atomic<uint32_t> gpu_read{0},gpu_write{0},frames{0},yields{0},imports{0};
         std::atomic<const char*> import{nullptr};
+        std::atomic<uint32_t> gpu_wait_header{0},gpu_wait_address{0},gpu_wait_value{0},gpu_wait_ref{0},
+            gpu_wait_mask{0},gpu_wait_info{0},gpu_wait_state{0};
         std::atomic<uint32_t> alloc_calls{0},alloc_fail{0},alloc_status{0},alloc_base{0},alloc_size{0},alloc_flags{0},alloc_debug{0};
         std::atomic<uint32_t> alloc_peak{0},backing{0},metadata{0};
         std::atomic<uint32_t> backing_retained{0},backing_native{0},backing_reusable{0},backing_segments{0},alloc_reason{0},alloc_cached{0};
@@ -214,7 +217,9 @@ private:
     std::array<uint16_t,4> video_scaling_{};
     std::vector<std::pair<uint32_t,uint32_t>> title_notifications_;
 
-    uint32_t video_irq_=0,video_irq_data_=0,video_irq_pending_=0;
+    uint32_t video_irq_=0,video_irq_data_=0;
+    std::deque<uint8_t> video_irq_pending_;
+    void set_thread_cpu(Thread&,uint8_t);
     uint32_t l2_owner_=0,l2_depth_=0;
     void graphics_interrupt(uint32_t routine,uint32_t data);
     Thread thread_{};

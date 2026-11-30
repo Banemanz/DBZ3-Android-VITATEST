@@ -6,6 +6,8 @@
 
 namespace vita_recomp {
 namespace {
+constexpr uint32_t scratch_mask=0x01dc,scratch_addr=0x01dd,scratch_first=0x0578,scratch_last=0x057f;
+constexpr uint32_t coher_size=0x0a2f,coher_base=0x0a30,coher_status=0x0a31;
 uint32_t bswap(uint32_t v){return (v>>24)|((v>>8)&0xff00)|((v<<8)&0xff0000)|(v<<24);}
 uint32_t gpu_swap(uint32_t v,uint32_t mode){
     switch(mode){case 1:return ((v&0x00ff00ff)<<8)|((v&0xff00ff00)>>8);
@@ -24,6 +26,16 @@ uint32_t GpuRing::mapped(uint32_t p,uint32_t bytes,bool writable)const{
     if(writable)(void)memory_.raw_write(address,bytes,4);
     else (void)memory_.raw_read(address,bytes,4);
     return address;
+}
+bool GpuRing::valid_scaler(const Scaler& s)noexcept{
+    const auto lo=[](uint32_t v){return v&0xffffu;};
+    const auto hi=[](uint32_t v){return v>>16;};
+    if(!render::bounded_surface(lo(s.front_wh),hi(s.front_wh))||
+       !render::bounded_surface(lo(s.source_wh),hi(s.source_wh))||
+       !render::bounded_surface(lo(s.output_wh),hi(s.output_wh)))return false;
+    return lo(s.source_xy)+lo(s.source_wh)<=lo(s.front_wh)&&
+           hi(s.source_xy)+hi(s.source_wh)<=hi(s.front_wh)&&
+           lo(s.output_xy)+lo(s.output_wh)<=2048&&hi(s.output_xy)+hi(s.output_wh)<=2048;
 }
 std::array<uint32_t,64> GpuRing::swap_commands(std::array<uint32_t,6> f,uint32_t guest_base,
                                                        uint32_t format,uint32_t colorspace,uint32_t w,uint32_t h)const{
@@ -45,7 +57,7 @@ std::array<uint32_t,64> GpuRing::swap_commands(std::array<uint32_t,6> f,uint32_t
 void GpuRing::shutdown(){
     if(pending()||(sink_&&!sink_->complete()))throw std::runtime_error("GPU shutdown with pending work");
     if(installed_){memory_.set_mmio({});installed_=false;}
-    vblank_=false;regs_.reset();indirect_.clear();me_init_.clear();shaders_={};shader_cache_={};
+    vblank_=false;vblank_counter_=0;wait_status_={};scaler_={};regs_.reset();indirect_.clear();me_init_.clear();shaders_={};shader_cache_={};
     address_=capacity_=read_=write_=writeback_=frequency_=since_writeback_=0;
     bin_mask_=bin_select_=0xffffffffull;
 }
@@ -62,6 +74,10 @@ void GpuRing::initialize(uint32_t physical,uint32_t log2){
     // Vita clocks. The native backend does not expose Xenos power state.
     init(0x2293,0); // visibility query reset (disabled)
     init(0x0080,0);init(0x0081,0);init(0x0082,0);init(0x0086,0);
+    init(scratch_mask,0);init(scratch_addr,0);
+    for(uint32_t i=scratch_first;i<=scratch_last;++i)init(i,0);
+    init(coher_size,0);init(coher_base,0);init(coher_status,0);
+    vblank_=false;vblank_counter_=0;wait_status_={};scaler_={};
     init(reg_base,physical);init(reg_control,log2);init(reg_read,0);init(reg_write,0);init(reg_readback,0);
     regs_=std::move(regs);address_=address;capacity_=bytes/4;read_=write_=writeback_=frequency_=since_writeback_=0;
     indirect_.clear();me_init_.clear();shaders_={};shader_cache_={};
@@ -90,11 +106,57 @@ bool GpuRing::valid_shadow(uint32_t i){
     return i<register_count&&!(i>=reg_base&&i<=0x1c7);
 }
 void GpuRing::store_register(uint32_t i,uint32_t v){regs_->value[i]=v;regs_->valid[i]=true;}
+template<typename Index,typename Value>
+GpuRing::State GpuRing::register_writes(uint32_t count,Index index,Value value){
+    // Two passes: first validate all writes, including the scratch address
+    // and mask if changed earlier in this packet. No partial mutation on a
+    // blocked/invalid command. Scratch values act as ordered GPU fences.
+    uint32_t mask=regs_->value[scratch_mask],base=regs_->value[scratch_addr];
+    bool ordered=false;
+    for(uint32_t i=0;i<count;++i){
+        auto reg=index(i);
+        if(!valid_shadow(reg))return State::unsupported;
+        if(reg==scratch_mask)mask=value(i);
+        else if(reg==scratch_addr)base=value(i);
+        else if(reg>=scratch_first&&reg<=scratch_last&&(mask&(1u<<(reg-scratch_first)))){
+            uint64_t addr=uint64_t(base)+4*(reg-scratch_first);
+            if(addr>=0x20000000u||!base||(addr&3))return State::unsupported;
+            auto dst=mapped(uint32_t(addr),4,true);
+            if(!safe_write(dst,4))return State::unsupported;
+            ordered=true;
+        }
+    }
+    if(ordered&&(!sink_||!sink_->synchronize()))return sink_?State::blocked:State::unsupported;
+    for(uint32_t i=0;i<count;++i){
+        auto reg=index(i),v=value(i);
+        if(reg==coher_status)v|=0x80000000u;
+        store_register(reg,v);
+        if(reg>=scratch_first&&reg<=scratch_last&&(regs_->value[scratch_mask]&(1u<<(reg-scratch_first)))){
+            auto p=regs_->value[scratch_addr]+4*(reg-scratch_first);
+            // GPU scratch writeback uses guest big endian, unlike the
+            // explicit packet memory endian selector.
+            memory_.store<uint32_t>(mapped(p,4,true),v);
+        }
+    }
+    return State::idle;
+}
+GpuRing::State GpuRing::cohere(){
+    if(!(regs_->value[coher_status]&0x80000000u))return State::idle;
+    if(!sink_)return State::unsupported;
+    // Pending draws own their input snapshots. Retirement is sufficient
+    // for the CPU reference and GXM cache (content checked on every fetch).
+    if(!sink_->synchronize())return State::blocked;
+    store_register(coher_status,0);
+    return State::idle;
+}
 bool GpuRing::read_register(uint32_t i,uint32_t& v)const{
     if(!active()||i>=register_count)return false;
     // Vblank status is asserted during the serialized 60 Hz guest ISR,
     // not permanently high. Native scanout dimensions define the viewport.
     if(i==0x1951){v=vblank_?1:0;return true;}
+    if(i==0x194c){v=544;return true;} // virtual display scanline at vblank
+    if(i==0x0f00){v=0x08100748;return true;} // virtual Xenos EDRAM profile
+    if(i==0x0f01){v=0x0000200e;return true;}
     if(i==0x1961){v=(960u<<16)|544;return true;}
     if(!regs_->valid[i])return false;
     v=regs_->value[i];return true;
@@ -102,8 +164,7 @@ bool GpuRing::read_register(uint32_t i,uint32_t& v)const{
 bool GpuRing::write_register(uint32_t i,uint32_t v){
     if(!active())return false;
     if(i==reg_write){submit(v);return true;}
-    if(!valid_shadow(i))return false;
-    store_register(i,v);return true;
+    return register_writes(1,[&](uint32_t){return i;},[&](uint32_t){return v;})==State::idle;
 }
 uint32_t GpuRing::available()const{
     return indirect_.empty()?(write_+capacity_-read_)%capacity_:indirect_.back().words-indirect_.back().cursor;
@@ -243,6 +304,7 @@ std::string GpuRing::pending_packet()const{
 }
 GpuRing::Progress GpuRing::pump(uint32_t budget){
     if(!active())return {State::idle,0,0};
+    wait_status_={};
     if(!budget||budget>262144)throw std::invalid_argument("GPU pump budget");
     // Validate the entire registered primary/indirect span and writeback,
     // including physical backing lifetime, before the serialized pump.
@@ -253,31 +315,34 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
     while(true){
         // Parent indirect packet remains unacknowledged until child finishes.
         while(!indirect_.empty()&&!available()){indirect_.pop_back();advance(3);writeback(false);}
-        if(!available()){writeback(true);return {State::idle,consumed,0};}
+        if(!available()){writeback(true);wait_status_={};return {State::idle,consumed,0};}
         draw_failed_=false;
         auto header=word(0),type=header>>30;
         uint32_t count=type==1?2:type==2?0:((header>>16)&0x3fff)+1,total=count+1;
         if(total>available()){
             if(!indirect_.empty())throw std::invalid_argument("truncated GPU indirect packet");
-            writeback(false);return {State::incomplete,consumed,header};
+            writeback(true);wait_status_={header,0,available(),total,0,0,State::incomplete};return {State::incomplete,consumed,header};
         }
         if(total>budget-consumed){writeback(false);return {State::budget,consumed,header};}
-        auto unsupported=[&]{writeback(false);return Progress{State::unsupported,consumed,header};};
+        auto unsupported=[&]{writeback(false);wait_status_={header,0,0,0,0,0,State::unsupported};return Progress{State::unsupported,consumed,header};};
+        auto blocked=[&]{writeback(true);wait_status_={header,0,0,0,0,0,State::blocked};return Progress{State::blocked,consumed,header};};
         if(type==0){
             uint32_t first=header&0x7fff;bool same=(header&0x8000)!=0;
-            for(uint32_t i=0;i<count;++i)if(!valid_shadow(first+(same?0:i)))return unsupported();
-            for(uint32_t i=0;i<count;++i)store_register(first+(same?0:i),word(i+1));
+            auto state=register_writes(count,[&](uint32_t i){return first+(same?0:i);},[&](uint32_t i){return word(i+1);});
+            if(state==State::unsupported)return unsupported();
+            if(state==State::blocked)return blocked();
         }else if(type==1){
             uint32_t a=header&0x7ff,b=(header>>11)&0x7ff;
-            if(!valid_shadow(a)||!valid_shadow(b))return unsupported();
-            store_register(a,word(1));store_register(b,word(2));
+            auto state=register_writes(2,[&](uint32_t i){return i?b:a;},[&](uint32_t i){return word(i+1);});
+            if(state==State::unsupported)return unsupported();
+            if(state==State::blocked)return blocked();
         }else if(type==3){
             uint32_t op=(header>>8)&0x7f;
             // ReXGlue/Xenia bin predicates apply only to type 3 packets.
             // A false predicate retires the entire framed packet without
             // executing any of its side effects, even inside indirect lists.
             // The virtual XE_SWAP extension is never executed predicated.
-            if((header&1)&&(!(bin_select_&bin_mask_)||op==0x64)){
+            if((header&1)&&(!(bin_select_&bin_mask_)||op==0x64||op==0x65)){
                 advance(total);consumed+=total;writeback(false);continue;
             }
             if(op==0x60||op==0x61||op==0x62||op==0x63){
@@ -292,7 +357,7 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
                 bits=(uint64_t(word(1))<<32)|word(2);
             }else if(op==0x5e){ // CONTEXT_UPDATE: zero is the supported context.
                 if(count!=1||word(1)||!sink_)return unsupported();
-                if(!sink_->synchronize()){writeback(false);return {State::blocked,consumed,header};}
+                if(!sink_->synchronize()){return blocked();}
             }else if(op==0x46){ // Address-free EVENT_WRITE; retire before publishing.
                 if(count!=1||!sink_)return unsupported();
                 const auto event=word(1);
@@ -304,7 +369,7 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
                     case 0:case 1:case 5:case 6:case 9:case 15:case 22:break;
                     default:return unsupported();
                 }
-                if(!sink_->synchronize()){writeback(false);return {State::blocked,consumed,header};}
+                if(!sink_->synchronize()){return blocked();}
                 store_register(0x21f9,event);
             }else if(op==0x10){ /* documented NOP payload */ }
             else if(op==0x3b){ // INVALIDATE_STATE: no hardware state pointers.
@@ -312,11 +377,11 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
                 // cache hits revalidate guest contents. Retire queued work
                 // before acknowledging the guest's invalidation barrier.
                 if(count!=1||!sink_)return unsupported();
-                if(!sink_->synchronize()){writeback(false);return {State::blocked,consumed,header};}
+                if(!sink_->synchronize()){return blocked();}
             }
             else if(op==0x48){ // ME_INIT: retain virtual CP configuration.
                 if(count>63||!sink_)return unsupported();
-                if(!sink_->synchronize()){writeback(false);return {State::blocked,consumed,header};}
+                if(!sink_->synchronize()){return blocked();}
                 std::vector<uint32_t> init(count);
                 for(uint32_t i=0;i<count;++i)init[i]=word(i+1);
                 me_init_=std::move(init);
@@ -341,10 +406,14 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
                     n=word(3)&0xfff;
                     if(!register_range(word(2),n,true,first))return unsupported();
                     auto p=mapped(word(1)&0x3fffffffu,n*4,false);
-                    for(uint32_t i=0;i<n;++i)store_register(first+i,memory_.load<uint32_t>(p+i*4));
+                    auto state=register_writes(n,[&](uint32_t i){return first+i;},[&](uint32_t i){return memory_.load<uint32_t>(p+i*4);});
+                    if(state==State::unsupported)return unsupported();
+                    if(state==State::blocked)return blocked();
                 }else{
                     if(!register_range(word(1),n,op==0x2d,first))return unsupported();
-                    for(uint32_t i=0;i<n;++i)store_register(first+i,word(i+2));
+                    auto state=register_writes(n,[&](uint32_t i){return first+i;},[&](uint32_t i){return word(i+2);});
+                    if(state==State::unsupported)return unsupported();
+                    if(state==State::blocked)return blocked();
                 }
             }else if(op==0x27||op==0x2b){
                 if(count<2)return unsupported();
@@ -368,24 +437,32 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
             }else if(op==0x22||op==0x36){
                 if(!accept_draw(op,count)){draw_failed_=true;return unsupported();}
             }else if(op==0x58){ // shader-complete memory event; no fake GPU counter
-                if(count!=3||(word(1)!=2&&word(1)!=3)||!sink_)return unsupported();
+                auto event=word(1)&0x7fffffffu;
+                if(count!=3||(event!=2&&event!=3)||!sink_)return unsupported();
                 uint32_t p=word(2),dst=mapped(p&~3u,4,true);
                 if(!safe_write(dst,4))return unsupported();
-                if(!sink_->synchronize()){writeback(false);return {State::blocked,consumed,header};}
-                memory_.store<uint32_t>(dst,bswap(gpu_swap(word(3),p&3)));
-                store_register(0x21f9,word(1));
+                if(!sink_->synchronize()){return blocked();}
+                const uint32_t data=(word(1)&0x80000000u)?vblank_counter_:word(3);
+                memory_.store<uint32_t>(dst,bswap(gpu_swap(data,p&3)));
+                store_register(0x21f9,event);
             }else if(op==0x54){ // ordered GPU interrupt request
                 if(count!=1||(word(1)&~63u)||!irq_||!sink_)return unsupported();
-                if(!sink_->synchronize()||!irq_(word(1))){writeback(false);return {State::blocked,consumed,header};}
+                if(!sink_->synchronize()||!irq_(word(1))){return blocked();}
+            }else if(op==0x65){ // private ordered display scaler configuration
+                if(count!=6||word(1)!=scaler_signature||!sink_)return unsupported();
+                Scaler next{word(2),word(3),word(4),word(5),word(6)};
+                if(!valid_scaler(next))return unsupported();
+                if(!sink_->synchronize())return blocked();
+                scaler_=next;
             }else if(op==0x64){ // ordered guest frontbuffer presentation (XE_SWAP)
                 if(count!=4||word(1)!=swap_signature||!sink_||!word(2)||(word(2)&4095)||
                    !render::bounded_surface(word(3),word(4)))return unsupported();
-                if(!sink_->synchronize()){writeback(false);return {State::blocked,consumed,header};}
+                if(!sink_->synchronize()){return blocked();}
                 if(!sink_->present(*this,word(2),word(3),word(4)))return unsupported();
                 ++presented_frames_;
             }else if(op==0x26){ // WAIT_FOR_IDLE
                 if(count!=1||word(1)||!sink_)return unsupported();
-                if(!sink_->synchronize()){writeback(false);return {State::blocked,consumed,header};}
+                if(!sink_->synchronize()){return blocked();}
             }else if(op==0x45){ // conditional write
                 if(count!=6)return unsupported();
                 uint32_t info=word(1),p=word(2),ref=word(3),mask=word(4),dst=word(5),v=0;
@@ -398,8 +475,9 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
                         if(!safe_write(a,4))return unsupported();
                         memory_.store<uint32_t>(a,bswap(gpu_swap(word(6),dst&3)));
                     }else{
-                        if(!valid_shadow(dst))return unsupported();
-                        store_register(dst,word(6));
+                        auto state=register_writes(1,[&](uint32_t){return dst;},[&](uint32_t){return word(6);});
+                        if(state==State::unsupported)return unsupported();
+                        if(state==State::blocked)return blocked();
                     }
                 }
             }else if(op==0x21){ // REG_RMW
@@ -408,14 +486,28 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
                 if(!valid_shadow(n)||!read_register(n,v))return unsupported();
                 if((info>>31)&&!read_register(a&0x1fff,a))return unsupported();
                 if((info&(1u<<30))&&!read_register(o&0x1fff,o))return unsupported();
-                store_register(n,(v&a)|o);
+                auto state=register_writes(1,[&](uint32_t){return n;},[&](uint32_t){return (v&a)|o;});
+                if(state==State::unsupported)return unsupported();
+                if(state==State::blocked)return blocked();
             }else if(op==0x3c){ // WAIT_REG_MEM: scheduler yields rather than spinning
                 if(count!=5)return unsupported();
                 uint32_t info=word(1),p=word(2),ref=word(3),mask=word(4),v=0;
                 if(info&~0x17u)return unsupported();
                 if(info&16)v=gpu_swap(bswap(memory_.load<uint32_t>(mapped(p&~3u,4,false))),p&3);
-                else if(!read_register(p,v))return unsupported();
-                if(!compare(info&7,v&mask,ref)){writeback(false);return {State::blocked,consumed,header};}
+                else{
+                    if(p==coher_status){
+                        auto state=cohere();
+                        if(state==State::unsupported)return unsupported();
+                        if(state==State::blocked){
+                            auto result=blocked();read_register(p,v);
+                            wait_status_={header,p,v,ref,mask,info,State::blocked};return result;
+                        }
+                    }
+                    if(!read_register(p,v))return unsupported();
+                }
+                if(!compare(info&7,v&mask,ref)){
+                    auto result=blocked();wait_status_={header,p,v,ref,mask,info,State::blocked};return result;
+                }
             }else if(op==0x3e||op==0x3d){ // REG_TO_MEM / MEM_WRITE
                 uint32_t p=0,n=0,v=0;
                 if(op==0x3e){

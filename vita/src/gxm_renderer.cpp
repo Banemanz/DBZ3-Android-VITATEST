@@ -503,8 +503,8 @@ public:
         present_display(framebuffers[back]);
         front=back;back^=1;
     }
-    void draw(const Frame& f){
-        scene(&f,target,&colors[back],&depth,sync[back],width,height,false,nullptr);flip();
+    void draw(const Frame& f,bool clear=false){
+        scene(&f,target,&colors[back],&depth,sync[back],width,height,clear,nullptr);flip();
     }
     NativeTarget* find(const TargetSpec& spec){
         for(auto& t:targets)if(t->spec==spec)return t.get();
@@ -656,6 +656,7 @@ std::shared_ptr<const Texture> GxmBackend::capture(const TargetSpec& spec){auto&
 bool GxmBackend::present(std::shared_ptr<const Texture> image){
     draw(texture_frame(std::move(image)));return true;
 }
+bool GxmBackend::present_frame(const Frame& frame){ensure().renderer.draw(frame,true);return true;}
 void GxmBackend::present_target(const TargetSpec& spec){auto& b=ensure();if(b.software)present(b.shadow.capture(spec));else b.renderer.present_target(spec); }
 bool GxmBackend::software_mode()const noexcept{return impl_&&impl_->software;}
 size_t GxmBackend::native_resolve_samples()const noexcept{return impl_?impl_->renderer.native_resolve_samples():0;}

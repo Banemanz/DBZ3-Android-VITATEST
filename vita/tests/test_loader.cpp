@@ -1185,6 +1185,51 @@ int main(int argc,char** argv){
         }
     }
     {
+        // Replay the *shape* of the observed blocked 34/67 primary ring.
+        // The indirect command words are synthetic, not captured title data.
+        auto mem=std::make_unique<GuestMemory>(1024*1024);
+        KernelAbi kernel(*mem);XexLayout l{};l.stack_size=8192;l.tls_slots=64;kernel.bootstrap(l);
+        auto call=[&](uint16_t id,KernelArgs args){
+            KernelAbi::Result result{};
+            if(!kernel.invoke(id,args,result))throw std::runtime_error("nested CP fixture");
+            return result.value;
+        };
+        struct OrderedSink final:GpuRing::DrawSink{
+            bool ready=true;
+            bool draw(const GpuRing&,const GpuRing::DrawPacket&)override{return false;}
+            bool complete()const noexcept override{return ready;}
+        } sink;
+        auto v=call(0xba,{0,8192,4,0,0xffffffff,4096}),p=call(0xbe,{v});
+        auto& ring=kernel.gpu();ring.set_draw_sink(&sink);
+        call(0x1c3,{p,6});call(0x1b6,{p+0x1000,6});
+        for(unsigned i=0;i<67;++i)mem->store<uint32_t>(v+4*i,0x80000000u);
+        const uint32_t child[]={
+            0x000101dc,1,p+0x1100,0x00000578,0x12345678,
+            0xc0043c00,0x13,(p+0x1100)|2,0x12345678,0xffffffff,0,
+            0x00020a2f,32,p+0x1100,0x02000000,
+            0xc0043c00,3,0xa31,0,0x80000000,0,
+            0xc0043c00,3,0x1951,1,1,0,
+            0xc0025800,0x80000003,(p+0x1104)|2,0
+        };
+        mem->store<uint32_t>(v+34*4,0xc0013f00u);
+        mem->store<uint32_t>(v+35*4,p+0x800);
+        mem->store<uint32_t>(v+36*4,sizeof(child)/sizeof(child[0]));
+        for(unsigned i=0;i<sizeof(child)/sizeof(child[0]);++i)mem->store<uint32_t>(v+0x800+4*i,child[i]);
+        sink.ready=false;ring.submit(67);
+        check(ring.pump().state==GpuRing::State::blocked&&ring.read_pointer()==34&&ring.write_pointer()==67&&
+            mem->load<uint32_t>(v+0x1000)==34&&mem->load<uint32_t>(v+0x1100)==0,
+            "34/67 parent wait retains indirect command before scratch retirement");
+        sink.ready=true;
+        check(ring.pump().state==GpuRing::State::blocked&&ring.read_pointer()==34&&
+            ring.wait_status().address==0x1951&&mem->load<uint32_t>(v+0x1100)==0x12345678,
+            "nested scratch and coherence complete but parent waits for vblank");
+        ring.set_vblank(true);
+        check(ring.pump().state==GpuRing::State::idle&&ring.read_pointer()==67&&
+            mem->load<uint32_t>(v+0x1000)==67&&mem->load<uint32_t>(v+0x1104)==1,
+            "vblank releases nested wait, counter and parent retire exactly once");
+        ring.set_vblank(false);
+    }
+    {
         using namespace render;
         // Independently exercise the actual kernel VdSwap ABI (including
         // PPC64 stack arguments), BE emission, virtual-to-physical alias
@@ -1214,9 +1259,11 @@ int main(int argc,char** argv){
               "system command buffer tokens written");
         auto wh=32u|(32u<<16);
         check(call(0x1c5,{0,wh,0,wh,wh,1,0,1,0,v+0x1400,8})==8&&
-              mem->load<uint32_t>(v+0x141c)==0x80000000,"identity scaler emits bounded NOP sequence");
-        check(call(0x1c5,{0,wh,0,wh+1,wh,1,0,1,0,v+0x1400,8})==0,
-              "nonidentity hardware scaler unsupported");
+              mem->load<uint32_t>(v+0x1400)==0xc0056500&&
+              mem->load<uint32_t>(v+0x141c)==0x80000000&&!ring.scaler().active(),
+              "scaler emits ordered local command and pads to original word count");
+        check(call(0x1c5,{1,wh,0,wh,wh,1,0,1,0,v+0x1400,8})==0,
+              "out of bounds scaler source rectangle rejected");
         const std::array<uint32_t,6> fetch{2u|(1u<<22)|(1u<<31),(v+0x2000)|6u|(2u<<6),
             31u|(31u<<13),0x688u<<1,0,1u<<9};
         for(unsigned i=0;i<6;++i)mem->store<uint32_t>(v+0x1500+4*i,fetch[i]);
@@ -1274,6 +1321,32 @@ int main(int argc,char** argv){
         c.r3.u64=v;rejects([&]{kernel.dispatch(0x25b,c);},"reject swap with mismatched dimensions");
         check(mem->load<uint32_t>(v)==sentinel&&backend.presents()==2,
               "invalid VdSwap leaves output commands and presentation untouched");
+        // Nonidentity scaler is an actual ordered native scanout transform.
+        const uint32_t source_xy=8|(8u<<16),source_wh=16|(16u<<16);
+        const uint32_t output_xy=120|(80u<<16),output_wh=480|(320u<<16);
+        check(call(0x1c5,{source_xy,source_wh,output_xy,output_wh,wh,1,0,1,0,v+0x1400,8})==8&&
+              !ring.scaler().active(),"nonidentity scaler emits ordered source crop and destination rectangle");
+        auto at=ring.write_pointer();
+        auto push=[&](uint32_t word){mem->store<uint32_t>(v+at*4,word);at=(at+1)%128;};
+        for(unsigned i=0;i<8;++i)push(mem->load<uint32_t>(v+0x1400+4*i));
+        auto swap=ring.swap_commands(fetch,v+0x2000,6,0,32,32);
+        for(auto word:swap)push(word);
+        ring.submit(at);
+        check(ring.pump().state==GpuRing::State::idle&&ring.scaler().active()&&backend.presents()==3&&
+              backend.last_presented()->width==width&&backend.last_presented()->height==height,
+              "scaler and swap retire in command order at native 544p");
+        auto scaled=backend.last_presented();
+        auto pixel=[&](unsigned x,unsigned y){return scaled->rgba[size_t(y)*width+x];};
+        auto center=pixel(360,240);
+        check(pixel(0,0)==0xff000000u&&pixel(700,400)==0xff000000u&&
+              (center&255)>90&&(center&255)<130&&((center>>8)&255)>90&&((center>>8)&255)<130,
+              "scaler crop and destination preserve real guest pixels with black outside");
+        if(argc==2){
+            std::ofstream ppm(std::string(argv[1])+".m30-scaler.ppm",std::ios::binary);
+            ppm<<"P6\n"<<width<<" "<<height<<"\n255\n";
+            for(auto c:scaled->rgba){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}
+            check(bool(ppm),"native scaler reference image");
+        }
         call(0x1dc,{});
         check(!ring.active(),"shutdown removes completed ring transport");
         // Full 544p render -> guest tiled resolve -> ordered swap, with

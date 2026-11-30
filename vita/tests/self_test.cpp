@@ -608,6 +608,86 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
             t.expect("vblank status clears after display IRQ",gm->mm_load<uint32_t>(GpuRing::mmio_base+4*0x1951)==0);
             call(0x1dc,{});
             t.expect("GPU shutdown clears initialization",!gpu.active()&&gpu.micro_engine_config().empty());
+            // GPU scratch writeback and COHER_STATUS_HOST are ordered
+            // register side effects, not inert shadow words.
+            call(0x1c3,{p,6});call(0x1b6,{p+0x400,6});
+            auto type0=[](uint32_t r,uint32_t n){return r|((n-1)<<16);};
+            auto type3=[](uint32_t op,uint32_t n){return 0xc0000000u|((n-1)<<16)|(op<<8);};
+            auto append=[&](std::initializer_list<uint32_t> w){
+                auto at=gpu.write_pointer();
+                for(auto word:w){gm->store<uint32_t>(v+4*at,word);at=(at+1)%128;}
+                gpu.submit(at);
+            };
+            auto reg=[&](uint32_t r){uint32_t value=0;if(!gpu.read_register(r,value))throw std::logic_error("scratch reg");return value;};
+            append({type0(0x1dc,2),0x81,p+0x500,
+                type0(0x578,1),0x12345678,
+                type3(0x3c,5),0x13,(p+0x500)|2,0x12345678,0xffffffff,0});
+            sink.ready=false;
+            t.expect("scratch fence waits for older GPU work before register or RAM mutation",
+                gpu.pump().state==GpuRing::State::blocked&&gpu.read_pointer()==3&&reg(0x578)==0&&
+                gm->load<uint32_t>(v+0x500)==0&&gm->load<uint32_t>(v+0x400)==3);
+            sink.ready=true;
+            t.expect("scratch writeback unblocks dependent WAIT immediately",
+                gpu.pump().state==GpuRing::State::idle&&reg(0x578)==0x12345678&&
+                gm->load<uint32_t>(v+0x500)==0x12345678&&gpu.read_pointer()==11);
+            append({0x40000000u|(0x150u<<11)|0x57fu,0xaabbccdd,0x42,
+                    type3(0x21,3),0x578,0xffff0000,0x99,
+                    type3(0x55,2),0x578,0x13579bdf,
+                    type3(0x45,6),7,0x150,0,0,0x57f,0xabcdef12});
+            t.expect("type 1, RMW, SET_CONSTANT2 and COND_WRITE share scratch writeback semantics",
+                gpu.pump().state==GpuRing::State::idle&&reg(0x578)==0x13579bdf&&reg(0x57f)==0xabcdef12&&
+                gm->load<uint32_t>(v+0x500)==0x13579bdf&&gm->load<uint32_t>(v+0x51c)==0xabcdef12);
+            append({type0(0x1dc,1),0,type0(0x578,1),0x55});
+            t.expect("masked off scratch register never modifies guest RAM",
+                gpu.pump().state==GpuRing::State::idle&&reg(0x578)==0x55&&gm->load<uint32_t>(v+0x500)==0x13579bdf);
+            append({type0(0xa2f,3),0x20,p+0x500,0x03000000,
+                type3(0x3c,5),3,0xa31,0,0x80000000u,0});
+            sink.ready=false;
+            t.expect("cache coherency remains busy until ordered raster work retires",
+                gpu.pump().state==GpuRing::State::blocked&&reg(0xa31)==0x83000000u&&
+                gpu.wait_status().address==0xa31&&gpu.wait_status().mask==0x80000000u);
+            sink.ready=true;
+            t.expect("coherency barrier retires then clears status before comparison",
+                gpu.pump().state==GpuRing::State::idle&&reg(0xa31)==0);
+            append({type3(0x3c,5),0x13,(p+0x504)|2,7,0xff,0});
+            t.expect("blocked memory waits expose actual operand without retiring",
+                gpu.pump().state==GpuRing::State::blocked&&gpu.wait_status().header==type3(0x3c,5)&&
+                gpu.wait_status().value==0&&gpu.wait_status().reference==7);
+            gm->store<uint32_t>(v+0x504,7);
+            t.expect("externally satisfied fence resumes without synthetic success",
+                gpu.pump().state==GpuRing::State::idle&&gpu.wait_status().state==GpuRing::State::idle);
+            gpu.set_vblank(true);gpu.set_vblank(false);gpu.set_vblank(true);gpu.set_vblank(false);
+            append({type3(0x58,3),0x80000002u,(p+0x508)|2,0xdeadbeef});
+            t.expect("EVENT_WRITE_SHD counter writes actual vblank count",
+                gpu.pump().state==GpuRing::State::idle&&gm->load<uint32_t>(v+0x508)==2);
+            // Registered source-1 callback retains the exact CPU mask order;
+            // source-0 vblank gives the wait a real high interrupt level.
+            call(0x1c2,{});
+            std::vector<uint8_t> cpus;bool cpu_state=true,vblank_seen=false;
+            k.thread_runner([](uint32_t n){return n==0x1234;},[&](uint32_t,const std::array<uint32_t,4>& a){
+                const auto& thread=k.thread();
+                cpu_state&=a[1]==0x2345&&gm->load<uint8_t>(thread.kthread+0xbf)==thread.active_cpu&&
+                    gm->load<uint8_t>(thread.pcr+0x10c)==thread.active_cpu&&
+                    gm->load<uint32_t>(thread.pcr+0x110)==(1u<<thread.active_cpu)&&gm->load<uint8_t>(thread.pcr+0x18)==2;
+                if(a[0]==1)cpus.push_back(uint8_t(thread.active_cpu));
+                if(a[0]==0)vblank_seen=true;
+                return 0u;
+            });
+            call(0x1d5,{0x1234,0x2345});
+            append({type3(0x54,1),0x24,type3(0x3c,5),3,0x1951,1,1,0});
+            gpu.pump();
+            auto deadline=GuestScheduler::Clock::now()+std::chrono::milliseconds(200);
+            k.scheduler().wait([&]()->std::optional<uint32_t>{
+                if(cpus.size()==2&&vblank_seen&&!gpu.pending())return 0u;
+                return {};
+            },deadline);
+            t.expect("ordered IRQ CPU masks and vblank wait resolve through real guest callback scheduling",
+                cpus==std::vector<uint8_t>{2,5}&&cpu_state&&vblank_seen&&!gpu.pending());
+            call(0x1d5,{0,0});k.scheduler().yield();
+            // Rejected multi-register packet cannot mutate preceding words.
+            append({type0(0x1dc,2),1,p,type0(0x578,2),1,2});
+            t.expect("scratch destination may not overlap active command ring",
+                gpu.pump().state==GpuRing::State::unsupported&&reg(0x578)==0x55);
         }
         // Reservation and per-thread TLS semantics needed by actual imports.
         auto vm_mem=std::make_unique<GuestMemory>(4*p);

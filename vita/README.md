@@ -1240,3 +1240,66 @@ tooling 11/11 and math/native backing regression checks from the initial
 M29 pass. Final ARMv7 hard-float link with 45 owner-local AOT objects and
 17 fail-closed runtime imports, VPK verified. Original ISO installation
 and verification unchanged.
+
+### M30: command completion / display initialization
+
+M29 advanced beyond the EDRAM rebind. The next emulator trace reached
+the scaler import and held the parent ring at RPTR=34, WPTR=67 with zero
+presents, despite guest threads and audio continuing to execute. These
+numbers are dword ring pointers (not frame or individual packet counts).
+The trace did not identify the blocked packet, so M30 addresses the
+documented synchronization contracts rather than inventing a fence value.
+
+* SCRATCH_UMSK / SCRATCH_ADDR and SCRATCH_REG0..7 now implement ordered
+  big-endian guest-memory writeback across Type 0, Type 1, SET_CONSTANT2,
+  REG_RMW and COND_WRITE. The entire packet's destinations are validated
+  before a mutation, and an enabled write cannot publish before older
+  backend work retires. Ring, indirect-list and RPTR overlap remain
+  rejected. Disabled lanes remain ordinary register writes.
+* COHER_STATUS_HOST writes assert busy; WAIT_REG_MEM retires the actual
+  queued work and then clears the status before comparing it. The texture
+  cache already validates guest contents on reuse. Blocked/incomplete
+  commands publish only the previously consumed primary read pointer.
+* EVENT_WRITE_SHD bit 31 writes the virtual 60 Hz vblank count rather
+  than the literal packet operand. Vblank status is high during the
+  real serialized guest IRQ, with an explicit CP pump in that interval
+  so a display wait cannot miss a short callback.
+* PM4_INTERRUPT queues the actual CPU mask bits in ascending order.
+  Guest KTHREAD+0xBF, PCR+0x10C and PCR processor mask reflect the
+  interrupt CPU (vblank CPU 2); ordinary KeSetAffinityThread also
+  updates that guest-visible state.
+* VdInitializeScalerCommandBuffer emits an ordered, signature-checked
+  local SCAL packet in the original reserved buffer and preserves the
+  remaining NOP padding. It accepts validated nonidentity geometry
+  instead of returning zero for every scaled/cropped display.
+  When the subsequent VdSwap executes, source crop and output
+  rectangle are mapped into a 960x544 textured quad, with a clear
+  outside the destination and linear filtering. The Vita path uses
+  GXM, not CPU frame resizing. Advanced hardware filter coefficients
+  are not emulated.
+* In the heartbeat, a nonretiring packet now includes the actual wait
+  header, address, observed value, ref, mask and info where relevant.
+  No busy-waiting or fabricated success for an unresolved memory fence.
+
+Reference contracts: pinned ReXGlue command_processor.cpp
+(WriteRegister, MakeCoherent, WAIT_REG_MEM, EVENT_WRITE_SHD), graphics
+system DispatchInterruptCallback/MarkVblank, X_KTHREAD/X_KPRCB layout
+and xboxkrnl_video.cpp scaler ABI. The scaler local opcode is an
+explicit host extension, like the existing XE_SWAP, not a Xenos
+hardware command. Unknown packets, invalid geometry and unsupported
+resource formats remain fail closed.
+
+Validation: runtime 292/292; loader/graphics 374/374; 11 tooling tests;
+124,584 ARM math cases and native backing shim. Tests include a truly
+blocked scratch fence, multiple register packet forms, masked scratch
+write, coherence dirty/clean transitions, unsatisfied external memory
+wait, IRQ mask ordering, vblank wait, and independent cropped 544p
+presentation. The private host startup replay without the original
+disc reaches an unmapped indirect target before the reported stall;
+that is not a complete end-to-end game boot or evidence of actual
+gameplay. Native programmable shader lowering remains outstanding.
+
+The final nested-ring test verifies parent cursor 34/67 through the
+scratch/coherency/vblank sequence and exactly once retirement to 67.
+Final ARMv7 hard-float AOT link (45 owner-local objects, 17 explicit
+fail-closed imports) and VPK archive validated. Media gate unchanged.

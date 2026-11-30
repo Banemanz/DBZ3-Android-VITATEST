@@ -1562,3 +1562,44 @@ imports). Private VPK VitaRecomp-M29-Local-AOT.vpk, 5409809 bytes,
 SHA256 ae674c50b5f1d5ccc96f1384ab8b21c18da7e4fc70b65ee69e92cf45f91887f7.
 Install over VRTP00001 and keep verified media. Source-only Git changes;
 do not include local AOT binaries, title assets or private guest dumps.
+
+## M30 — GPU completion / virtual display scaler
+
+M29 trace no longer rejects the aliased EDRAM draw. It progresses through
+VdInitializeScalerCommandBuffer; parent ring read/write dword pointers
+34/67 indefinitely, zero presentation, live guest checkpoint/import
+activity and stable 261689344 bytes backed. The exact blocked packet
+was not logged (RPTR may point to a nested indirect list). Do not treat
+34/67 as draw count or prove a specific wait without new evidence.
+
+M30 implements GPU scratch UMSK/ADDR/register side effects, validates
+all packet writes before mutation and retires backend before publishing
+enabled writeback, COHER_STATUS_HOST busy/ordered completion, real
+vblank counter timestamp EVENT_WRITE_SHD, and active CP pumping during
+vblank. IRQ mask CPU identities are preserved with KTHREAD/PCR updates
+and KeSetAffinityThread consistency. The VdInitializeScalerCommandBuffer
+ABI emits a signature-checked local 0x65 SCAL packet plus NOP padding;
+valid nonidentity crop/scale no longer returns zero. Ordered VdSwap
+presents via a transformed native GXM textured quad on 960x544, with
+black outside, linear filtering, not Xbox custom filter kernels.
+Heartbeat reports exact CP wait operands without touching live RAM from
+the watchdog thread. No fake completion or media bypass.
+
+See vita/README.md M30 for the source-reference comparison and limits.
+Validation host runtime 292/292, loader 374/374, tooling 11/11,
+ARM math 124584 cases and native backing shim. Host screenshot
+out/vita/m30-host/host-import-screen.ppm.m30-scaler.ppm shows real
+independent guest pixel crop/scale, not gameplay. Private local startup
+attempt (out/vita/m30-private/boot.log) has only a synthetic directory
+fixture, no ISO assets; stops at an unmapped indirect function before
+the emulator stall. Do not commit local owner code, binaries, dumps.
+
+Final regression also uses the exact 34/67 parent pointer shape with
+independently authored nested commands: read pointer stays 34 through
+blocked scratch then vblank, publishes correct counter and retires to
+67 once. Host loader retest out/vita/m30-loader-retest.log.
+Final ARMv7 hard-float build out/vita/m30-release: 45 local AOT objects,
+17 fail-closed imports, VPK archive verified. M30 private build
+VitaRecomp-M30-Local-AOT.vpk, 5421231 bytes, SHA256
+b60aad803ec7d0f527076da7c2554e931927474db02ec597eff79b7903acc5fd.
+Install over VRTP00001 and preserve the existing verified media.

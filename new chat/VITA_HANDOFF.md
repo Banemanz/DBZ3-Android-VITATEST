@@ -1983,3 +1983,14 @@ with the previous SDK/45 object set, `VITA_HOT_OPT=2`,
 `out/vita/m39-recovered-host`. Install over VRTP00001 without deleting
 the verified data directory. Never distribute title-derived content on
 the public source PR.
+
+M39 final recovery verification: new Linux O2 full suite passed 291/291
+runtime, 503/503 loader/graphics, 11 Python tooling tests, 124584 ARM math,
+and native backing shim. The new synthetic measurements were
+106618→20804 us triple composite and 269813→6838 us uniform nine-tap.
+The ARM rebuild linked 45 unchanged private AOT objects and 17 explicit
+fail-closed imports and verified ELF32 ARM hard-float plus VPK ZIP integrity.
+Private package `VitaRecomp-M39-Local-AOT.vpk`, 5,508,415 bytes, SHA-256
+`044af5d9f03d2c27cedb0dbdabdbd60997a8dbd0125dfe6b40dffcaac238af5d`.
+Synthetic reference `VitaRecomp-M39-Reference.png`, not gameplay.
+M39 source-only PR update: ba004d34f6f5d6328c835dc08d7329a3dfc05071.

@@ -14,4 +14,7 @@ namespace vita_recomp {
 // using the validated XEX thunk addresses. Missing ordinals return nullptr.
 Execution<PPCContext>::Function kernel_export(uint16_t ordinal) noexcept;
 Execution<PPCContext>::Function xam_export(uint16_t ordinal) noexcept;
+// Setup-only. Register the implemented kernel/XAM wrappers at reserved guest
+// call-token addresses; no invented variable exports.
+void install_runtime_exports(Execution<PPCContext>&,KernelAbi&);
 }

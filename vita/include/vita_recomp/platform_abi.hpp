@@ -17,6 +17,7 @@ public:
     void language(uint32_t id){if(id<1||id>12)throw std::invalid_argument("unsupported language");language_=id;}
     bool invoke(uint16_t ordinal,const KernelArgs&,KernelObjects::Result&);
     void video_mode(uint32_t guest);
+    uint32_t xconfig(const KernelArgs&);
 private:
     GuestMemory& memory_;
     Provider provider_=nullptr;void* user_=nullptr;

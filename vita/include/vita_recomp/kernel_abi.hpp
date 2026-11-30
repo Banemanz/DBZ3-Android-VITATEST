@@ -5,6 +5,7 @@
 #include "platform_abi.hpp"
 #include "kernel_module.hpp"
 #include "kernel_rtl.hpp"
+#include "kernel_format.hpp"
 #include "kernel_deferred.hpp"
 #include "audio_transport.hpp"
 #include "xex_layout.hpp"
@@ -18,13 +19,24 @@ namespace vita_recomp {
 class KernelAbi {
 public:
     struct Thread { GuestStack stack{}; uint32_t pcr=0,kthread=0,tls=0,dynamic_tls=0,slots=0,state_size=0,id=0; };
-    explicit KernelAbi(GuestMemory& memory):memory_(memory),arena_(memory,0x10000000,0x60000000),physical_(memory),objects_(memory),pool_(memory),platform_(memory),module_(memory),rtl_(memory,pool_),deferred_(memory){}
+    explicit KernelAbi(GuestMemory& memory):memory_(memory),arena_(memory,0x10000000,0x60000000),physical_(memory),objects_(memory),pool_(memory),platform_(memory),module_(memory),rtl_(memory,pool_),format_(memory),deferred_(memory){}
     ~KernelAbi(){scheduler_.stop();}
     Thread bootstrap(const XexLayout& layout,uint32_t stack_base=0x70000000,
                      uint32_t state_base=0x6f000000);
     KernelModule& module() noexcept { return module_; }
     void load_module(const XexLayout& layout,const std::string& name){
         module_.load(layout,name);objects_.object_types(module_.thread_type(),module_.event_type(),module_.semaphore_type());
+    }
+    void register_linked_module(KernelModule::LinkedImage im){
+        if(!lookup_)throw std::logic_error("linked image requires attached execution");
+        for(auto& e:im.exports)if(!lookup_(e.address))throw std::invalid_argument("linked export has no callable mapping");
+        if(im.entry&&!lookup_(im.entry))throw std::invalid_argument("linked entry has no callable mapping");
+        module_.register_linked(std::move(im));
+    }
+    void register_main_exports(std::vector<KernelModule::Export> exports){
+        if(!lookup_)throw std::logic_error("main exports require attached execution");
+        for(auto& e:exports)if(!lookup_(e.address))throw std::invalid_argument("main export has no callable mapping");
+        module_.main_exports(std::move(exports));
     }
     PlatformAbi& platform() noexcept { return platform_; }
     KernelObjects& objects() noexcept { return objects_; }
@@ -69,6 +81,11 @@ public:
         return true;
     }
     template<class C> bool dispatch(uint16_t ordinal,C& c) {
+        if(KernelFormat::supports(ordinal)){
+            uint32_t value=format_.invoke(ordinal,{c.r3.u64,c.r4.u64,c.r5.u64,c.r6.u64,c.r7.u64,c.r8.u64,c.r9.u64,c.r10.u64},uint32_t(c.r1.u64));
+            c.r3.u64=uint64_t(int64_t(int32_t(value)));
+            return true;
+        }
         Result r;
         KernelArgs args{uint32_t(c.r3.u64),uint32_t(c.r4.u64),uint32_t(c.r5.u64),
                         uint32_t(c.r6.u64),uint32_t(c.r7.u64),uint32_t(c.r8.u64),
@@ -104,6 +121,7 @@ private:
     PlatformAbi platform_;
     KernelModule module_;
     KernelRtl rtl_;
+    KernelFormat format_;
     KernelDeferred deferred_;
     AudioTransport audio_;
     bool dpc_worker_=false;

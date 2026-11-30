@@ -142,8 +142,29 @@ int main(int argc,char** argv){
         auto out=thread.stack.base;KernelAbi::Result result;
         check(kernel.invoke(0x110,{0xfffffffe,kernel.module().thread_type(),out},result)&&result.value==0&&gm.load<uint32_t>(out)==thread.kthread,"typed reference current thread");
         check(kernel.invoke(0x110,{0xfffffffe,kernel.module().event_type(),out},result)&&result.value==0xc0000024,"typed object mismatch");
+        check(kernel.invoke(0x10f,{thread.kthread},result)&&!result.writes_r3,"reference managed object by pointer");
         check(kernel.invoke(0x105,{thread.kthread},result)&&result.value==0,"balanced object dereference");
+        check(kernel.invoke(0x105,{thread.kthread},result)&&result.value==0,"pointer reference retains second ownership");
         rejects([&]{kernel.invoke(0x105,{thread.kthread},result);},"reject unbalanced dereference");
+        rejects([&]{kernel.invoke(0x10f,{out},result);},"reject reference to unregistered guest address");
+        // Generic independent linked module record lifecycle without a SDK context.
+        kernel.thread_runner([](uint32_t a){return a==0x83001000;},[](uint32_t,const std::array<uint32_t,4>&){return 0;});
+        kernel.register_linked_module({"fixture.dll",0x83000000,0x2000,0x83001000,0x10000000,false,{{1,"Entry",0x83001000}}});
+        auto name=out+64;gm.write(name,"FIXTURE.DLL",12);
+        check(!kernel.module().module_handle(name),"inactive prelinked module has no handle");
+        check(kernel.invoke(0x199,{name,0,0x10000000,out},result)&&result.value==0&&gm.load<uint32_t>(out),"load explicitly linked module");
+        auto dll=gm.load<uint32_t>(out);
+        check(gm.load<uint32_t>(dll+0x1c)==0x83000000&&gm.load<uint32_t>(dll+0x3c)==0x83001000&&gm.load<uint16_t>(dll+0x40)==1,"linked module loader record");
+        check(kernel.invoke(0x197,{dll,1,out},result)&&result.value==0&&gm.load<uint32_t>(out)==0x83001000,"linked export ordinal resolves mapped address");
+        gm.write(name,"Entry",6);
+        check(kernel.invoke(0x197,{dll,name,out},result)&&result.value==0&&gm.load<uint32_t>(out)==0x83001000,"linked export case-sensitive name");
+        gm.write(name,"entry",6);
+        check(kernel.invoke(0x197,{dll,name,out},result)&&result.value==0xc0000263&&!gm.load<uint32_t>(out),"missing export is an explicit error");
+        check(kernel.invoke(0x1a1,{dll},result)&&result.value==0,"unload linked module reference");
+        check(kernel.invoke(0x197,{dll,1,out},result)&&result.value==0xc0000008&&!gm.load<uint32_t>(out),"stale module handle refuses lookup");
+        gm.write(name,"UNREGISTERED.XEX",17);
+        check(kernel.invoke(0x199,{name,0,0,out},result)&&result.value==0xc000000f&&!gm.load<uint32_t>(out),"unregistered image fails closed");
+
     }
     // Import pairing and all-or-nothing variable relocation, including
     // read-only slots in the mapped image.

@@ -383,6 +383,63 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
                 return uint32_t(kc.r3.u64);
             };
             t.expect("unknown import does not mutate PPC context",!kernel.dispatch(0xffff,kc)&&kc.r13.u64==th.pcr);
+            {
+                const uint32_t fmt=scratch+0x800,output=scratch+0xa00,vaargs=scratch+0xb00,txt=scratch+0xc00;
+                auto write_ascii=[&](uint32_t p,const char* text){km->write(p,text,std::strlen(text)+1);};
+                auto write_wide=[&](uint32_t p,const std::u16string& text){
+                    for(size_t i=0;i<=text.size();++i)km->store<uint16_t>(p+uint32_t(i*2),i<text.size()?uint16_t(text[i]):0);
+                };
+                auto wide_equals=[&](uint32_t p,const std::u16string& v){
+                    for(size_t i=0;i<=v.size();++i)if(km->load<uint16_t>(p+uint32_t(i*2))!=(i<v.size()?uint16_t(v[i]):0))return false;
+                    return true;
+                };
+                auto run=[&](uint16_t id,std::array<uint64_t,8> r){
+                    kc.r3.u64=r[0];kc.r4.u64=r[1];kc.r5.u64=r[2];kc.r6.u64=r[3];
+                    kc.r7.u64=r[4];kc.r8.u64=r[5];kc.r9.u64=r[6];kc.r10.u64=r[7];
+                    if(!kernel.dispatch(id,kc))throw std::logic_error("format import missing");
+                    return kc.r3.u64;
+                };
+                write_ascii(fmt,"%s %08X %I64d %.2f %%");
+                write_ascii(txt,"guest");
+                uint64_t d;double val=1.25;std::memcpy(&d,&val,8);
+                const std::string expected="guest 000000AF -4294967297 1.25 %";
+                t.expect("guest printf type-safe integer, float and string formatting",
+                    run(0x13b,{output,fmt,txt,0xaf,uint64_t(-4294967297ll),d})==expected.size()&&
+                    km->read_string(output,expected.size()+1)==expected+std::string(1,'\0'));
+                write_ascii(fmt,"%d %d %d %d %d %d %I64X %d");
+                auto old_sp=kc.r1.u64;kc.r1.u64=th.stack.sp-0x100;
+                km->store<uint64_t>(uint32_t(kc.r1.u64)+0x50,0x123456789abcdef0ull);
+                km->store<uint64_t>(uint32_t(kc.r1.u64)+0x58,8);
+                const std::string slots="1 2 3 4 5 6 123456789ABCDEF0 8";
+                t.expect("PPC64 variadic stack slots preserve both halves",run(0x13b,{output,fmt,1,2,3,4,5,6})==slots.size()&&
+                    km->read_string(output,slots.size())==slots);
+                kc.r1.u64=old_sp;
+                write_ascii(fmt,"%*.*s:%hhd:%hu:%p");
+                km->store<uint64_t>(vaargs,uint64_t(-6ll));km->store<uint64_t>(vaargs+8,3);km->store<uint64_t>(vaargs+16,txt);
+                km->store<uint64_t>(vaargs+24,255);km->store<uint64_t>(vaargs+32,65535);km->store<uint64_t>(vaargs+40,0x123);
+                const std::string vs="gue   :-1:65535:00000123";
+                t.expect("va_list BE slots, dynamic width/precision and guest pointer width",run(0x14e,{output,fmt,vaargs})==vs.size()&&km->read_string(output,vs.size())==vs);
+                write_ascii(fmt,"abcdef");
+                km->store<uint8_t>(output+4,0xa5);
+                t.expect("bounded snprintf truncates without overwriting sentinel",run(0x13a,{output,4,fmt})==UINT64_MAX&&km->read_string(output,4)=="abcd"&&km->load<uint8_t>(output+4)==0xa5);
+                t.expect("vsnprintf returns required count on truncation",run(0x14d,{output,4,fmt,vaargs})==6&&km->read_string(output,4)=="abcd"&&km->load<uint8_t>(output+4)==0xa5);
+                t.expect("exact-width snprintf result is not NUL-terminated",run(0x13a,{output,6,fmt})==6&&km->read_string(output,6)=="abcdef");
+                t.expect("bounded successful snprintf is terminated",run(0x13a,{output,7,fmt})==6&&km->load<uint8_t>(output+6)==0);
+                write_wide(fmt,u"%s %S %04x");
+                write_wide(txt,u"\u03a9");
+                const uint32_t narrow=txt+32;write_ascii(narrow,"ok");
+                km->store<uint64_t>(vaargs,txt);km->store<uint64_t>(vaargs+8,narrow);km->store<uint64_t>(vaargs+16,42);
+                const std::u16string w=u"\u03a9 ok 002a";
+                t.expect("UTF16 wide format and mixed-width strings",run(0x151,{output,fmt,vaargs})==w.size()&&wide_equals(output,w));
+                t.expect("wide count uses UTF16 units",run(0x14f,{fmt,vaargs})==w.size());
+                write_ascii(fmt,"%n");
+                km->store<uint32_t>(txt,0xdeadbeef);
+                t.expect("printf rejects unsupported percent-n without arbitrary write",run(0x13b,{output,fmt,txt})==UINT64_MAX&&km->load<uint32_t>(txt)==0xdeadbeef&&km->load<uint8_t>(output)==0);
+                write_ascii(fmt,"%999999999s");
+                t.expect("format rejects excessive field width",run(0x13b,{output,fmt,txt})==UINT64_MAX);
+                write_ascii(fmt,"%I64d");
+                t.expect("signed minimum full precision",run(0x13b,{output,fmt,0x8000000000000000ull})==20&&km->read_string(output,20)=="-9223372036854775808");
+            }
             t.expect("guest TLS allocate and set",call(0x152)==0&&call(0x155,0,0x12345678)==1&&
                 km->load<uint32_t>(th.dynamic_tls)==0x12345678&&call(0x154,0)==0x12345678);
             t.expect("guest TLS free and reuse",call(0x153,0)==1&&call(0x152)==0&&call(0x154,0)==0&&call(0x155,64,1)==0);
@@ -500,6 +557,20 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
             t.expect("XAM pool allocation",kernel.invoke_xam(0x1ea,{0,128,scratch+936},xr)&&xr.value==0&&km->load<uint32_t>(scratch+936)!=0);
             t.expect("XAM pool release",kernel.invoke_xam(0x1ec,{km->load<uint32_t>(scratch+936)},xr)&&xr.value==0);
             t.expect("native 544p mode ABI",xam(0x3d1,{input})&&km->load<uint32_t>(input)==960&&km->load<uint32_t>(input+4)==544&&km->load<uint32_t>(input+20)==0x42700000);
+            const auto cfg=scratch+0xd00;
+            kernel.platform().language(2);
+            t.expect("XConfig uses same language as XAM",arg(0x10,{3,9,cfg,4,cfg+4})==0&&
+                km->load<uint32_t>(cfg)==2&&km->load<uint16_t>(cfg+4)==4&&kernel.invoke_xam(0x3cd,{},xr)&&xr.value==2);
+            t.expect("XConfig size-only and insufficient-buffer contracts",arg(0x10,{3,0xb,0,0,cfg+4})==0&&
+                km->load<uint16_t>(cfg+4)==4&&arg(0x10,{3,0xb,cfg,2,cfg+4})==0xc0000023&&km->load<uint32_t>(cfg)==2);
+            t.expect("XConfig rejects unsupported categories and settings",arg(0x10,{1,0,cfg,4,cfg+4})==0xc00000ef&&
+                arg(0x10,{3,0x19,cfg,4,cfg+4})==0xc00000f0);
+            t.expect("virtual AV profile consistent with native stereo and NTSC-U",arg(0x10,{3,0xb,cfg,4,cfg+4})==0&&
+                km->load<uint32_t>(cfg)==0x00010001&&kernel.invoke_xam(0x3cb,{},xr)&&xr.value==6&&
+                kernel.invoke_xam(0x3cc,{},xr)&&xr.value==0xff);
+            t.expect("Unicode uppercase BMP Latin Greek Cyrillic and preserved surrogate",arg(0x149,{0xe9})==0xc9&&
+                arg(0x149,{0x3c9})==0x3a9&&arg(0x149,{0x44f})==0x42f&&arg(0x149,{0xd800})==0xd800&&arg(0x149,{0xdf})==0xdf);
+
 
         }
         TlsSlots tls;

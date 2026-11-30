@@ -466,6 +466,14 @@ bool KernelObjects::invoke(uint16_t id,const KernelArgs& a,Result& r){
             ref.first=o;++ref.second;
             if(a[2])memory_.store<uint32_t>(a[2],o->guest);
             break;}
+        case 0x10f:{
+            // Only managed guest object pointers can retain ownership.
+            // Never create an object from an arbitrary guest structure.
+            auto i=guest_objects_.find(a[0]);auto o=i==guest_objects_.end()?Ptr{}:i->second.lock();
+            if(!o)throw std::runtime_error("invalid managed object reference");
+            auto& ref=references_[a[0]];
+            if(ref.second==UINT32_MAX)throw std::runtime_error("object reference overflow");
+            ref.first=o;++ref.second;r.writes_r3=false;break;}
         case 0x105:{
             auto i=references_.find(a[0]);if(i==references_.end())throw std::runtime_error("unbalanced object dereference");
             if(!--i->second.second)references_.erase(i);

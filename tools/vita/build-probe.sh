@@ -43,7 +43,7 @@ if [[ -n "${VITA_GXM_SHADERS:-}" ]]; then
 fi
 "$BIN/arm-vita-eabi-g++" "${FLAGS[@]}" -O2 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
   -pthread -ffp-contract=off -Wall -Wextra -Werror -I vita/include -I vita/tests \
-  vita/src/guest_memory.cpp vita/src/kernel_memory.cpp vita/src/guest_scheduler.cpp vita/src/kernel_deferred.cpp vita/src/audio_transport.cpp vita/src/kernel_abi.cpp vita/src/kernel_objects.cpp vita/src/save_file.cpp vita/src/kernel_pool.cpp vita/src/platform_abi.cpp vita/src/kernel_module.cpp vita/src/kernel_rtl.cpp vita/src/disc_io.cpp vita/src/image_loader.cpp vita/src/xex_layout.cpp vita/src/data_check.cpp vita/src/media_install.cpp vita/src/screen.cpp vita/tests/self_test.cpp "${EXTRA_SOURCES[@]}" vita/src/vita_main.cpp \
+  vita/src/guest_memory.cpp vita/src/kernel_memory.cpp vita/src/guest_scheduler.cpp vita/src/kernel_deferred.cpp vita/src/audio_transport.cpp vita/src/kernel_abi.cpp vita/src/kernel_objects.cpp vita/src/save_file.cpp vita/src/kernel_pool.cpp vita/src/platform_abi.cpp vita/src/kernel_module.cpp vita/src/kernel_rtl.cpp vita/src/kernel_format.cpp vita/src/disc_io.cpp vita/src/image_loader.cpp vita/src/xex_layout.cpp vita/src/data_check.cpp vita/src/media_install.cpp vita/src/screen.cpp vita/tests/self_test.cpp "${EXTRA_SOURCES[@]}" vita/src/vita_main.cpp \
   -Wl,-Map,"$OUT/armv7-probe.map" -o "$OUT/armv7-probe.elf" \
   -lSceAudio_stub -lSceDisplay_stub -lSceCtrl_stub -lSceSysmem_stub -lSceIofilemgr_stub -lSceProcessmgr_stub -lSceKernelThreadMgr_stub "${EXTRA_LIBS[@]}"
 "$BIN/arm-vita-eabi-readelf" -h "$OUT/armv7-probe.elf" | tee "$OUT/armv7-probe-elf.txt"

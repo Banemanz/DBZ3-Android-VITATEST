@@ -35,3 +35,33 @@ vita_recomp::Execution<PPCContext>::Function vita_recomp::xam_export(uint16_t or
         default:return nullptr;
     }
 }
+
+void vita_recomp::install_runtime_exports(Execution<PPCContext>& exec,KernelAbi& kernel){
+    using Exec=Execution<PPCContext>;
+    constexpr uint32_t krnl=0x6c800000,xam=0x6c801000,page=GuestMemory::page_size;
+    if(exec.kernel!=&kernel)throw std::logic_error("attach before runtime exports");
+    std::vector<Exec::Mapping> mapping;
+    KernelModule::LinkedImage k{"xboxkrnl.exe",krnl,page,0,kernel.module().abi_version(),true,{}};
+    KernelModule::LinkedImage x{"xam.xex",xam,page,0,kernel.module().import_version("xam.xex"),true,{}};
+    auto add=[&](KernelModule::LinkedImage& im,uint16_t ordinal,const char* name,Exec::Function f){
+        if(uint32_t(ordinal)*4>=page||!f)throw std::logic_error("invalid runtime export");
+        auto a=im.base+uint32_t(ordinal)*4;
+        mapping.push_back({a,f});im.exports.push_back({ordinal,name,a});
+    };
+#define VITA_KERNEL_IMPORT(id,name) add(k,id,#name,__imp__##name);
+#include "vita_recomp/kernel_imports.def"
+#undef VITA_KERNEL_IMPORT
+#define VITA_XAM_IMPORT(id,name) add(x,id,#name,__imp__##name);
+#include "vita_recomp/xam_imports.def"
+#undef VITA_XAM_IMPORT
+    // Call tokens occupy dedicated read-only memory. They are resolved by
+    // the typed dispatch table, not executable ARM code in guest RAM.
+    if(!exec.memory.commit(krnl,page*2,false))throw std::runtime_error("runtime export memory budget");
+    if(!exec.extend(mapping.data(),mapping.size())){
+        exec.memory.unmap(krnl,page*2);throw std::runtime_error("runtime export address collision");
+    }
+    // Fatal setup error if either registration fails; no partial runtime may
+    // be launched. Retain the main and previously registered host mapping.
+    kernel.register_linked_module(std::move(k));
+    kernel.register_linked_module(std::move(x));
+}

@@ -41,6 +41,15 @@ public:
         functions_.swap(candidate);
         return true;
     }
+    // Add setup-time runtime exports without replacing previously installed
+    // compiled mappings. install validates the whole candidate transaction.
+    bool extend(const Mapping* entries,size_t count){
+        if(!count)return true;
+        if(!entries)return false;
+        auto candidate=functions_;
+        candidate.insert(candidate.end(),entries,entries+count);
+        return install(candidate.data(),candidate.size());
+    }
     Function lookup(uint32_t a) const noexcept {
         auto it = std::lower_bound(functions_.begin(), functions_.end(), a,
                            [](const Mapping& m, uint32_t v){return m.guest < v;});

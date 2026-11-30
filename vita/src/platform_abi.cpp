@@ -17,6 +17,35 @@ void PlatformAbi::offline_profile(uint64_t id,const std::string& name){
     for(unsigned char c:name)if(c<32||c>126)throw std::invalid_argument("unsupported offline profile name");
     offline_id_=id;offline_name_=name;
 }
+uint32_t PlatformAbi::xconfig(const KernelArgs& a){
+    // Explicit virtual device profile; no licensing, parental-control or
+    // network capability is asserted. Unknown settings retain real errors.
+    constexpr uint32_t invalid1=0xc00000ef,invalid2=0xc00000f0,invalid3=0xc00000f1,small=0xc0000023;
+    uint32_t value=0,status=0;
+    const auto category=uint16_t(a[0]),setting=uint16_t(a[1]),capacity=uint16_t(a[3]);
+    if(category==2){
+        if(setting==2)value=0x00001000; // NTSC USA/Canada AV region
+        else status=invalid2;
+    }else if(category==3){
+        switch(setting){
+            case 1:value=0;break; // virtual UTC clock bias
+            case 9:value=language_;break;
+            case 0xa:value=0x00040000;break; // widescreen
+            case 0xb:value=0x00010001;break; // stereo audio
+            default:status=invalid2;break;
+        }
+    }else status=invalid1;
+    if(!status){
+        if(!a[2]&&capacity)status=invalid3;
+        else if(a[2]&&capacity<4)status=small;
+    }
+    if(a[4])memory_.raw_write(a[4],2,2);
+    if(!status&&a[2])memory_.raw_write(a[2],4,4);
+    if(!status&&a[2])memory_.store<uint32_t>(a[2],value);
+    // SDK reports the required byte count only on successful queries.
+    if(a[4])memory_.store<uint16_t>(a[4],status?0:4);
+    return status;
+}
 bool PlatformAbi::supports(uint16_t id) noexcept{
     switch(id){
 #define VITA_XAM_IMPORT(ordinal,name) case ordinal:return true;
@@ -47,6 +76,8 @@ bool PlatformAbi::invoke(uint16_t id,const KernelArgs& a,KernelObjects::Result& 
         }
         r.value=active?0:0x80070525;return true;
     }
+    if(id==0x3cb){r.value=6;return true;} // virtual VGA display profile, not a physical jack
+    if(id==0x3cc){r.value=0x000000ff;return true;} // NTSC-U, not region-free
     if(id==0x3cd){r.value=language_;return true;}
     if(id==0x3d1){video_mode(a[0]);r.writes_r3=false;return true;}
     if(id!=0x190&&id!=0x191&&id!=0x192)return false;

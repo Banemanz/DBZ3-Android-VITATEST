@@ -4,7 +4,7 @@ This target is independent of the Android build. It is an early native media ins
 recompilation on a 32-bit ARMv7 host, not a playable game. The VPK
 contains no game binary, generated game code, game-derived shaders or assets.
 
-## Status (M1–M7)
+## Status (M1–M8)
 
 - Sparse 32-bit guest address space with a 4 KiB-page two-level table; handles
   endian scalar loads/stores, unaligned accesses, non-contiguous page crossings
@@ -118,6 +118,32 @@ contains no game binary, generated game code, game-derived shaders or assets.
   per client, actual backpressure and stale-handle rejection. Vita output
   uses SceAudioOut, with a paced native thread; Linux fixture opts into
   a deterministic manual sink. No XMA decode or complete XAudio mixer stack.
+- M8 adds an explicit prelinked module registry: real guest loader records,
+  case-insensitive module names, reference counts, version checks, resident
+  system libraries, unload/reload with non-reused handles. Procedure lookup
+  is case-sensitive by name or numeric ordinal and validates that a callable
+  dispatch mapping actually exists. The SDK-context setup helper
+  `install_runtime_exports` adds kernel/XAM wrapper call tokens in reserved
+  read-only guest pages (0x6c800000 and 0x6c801000). It preserves existing
+  mappings. No arbitrary XEX loading/code generation, dynamic DllMain,
+  dependency resolution or unloading of native machine code; prelinked
+  code remains resident. Unknown modules and procedures return errors.
+- Bounded printf-family implementation with full PPC64 GPR argument width,
+  8-byte BE va_list records and stack slots (ninth slot SP+0x50, its
+  right-justified low word SP+0x54). Supports signed/unsigned integer,
+  hex/octal, 32-bit guest pointers, floating-point, width/precision, mixed
+  narrow/wide strings and UTF-16 output. Each host numeric conversion uses
+  a sanitized typed format, not arbitrary guest variadic parameters.
+  Legacy _snprintf truncation and _vsnprintf required-count behavior follow
+  pinned SDK; no %n, positional directives, locale-specific conversions
+  or unbounded output. Caps: 4096 format units, 8192 field, 65536 output
+  units, 256 arguments. DbgPrint writes bounded text to stderr.
+- Small consistent virtual settings profile (NTSC-U, VGA-like non-PAL
+  display, current language, UTC clock bias, widescreen and stereo);
+  unsupported settings fail rather than claiming network or security
+  capabilities. Managed pointer references retain actual dispatcher
+  ownership. Unicode uppercase table uses Unicode 15.0 singleton BMP
+  mappings, not an exact Windows/Xbox NLS table.
 - Synthetic host tests and cross-compiled, independently installable VPK.
   Interim builds are not game builds and have no game-derived AOT code.
 
@@ -289,8 +315,10 @@ also identifies 12 guest variable imports requiring memory patching.
   Cooperative waits, user APC delivery, bounded save writes, XAM input and
   GXM native drawing are implemented. M7 adds bounded function-entry
   scheduling, timer/DPC delivery and PCM transport. No preemptive busy-loop
-  scheduling, kernel APC rundown, exception unwind, dynamic XEX modules,
-  content container mapping, XMA decode or Xbox graphics API translation.
+  scheduling, kernel APC rundown, exception unwind, arbitrary new XEX
+  modules, content container mapping, XMA decode or Xbox graphics API
+  translation. M8 resolves explicitly prelinked modules and callable
+  exports, not external executable files.
   File metadata timestamps are unspecified; unopened/unauthorized paths
   return errors. The exported kernel version is the required import ABI
   version, not a claim of full kernel completeness.
@@ -321,8 +349,9 @@ also identifies 12 guest variable imports requiring memory patching.
 
 ## Next milestones
 
-1. Expand kernel APC lifecycle, exception/unwind, runtime module/heap
-   lifetimes, and content/save APIs. Map content devices and directories to
+1. Expand kernel APC lifecycle, exception/unwind, dynamic image provider
+   and dependency/initialization lifecycle, and content/save APIs.
+   Map content devices and directories to
    private storage, never the original disc. Implement XMA context and codec
    services above the native audio transport; verify actual Vita3K output.
 2. Remaining imported APIs and three unresolved variable exports. No

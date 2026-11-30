@@ -290,3 +290,72 @@ commands, exact toolchain/SDK pins, limitations and milestones.
   not been verified. The native audio output port is not exercised by
   the Linux/manual-sink test. Do not conflate import coverage with
   gameplay progress.
+
+## M8 — linked-module registry, variadic CRT and platform ABI
+
+- No title core linked. Continue on same private PR; no generated title
+  artifacts or game data committed, ISO verification unchanged.
+- KernelModule now has main-export registration and explicit prelinked image
+  registration. KernelAbi validates exports/entry against actual dispatch
+  mappings. XexGetModuleHandle finds case-insensitive names; XexLoadImage
+  accepts only known prelinked names, zero flags and compatible minimum
+  version, tracks 16-bit load count in guest-visible loader record. Main
+  and system libraries remain resident; last nonresident reference unmaps
+  loader metadata, new activation receives a different handle (bounded
+  monotonic metadata pool 0x6c000000–0x6c7fffff). No guest pointer is
+  converted to host function address. XexGetProcedureAddress uses ordinal
+  or case-sensitive symbol name, requires actual mapped function, zeroes
+  output on failure. Code for prelinked libraries remains resident even
+  after logical unload, so previously cached callable pointers are not
+  invalidated; no external XEX reading/decoding, arbitrary module codegen,
+  dependency linking, DllMain or thread attach/detach.
+- In real SDK-context builds install_runtime_exports(exec,kernel) adds
+  actual implemented wrappers at dedicated 0x6c800000/0x6c801000 guest
+  call-token pages. Execution::extend preserves existing mappings and
+  rejects duplicate addresses as one table transaction. Setup errors are
+  fatal; no partial runtime may launch. The runtime modules report
+  imported ABI versions if available, not a claim of complete kernel
+  compatibility. Variable and unresolved exports are not invented.
+- KernelFormat implements DbgPrint, sprintf, _snprintf, vsprintf,
+  _vsnprintf, vswprintf, _vsnwprintf, _vscwprintf. Dispatch with full
+  PPCContext mandatory; direct 32-bit KernelArgs cannot represent GPR
+  width or stack args. PPC64 register slots r3–r10, then 8-byte stack
+  slots starting SP+0x50 (ninth low word +0x54); array va_list uses BE64.
+  Format parser validates directives and uses individually typed,
+  normalized numeric libc conversions. Guest wchar_t is 16-bit;
+  output marshaled explicitly BE. Bounded reads/format/field/output
+  and no %n or positional directives. Guest faults remain explicit;
+  invalid format returns -1, sign-extended in r3. _snprintf and
+  _vsnprintf truncation semantics mirror the pinned SDK implementation.
+  Numeric floating-point formatting depends on host libc; exact Xbox
+  NLS/code-page/locale and device printf behavior still require testing.
+- ExGetXConfigSetting supports only defined virtual AV region, UTC bias,
+  language, widescreen and stereo, handles size-only and short buffers;
+  XGetAVPack returns the virtual VGA profile and XGetGameRegion returns
+  NTSC-U only, not unrestricted region flags. Not a region/security
+  bypass. ObReferenceObject accepts only known managed pointer records;
+  close/dereference retains actual ownership. RtlUpcaseUnicodeChar uses
+  a compact 184-range table derived from Python Unicode Data 15.0.0:
+  1,163 singleton BMP uppercase mappings; multi-unit expansions
+  unchanged, no exact Xbox NLS version promise. Reproduce/verify via
+  `python3 tools/vita/generate_unicode_upper.py --check` with Python 3.12.
+- Next: kernel APC rundown, guest context/exception unwind (need verified
+  PPC context and dispatch semantics; do not pretend host exceptions
+  implement guest structured exception handling), content/device and
+  notification lifecycle, XMA decode, Xenos resource/state/shader work.
+  Native audio/GXM presentation still unverified on Vita3K.
+
+### M8 verification
+- Linux real SDK-context: 182/182 runtime, 95/95 loader/render/save,
+  7/7 Python overlay tests. ASan/UBSan synthetic run: 177/177 runtime,
+  95/95 loader/render/save, 7/7 overlay; local leak detection disabled.
+  No sanitizer errors observed. Unicode table regeneration verified.
+- Owned-image metadata check: 115/180 function handlers, 9/12 variable
+  exports available, original code pages read-only. Image/backing sizes
+  unchanged (7,143,424 / 7,430,144 bytes). 14 newly covered actual imports.
+- VitaSDK ELF32 ARM EABI5 hard-float link and VPK ZIP integrity passed.
+  Defined native wrapper names intersect exactly 115 audited names.
+  No title AOT or data linked. No intermediate package delivered.
+- M7 PR-triggered CI completed successfully. M8 device/emulator execution
+  is unverified; the native printf implementation depends on Vita libc,
+  and the generic module resolver is exercised with asset-free fixtures.

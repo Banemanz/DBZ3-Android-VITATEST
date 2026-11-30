@@ -1,5 +1,6 @@
 #include "vita_recomp/kernel_abi.hpp"
 #include "vita_recomp/host_services.hpp"
+#include "vita_recomp/unicode_upper.hpp"
 #include <chrono>
 #include <algorithm>
 #include <limits>
@@ -316,6 +317,7 @@ bool KernelAbi::invoke_xam(uint16_t id,const KernelArgs& a,KernelObjects::Result
 }
 bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<uint64_t> wide_r4){
     if(!supports(id))return false;
+    if(KernelFormat::supports(id))throw std::logic_error("variadic import requires full PPC context");
     const auto& cur=thread();
     if(!cur.pcr)throw std::logic_error("kernel ABI requires initialized guest thread");
     r={};
@@ -375,6 +377,7 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
             r.value=deferred_.set_timer(a[0],*wide_r4,id==0xa6?0:a[2],dpc,filetime());break;}
         case 0x52:case 0x53:
             throw std::runtime_error("guest bugcheck code "+std::to_string(a[0]));
+        case 0x10:r.value=platform_.xconfig(a);break;
         case 0x1f3:r.value=register_audio(a[0],a[1]);break;
         case 0x1f4:r.value=audio_.remove_client(a[0])?0:0x80070057;break;
         case 0x1f5:
@@ -437,6 +440,9 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
             memory_.store<uint8_t>(cur.kthread+0x73,uint8_t(a[0]));r.writes_r3=false;break;
         case 0x12b:r.value=module_.header_field(a[0],a[1]);break;
         case 0x194:r.value=module_.privilege(a[0]);break;
+        case 0x197:r.value=module_.procedure(a[0],a[1],a[2],lookup_);break;
+        case 0x199:r.value=module_.load_image(a[0],a[1],a[2],a[3]);break;
+        case 0x1a1:r.value=module_.unload_image(a[0]);break;
         case 0x195:
             if(!a[1]){r.value=160;break;}
             {auto h=module_.module_handle(a[0]);memory_.store<uint32_t>(a[1],h);r.value=h?0:1168;break;}
@@ -532,6 +538,7 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
             memory_.store<uint16_t>(a[0],uint16_t(n));
             memory_.store<uint16_t>(a[0]+2,uint16_t(a[1]?n+step:0));
             memory_.store<uint32_t>(a[0]+4,a[1]);r.writes_r3=false;break;}
+        case 0x149:r.value=unicode_upper(uint16_t(a[0]));break;
         case 0x132:case 0x14a:{uint8_t c=uint8_t(a[0]);r.value=c;
             if(id==0x132&&c>='A'&&c<='Z')r.value=c+32;
             if(id==0x14a&&c>='a'&&c<='z')r.value=c-32;

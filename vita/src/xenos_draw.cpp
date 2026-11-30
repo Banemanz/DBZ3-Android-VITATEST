@@ -24,7 +24,7 @@ template<class T>void grow(std::vector<T>& v,size_t n,size_t max){
     size_t needed=v.size()+n;
     if(needed>v.capacity())v.reserve(std::min(max,std::max(needed,v.capacity()*2)));
 }
-Draw state(const GpuRing& ring,uint32_t w,uint32_t h){
+Draw state(const GpuRing& ring,uint32_t w,uint32_t h,bool programmable=false){
     Draw d{0,0,Material::color,Blend::opaque,false};
     // Viewport transform enabled for all six components. The screen
     // extent is independent of per-draw window/scissor changes.
@@ -32,10 +32,12 @@ Draw state(const GpuRing& ring,uint32_t w,uint32_t h){
     // Alpha-test function and dither parameters are inert when disabled.
     const auto vte=mandatory(ring,0x2206);
     const bool screen=(vte==0x300||vte==0x700);
-    if((edram!=4&&edram!=5)||(edram==4&&(mandatory(ring,0x2202)&0x18u))||
+    const uint32_t color_control=edram==4?mandatory(ring,0x2202):0;
+    if((edram!=4&&edram!=5)||(color_control&(programmable?0x10u:0x18u))||
        (!screen&&vte!=0x3f&&vte!=0x43f))
         throw std::invalid_argument("unsupported target state/alpha test/viewport");
     d.color_mask=edram==5?0:mandatory(ring,0x2104)&15;
+    if(color_control&8){d.alpha_test=Depth(color_control&7);d.alpha_ref=as_float(mandatory(ring,0x210e));}
     uint32_t mode=mandatory(ring,0x2205),z=mandatory(ring,0x2200);
     // Single-sample MSAA-enable, provoking-vertex selection (smooth
     // interpolation only), quad order and scan clock are inert here.
@@ -109,7 +111,7 @@ Scissor xenos_scissor(const GpuRing& ring,uint32_t w,uint32_t h){
 void XenosDrawBridge::begin(uint32_t clear,uint32_t w,uint32_t h,bool seed){
     if((recording_&&!frame_.draws.empty())||in_flight_)throw std::logic_error("GPU frame still active");
     if(!bounded_surface(w,h))throw std::invalid_argument("draw target dimensions");
-    frame_=seed?clear_frame(clear):Frame{};frame_bytes_=0;recording_=true;width_=w;height_=h;
+    frame_=seed?clear_frame(clear):Frame{};frame_bytes_=program_bytes_=0;recording_=true;width_=w;height_=h;
 }
 std::shared_ptr<const Texture> XenosDrawBridge::cached_texture(const GpuRing& r,const TextureFetch& desc){
     auto extent=texture_extent(desc);
@@ -165,6 +167,142 @@ const std::optional<NativeShaderPlan>& XenosDrawBridge::cached_plan(const GpuRin
     plans_.push_back({vs,depth_only?GpuRing::Shader{}:ps,std::move(plan),depth_only});
     return plans_.back().plan;
 }
+std::shared_ptr<const ShaderProgram> XenosDrawBridge::cached_program(const GpuRing::Shader& words,bool vertex){
+    for(const auto& e:programs_)if(e.vertex==vertex&&(e.code==words||(e.code&&words&&*e.code==*words))){
+        if(!e.program)throw std::invalid_argument(e.error);
+        return e.program;
+    }
+    std::string reason;auto prog=decode_program(words,vertex,reason);++translations_;
+    if(programs_.size()>=32)programs_.erase(programs_.begin());
+    programs_.push_back({words,vertex,prog,reason});
+    if(!prog)throw std::invalid_argument(reason);
+    return prog;
+}
+bool XenosDrawBridge::draw_programmable(const GpuRing& ring,const GpuRing::DrawPacket& packet){
+    auto full=[&](){needs_retire_=!frame_.draws.empty();error_="programmable draw batch budget";return false;};
+    try{
+        auto vs=cached_program(ring.shader(0),true);
+        std::shared_ptr<const ShaderProgram> ps;
+        if(mandatory(ring,0x2208)!=5)ps=cached_program(ring.shader(1),false);
+        Draw d=state(ring,width_,height_,true);
+        auto prog=std::make_shared<ProgrammableDraw>();
+        prog->pixel=ps;prog->uniforms=shader_uniforms(ring,false);
+        prog->varying_mask=vs->varying_mask;
+        prog->first_vertex=uint32_t(frame_.vertices.size());
+        struct Stream{VertexFetch desc{};const uint8_t* bytes=nullptr;};
+        std::array<Stream,96> streams{};
+        for(unsigned j=0;j<96;++j)if(vs->vertex_slots.test(j)){
+            auto f=vertex_fetch(ring,j);streams[j]={f,ring.physical_read(f.physical,f.bytes)};
+        }
+        auto uniforms=shader_uniforms(ring,true);
+        ShaderBindings bindings{&uniforms,&streams,[](const void* ctx,unsigned slot,uint32_t idx,uint32_t stride,int32_t offset,uint32_t format,uint8_t conv,int8_t exp){
+            const auto& stream=static_cast<const std::array<Stream,96>*>(ctx)->at(slot);
+            if(!stream.bytes)throw std::invalid_argument("unbound programmable vertex stream");
+            return read_vertex_fetch_bytes(stream.bytes,stream.desc,idx,stride,offset,format,0x688,conv,exp);
+        },nullptr};
+        uint32_t vte=mandatory(ring,0x2206);
+        bool screen=vte==0x300||vte==0x700;
+        float px=0,py=0;
+        if(screen){
+            uint32_t center=0;if(ring.read_register(0x2302,center)&&!(center&1))px=py=.5f;
+            if(mandatory(ring,0x2205)&0x10000){
+                uint32_t offset=mandatory(ring,0x2080);
+                auto signed15=[](uint32_t v){v&=0x7fff;return int32_t(v)-(v&0x4000?0x8000:0);};
+                px+=signed15(offset);py+=signed15(offset>>16);
+            }
+        }
+        auto indices=ring.indices(packet);
+        auto limits=std::minmax_element(indices.begin(),indices.end());
+        uint32_t lo=*limits.first,hi=*limits.second;
+        if(hi-lo>=max_vertices)throw std::invalid_argument("programmable vertex span");
+        std::vector<int32_t> remap(hi-lo+1,-1);
+        auto& verts=prog->vertices;
+        auto checked_vertex=[&](const ShaderVertex& v){
+            for(float f:v.position)if(!std::isfinite(f)||std::abs(f)>1e6f)throw std::invalid_argument("programmable clip position");
+            for(unsigned j=0;j<16;++j)if(prog->varying_mask&(1u<<j))for(float f:v.varying[j])
+                if(!std::isfinite(f)||std::abs(f)>1e15f)throw std::invalid_argument("programmable shader varying");
+        };
+        for(auto& index:indices){
+            auto& id=remap[index-lo];
+            if(id<0){
+                if(verts.size()>=max_vertices-frame_.vertices.size()||
+                   sizeof(ProgrammableDraw)+(verts.size()+1)*sizeof(ShaderVertex)>max_program_bytes-program_bytes_)return full();
+                auto r=execute_program(*vs,bindings,index);
+                if(r.position_mask!=15)throw std::invalid_argument("incomplete vertex position export");
+                auto v=r.vertex;
+                // Reconstruct clip coordinates from PA_CL_VTE_CNTL:
+                // W may be an incoming reciprocal, XY/Z may be predivided.
+                float w=v.position[3];
+                if(!(vte&0x400))w=1.f/w;
+                v.position[3]=w;
+                if(screen){
+                    v.position[0]=((v.position[0]+px)*2/width_-1)*w;
+                    v.position[1]=(1-(v.position[1]+py)*2/height_)*w;
+                }else if(vte&0x100){v.position[0]*=w;v.position[1]*=w;}
+                if(vte&0x200)v.position[2]*=w;
+                checked_vertex(v);
+                id=int32_t(verts.size());verts.push_back(v);
+            }
+            index=uint32_t(id);
+        }
+        std::vector<uint32_t> expanded;
+        if(packet.primitive==8){
+            d.cull=Cull::none;
+            for(uint32_t i=0;i<packet.count;i+=3){
+                std::array<ShaderVertex,3> v{verts[indices[i]],verts[indices[i+1]],verts[indices[i+2]]};
+                auto eq=[](float a,float b){return std::abs(a-b)<=1e-5f*std::max(1.f,std::max(std::abs(a),std::abs(b)));};
+                int corner=-1;
+                for(int j=0;j<3;++j){
+                    const auto &p=v[j].position,&l=v[(j+1)%3].position,&r=v[(j+2)%3].position;
+                    if(p[3]<=0||!eq(p[3],l[3])||!eq(p[3],r[3]))continue;
+                    if((eq(p[0],l[0])&&eq(p[1],r[1])&&!eq(p[1],l[1])&&!eq(p[0],r[0]))||
+                       (eq(p[1],l[1])&&eq(p[0],r[0])&&!eq(p[0],l[0])&&!eq(p[1],r[1]))){corner=j;break;}
+                }
+                if(corner<0)throw std::invalid_argument("programmable rectangle geometry");
+                int a=(corner+1)%3,b=(corner+2)%3;ShaderVertex fourth{};
+                for(unsigned j=0;j<4;++j){
+                    fourth.position[j]=v[a].position[j]+v[b].position[j]-v[corner].position[j];
+                    for(unsigned k=0;k<16;++k)fourth.varying[k][j]=v[a].varying[k][j]+v[b].varying[k][j]-v[corner].varying[k][j];
+                }
+                checked_vertex(fourth);
+                if(verts.size()>=max_vertices-frame_.vertices.size()||
+                    sizeof(ProgrammableDraw)+(verts.size()+1)*sizeof(ShaderVertex)>max_program_bytes-program_bytes_)return full();
+                auto id=uint32_t(verts.size());verts.push_back(fourth);
+                expanded.insert(expanded.end(),{indices[i+corner],indices[i+a],indices[i+b],indices[i+b],indices[i+a],id});
+            }
+        }else if(packet.primitive==13){
+            for(uint32_t i=0;i<packet.count;i+=4)expanded.insert(expanded.end(),{indices[i],indices[i+1],indices[i+2],indices[i],indices[i+2],indices[i+3]});
+        }else if(packet.primitive==4)expanded=std::move(indices);
+        else for(uint32_t i=0;i<packet.count-2;++i){
+            if(packet.primitive==5)expanded.insert(expanded.end(),{indices[0],indices[i+1],indices[i+2]});
+            else if(i&1)expanded.insert(expanded.end(),{indices[i+1],indices[i],indices[i+2]});
+            else expanded.insert(expanded.end(),{indices[i],indices[i+1],indices[i+2]});
+        }
+        size_t bytes=sizeof(ProgrammableDraw)+verts.size()*sizeof(ShaderVertex);
+        if(verts.size()>max_vertices-frame_.vertices.size()||expanded.size()>max_indices-frame_.indices.size()||
+            frame_.draws.size()>=max_draws||bytes>max_program_bytes-program_bytes_)return full();
+        std::vector<std::shared_ptr<const Texture>> additions;
+        size_t texbytes=0;
+        if(ps)for(unsigned j=0;j<32;++j)if(ps->texture_mask&(1u<<j)){
+            auto desc=texture_fetch(ring,j);auto tex=cached_texture(ring,desc);
+            if(std::find(frame_.textures.begin(),frame_.textures.end(),tex)==frame_.textures.end()&&
+               std::find(additions.begin(),additions.end(),tex)==additions.end()){
+                texbytes+=texture_storage(*tex);additions.push_back(tex);
+                if(frame_.textures.size()+additions.size()>max_frame_textures||frame_bytes_+texbytes>max_texture_bytes)return full();
+            }
+            prog->samplers[j]={std::move(tex),desc.filter,desc.address_u,desc.address_v};
+        }
+        d.first=uint32_t(frame_.indices.size());d.count=uint32_t(expanded.size());d.programmable=prog;
+        validate_draw(d);
+        grow(frame_.vertices,verts.size(),max_vertices);grow(frame_.indices,expanded.size(),max_indices);
+        grow(frame_.draws,1,max_draws);grow(frame_.textures,additions.size(),max_frame_textures);
+        frame_.vertices.insert(frame_.vertices.end(),verts.size(),Vertex{0,0,0,0xffffffff,0,0});
+        for(auto i:expanded)frame_.indices.push_back(uint16_t(prog->first_vertex+i));
+        frame_.textures.insert(frame_.textures.end(),additions.begin(),additions.end());frame_bytes_+=texbytes;
+        frame_.draws.push_back(std::move(d));program_bytes_+=bytes;
+        error_.clear();return true;
+    }catch(const std::invalid_argument& e){error_=std::string("programmable shader: ")+e.what();return false;}
+}
 bool XenosDrawBridge::draw(const GpuRing& ring,const GpuRing::DrawPacket& packet){
     needs_retire_=false;
     error_="primitive/index/batch bounds";
@@ -177,7 +315,10 @@ bool XenosDrawBridge::draw(const GpuRing& ring,const GpuRing::DrawPacket& packet
         auto vs=ring.shader(0),ps=ring.shader(1);
         const bool depth_only=mandatory(ring,0x2208)==5;
         const auto& plan=cached_plan(vs,ps,depth_only);
-        if(!plan){error_="shader specialization";return false;}
+        if(!plan||(programmable_&&!depth_only&&(mandatory(ring,0x2202)&8))){
+            if(programmable_)return draw_programmable(ring,packet);
+            error_="shader specialization";return false;
+        }
         const auto& p=*plan;
         error_="draw state/vertex evaluation";
         Draw d=state(ring,width_,height_);
@@ -262,11 +403,11 @@ bool XenosDrawBridge::draw(const GpuRing& ring,const GpuRing::DrawPacket& packet
                     xyz[1]=1.f-(xyz[1]+pixel_y)*2.f/height_;
                 }
                 if(!p.pixel_constant)for(unsigned c=0;c<(p.textured?2u:4u);++c)a[c]=values[p.attribute_outputs[c]];
-                for(float n:{xyz[0],xyz[1],xyz[2],a[0],a[1]})if(!std::isfinite(n)||std::abs(n)>1e6f)return false;
+                for(float n:{xyz[0],xyz[1],xyz[2],a[0],a[1]})if(!std::isfinite(n)||std::abs(n)>1e6f)throw std::invalid_argument("native vertex/attribute bounds");
                 Vertex v{xyz[0],xyz[1],xyz[2],0xffffffff,0,0};
                 if(p.textured){v.u=a[0];v.v=a[1];}
                 else {v.rgba=0;for(unsigned c=0;c<4;++c){
-                    if(!std::isfinite(a[c])||a[c]<0||a[c]>1)return false;
+                    if(!std::isfinite(a[c])||a[c]<0||a[c]>1)throw std::invalid_argument("native color outside normalized range");
                     v.rgba|=uint32_t(std::lround(a[c]*255))<<(8*c);
                 }}
                 id=int32_t(verts.size());verts.push_back(v);
@@ -294,13 +435,13 @@ bool XenosDrawBridge::draw(const GpuRing& ring,const GpuRing::DrawPacket& packet
                     if((eq(p[j][0],p[a][0])&&eq(p[j][1],p[b][1])&&!eq(p[j][1],p[a][1])&&!eq(p[j][0],p[b][0]))||
                        (eq(p[j][1],p[a][1])&&eq(p[j][0],p[b][0])&&!eq(p[j][0],p[a][0])&&!eq(p[j][1],p[b][1]))){corner=j;break;}
                 }
-                if(corner<0)return false;
+                if(corner<0)throw std::invalid_argument("native rectangle geometry");
                 unsigned a=(corner+1)%3,b=(corner+2)%3;
                 auto c=v[corner],l=v[a],r=v[b];
                 Vertex fourth{l.x+r.x-c.x,l.y+r.y-c.y,l.z+r.z-c.z,0,l.u+r.u-c.u,l.v+r.v-c.v};
                 for(unsigned k=0;k<4;++k){
                     int channel=int((l.rgba>>(8*k))&255)+int((r.rgba>>(8*k))&255)-int((c.rgba>>(8*k))&255);
-                    if(channel<0||channel>255)return false;
+                    if(channel<0||channel>255)throw std::invalid_argument("native rectangle varying range");
                     fourth.rgba|=uint32_t(channel)<<(8*k);
                 }
                 if(verts.size()>=max_vertices-frame_.vertices.size())return batch_full();
@@ -343,7 +484,7 @@ bool XenosDrawBridge::draw(const GpuRing& ring,const GpuRing::DrawPacket& packet
         }
         if(add_texture){frame_.textures.push_back(std::move(tex));frame_bytes_+=bytes;}
         frame_.draws.push_back(d);error_.clear();return true;
-    }catch(const std::invalid_argument& e){error_=e.what();return false;}
+    }catch(const std::invalid_argument& e){if(programmable_&&!needs_retire_)return draw_programmable(ring,packet);error_=e.what();return false;}
 }
 Frame XenosDrawBridge::finish(){
     if(!recording_)throw std::logic_error("GPU no frame to finish");

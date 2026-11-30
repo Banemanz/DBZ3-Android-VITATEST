@@ -30,7 +30,7 @@ if [[ "${SANITIZE:-0}" == 1 ]]; then
 else
     FLAGS+=(-O2)
 fi
-COMMON=(vita/src/guest_memory.cpp vita/src/kernel_memory.cpp vita/src/gpu_ring.cpp vita/src/guest_scheduler.cpp vita/src/kernel_deferred.cpp vita/src/audio_transport.cpp vita/src/xma_device.cpp vita/src/kernel_hash.cpp vita/src/kernel_abi.cpp vita/src/kernel_objects.cpp vita/src/save_file.cpp vita/src/kernel_pool.cpp vita/src/platform_abi.cpp vita/src/kernel_content.cpp vita/src/kernel_module.cpp vita/src/kernel_rtl.cpp vita/src/kernel_format.cpp vita/src/disc_io.cpp vita/src/image_loader.cpp vita/src/xex_layout.cpp vita/src/data_check.cpp vita/src/media_install.cpp vita/src/screen.cpp vita/src/render_core.cpp vita/src/graphics_device.cpp vita/src/xenos_fetch.cpp vita/src/xenos_shader.cpp vita/src/xenos_draw.cpp vita/src/edram.cpp)
+COMMON=(vita/src/guest_memory.cpp vita/src/kernel_memory.cpp vita/src/gpu_ring.cpp vita/src/guest_scheduler.cpp vita/src/kernel_deferred.cpp vita/src/audio_transport.cpp vita/src/xma_device.cpp vita/src/kernel_hash.cpp vita/src/kernel_abi.cpp vita/src/kernel_objects.cpp vita/src/save_file.cpp vita/src/kernel_pool.cpp vita/src/platform_abi.cpp vita/src/kernel_content.cpp vita/src/kernel_module.cpp vita/src/kernel_rtl.cpp vita/src/kernel_format.cpp vita/src/disc_io.cpp vita/src/image_loader.cpp vita/src/xex_layout.cpp vita/src/data_check.cpp vita/src/media_install.cpp vita/src/screen.cpp vita/src/render_core.cpp vita/src/graphics_device.cpp vita/src/xenos_fetch.cpp vita/src/xenos_shader.cpp vita/src/xenos_program.cpp vita/src/xenos_draw.cpp vita/src/edram.cpp)
 JOBS="${VITA_TEST_JOBS:-1}"
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] && (( JOBS <= 16 )) || { echo "Invalid VITA_TEST_JOBS" >&2; exit 1; }
 mkdir -p "$OUT/host-objects"

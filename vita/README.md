@@ -1048,3 +1048,84 @@ ELF/ZIP checked; same 45 local AOT objects, same 17 unresolved import
 traps. ISO verification and installation paths unchanged. Game boot
 and native scene execution cannot be verified here without the
 owner's ISO in Vita3K.
+
+## M27 — programmable Xenos shader path and whole-executable coverage audit
+
+The live `DRAW_INDX` failed because the shader pair is not reducible to
+the old native color/texture/tint signatures. Instead of adding another
+signature, the runtime now decodes and caches a bounded programmable
+instruction stream and executes it on ARM when the fixed GXM pipeline
+cannot represent the shader. The native fast path is retained. In local
+AOT mode only, an independent CPU target shadow preserves prior color,
+depth and stencil; the first programmable draw switches the game targets
+to the CPU reference renderer, while actual display presentation still
+uses GXM at 960x544. No visible draw is silently skipped or substituted
+by an artificial screen.
+
+### Verified coverage (owner-local, no shader data in git)
+
+The offline coverage tool reads ordinary shader containers from an
+already decoded owner-local PE, using the virtual/physical segment layout
+described in XenosRecomp's `shader.h`. It passes their microcode to the
+same decoder and prints only aggregate counts:
+
+| Inventory | Structural result |
+| --- | --- |
+| Embedded pixel shader containers | 74/74 decoded |
+| Embedded vertex shader containers | 34/34 structurally decoded |
+| Vertex templates requiring runtime fetch patching | 34/34 |
+| Largest decoded VS / PS instruction stream | 148 / 85 |
+| Pixel programs using textures | 59/74 |
+| Most distinct texture slots in a pixel program | 4 |
+
+The 34 vertex templates have unpatched format/stride placeholders, not
+executable fetch declarations. Offline audit mode marks them and refuses
+execution; live shader uploads must have fully valid fetch encodings.
+Containers and runtime-created microcode are distinct. This is a
+structural coverage result, not a claim of correct rendering of every
+shader, every live D3D helper, or every material. The captured live
+VS/PS pair (not copied to git) separately passed decode, full/mini
+slot-95 fetch, position and two-interpolator export, both predicate
+branches against independent expected RGBA, and a private PM4 replay
+using the reported draw state and generated vertex data, retired into
+a 640x480 reference EDRAM target.
+
+Run the aggregate-only audit with the existing owner-decoded PE:
+
+```sh
+g++ -std=c++17 -O2 -Wall -Wextra -Werror -I vita/include \
+  tools/vita/audit-shader-coverage.cpp \
+  vita/src/{xenos_program,gpu_ring,guest_memory,kernel_memory}.cpp \
+  -o out/vita/audit-shader-coverage
+python3 tools/vita/audit-shader-coverage.py /path/to/owner/image.pe \
+  out/vita/audit-shader-coverage
+```
+
+### Cross-platform graphics contract
+
+| Xenos requirement | M27 approach | Remaining native/backend gap |
+| --- | --- | --- |
+| Unified vector/scalar ALU microcode, masks/swizzle/negate, predicate and prior scalar, special exports | Decode bounded instruction groups, paired ALU, supported scalar/vector ops, sequential conditional EXEC, full/mini vertex fetch and immutable constant snapshots | Native GXP lowering; loops/calls/jumps, memory export, depth/MRT export, and unverified special ALU details |
+| Multiple vertex outputs and reciprocal W control | Clip coordinates reconstructed per PA_CL_VTE_CNTL, up to 16 float4 varyings, smooth perspective-correct interpolation and homogeneous clipping | Flat/centroid distinctions, point/line geometry and additional system-generated inputs |
+| Multiple texture samplers and offsets | Base-level 2D; normalized/unnormalized coordinates, signed half-texel offsets, existing checked format/tile/endian decode, immutable texture snapshots | Mips/LOD derivatives, cube/3D, nonuniform filtering, gamma and other texture modes |
+| Blend/depth/stencil and alpha rejection | Existing state lowering, shader kill and alpha test before reference-plane writes | Per-sample MSAA/alpha-to-coverage, further blend factors and exact depth precision |
+| Xbox eDRAM and Vita split user RAM/CDRAM | Preserve proven uniform alias transfer, bounded scene budgets, CPU shadow to avoid dropping prior target contents when falling back | Arbitrary partial EDRAM ownership transfers, native GXM render-target-to-texture and GPU shader resource management |
+
+CPU fallback is for functional bring-up, **not** a performance target.
+An emulator or physical Vita can be very slow with CPU fragment
+evaluation; the compiled game still runs separately as ARM AOT.
+The next architecture effort is offline native GXP shader compilation
+and resource binding for the actual instruction inventory, then high
+level render interception and performance measurement. The Android
+repository's `docs/D3D_MAP.md` and `docs/ESTADO.md` describe the
+D3D draw/resource interception points and observed render passes.
+References: pinned ReXGlue `graphics/format/ucode.h`,
+`graphics/registers.h`, `pipeline/shader/interpreter.cpp`, XenosRecomp
+`XenosRecomp/shader.h`, VitaSDK `psp2/gxm.h`, existing pinned
+open-shacccg experiment (not a validated complete Vita compiler).
+No gameplay or 60fps claim until measured.
+
+All original-media checks and data import paths are unchanged. Private
+local AOT objects, original executable, PE and shader bytes remain
+outside source control. On a programmable retirement the test build
+logs `AOT GRAPHICS PROGRAMMABLE CPU FALLBACK (GXM SCANOUT)` once.

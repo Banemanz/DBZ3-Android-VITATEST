@@ -1314,6 +1314,158 @@ int main(int argc,char** argv){
         rptr=ring.read_pointer();packet(0x2d,{(2u<<16)|7u,1,2});
         check(ring.pump().state==GpuRing::State::unsupported&&ring.read_pointer()==rptr,"constant write crossing register bank is rejected atomically");
     }
+    // Generic programmable pipeline: independently authored shaders exercising
+    // paired ALU and scalar predicate, two interpolators, multiple samplers,
+    // immutable vertex and texture data, clip W, and alpha rejection.
+    {
+        using namespace render;
+        auto shader=[](std::initializer_list<uint32_t> words){
+            return std::make_shared<const std::vector<uint32_t>>(words);
+        };
+        constexpr uint32_t retain=50u<<26,mask=15u<<16,write_export=1u<<15,maxv=2u<<24;
+        // Three EXEC clauses: add and set predicate; execute multiply
+        // only if predicate false; export. No title shader words.
+        auto ps=shader({
+            2u|(1u<<12),0x1000u|((3u|(1u<<12))<<16),0x50000000u,
+            4u|(1u<<12),0x2000u,0,
+            2u|mask|(27u<<26),0,(1u<<8)|(1u<<31),
+            2u|mask|retain,0,(2u<<16)|(1u<<8)|(1u<<24)|(3u<<30),
+            write_export|mask|retain,0,(2u<<16)|(2u<<8)|maxv|(3u<<30)});
+        std::string error;
+        auto program=decode_program(ps,false,error);
+        check(program&&program->ops.size()==3&&program->clauses.size()==3,"generic ALU/control flow decoder");
+        ShaderUniforms u{};u.values[0][3]=1;u.values[1]={.1f,.1f,.1f,.1f};
+        ShaderVaryings input{};input[0]={.2f,.3f,.4f,.5f};input[1]={.5f,.5f,.5f,.5f};
+        ShaderBindings binding{&u};
+        auto equal=[](float a,float b){return std::abs(a-b)<1e-5;};
+        if(program){
+            auto yes=execute_program(*program,binding,0,&input);
+            u.values[0][3]=0;
+            auto no=execute_program(*program,binding,0,&input);
+            check(yes.color_mask==15&&equal(yes.color[0],.15f)&&equal(yes.color[3],.3f)&&
+                  equal(no.color[0],.3f)&&equal(no.color[3],.6f),"generic co-issued predicate branches and varyings");
+        }
+        auto multi=shader({
+            1u|(3u<<12)|(5u<<16),0x2000u,0,
+            1u|(2u<<12)|(1u<<19),0x0002f688u,0x4000u,
+            1u|(3u<<12)|(1u<<19)|(1u<<20),0x0002f688u,0x4000u,
+            write_export|mask|retain,0,(2u<<16)|(3u<<8)|(1u<<24)|(3u<<30)});
+        auto textures=decode_program(multi,false,error);
+        check(textures&&textures->texture_mask==3,"generic shader discovers all sampler slots");
+        if(textures){
+            ShaderBindings b{&u,nullptr,nullptr,[](const void*,unsigned slot,float,float,int,int,bool,float,float){
+                return slot==0?ShaderVec{.2f,.4f,.6f,.8f}:ShaderVec{.5f,.5f,.5f,.5f};
+            }};
+            auto res=execute_program(*textures,b,0,&input);
+            check(res.color_mask==15&&equal(res.color[0],.1f)&&equal(res.color[3],.4f),"two sampler values reach actual shader arithmetic");
+        }
+        // Same shader family, no title patterns: half-texel offsets and
+        // unnormalized coordinate flag travel independently to samplers.
+        auto shifted=std::make_shared<std::vector<uint32_t>>(*multi);
+        (*shifted)[3]|=1u<<25;(*shifted)[5]|=(2u<<16)|(31u<<21);
+        auto offset_program=decode_program(shifted,false,error);
+        bool offset_ok=false;
+        if(offset_program){
+            ShaderBindings b{&u,&offset_ok,nullptr,[](const void* ctx,unsigned slot,float,float,int,int,bool unnorm,float ox,float oy){
+                if(slot==0)*const_cast<bool*>(static_cast<const bool*>(ctx))=unnorm&&ox==1.f&&oy==-.5f;
+                return ShaderVec{1,1,1,1};
+            }};
+            (void)execute_program(*offset_program,b,0,&input);
+        }
+        check(offset_program&&offset_ok,"signed half-texel and unnormalized fetch operands");
+        auto bad=shader({1u|(1u<<12),0x2000u,0,write_export|mask|retain,0,31u<<24});
+        check(!decode_program(bad,false,error)&&!error.empty(),"unknown shader ALU remains explicit failure");
+        if(program&&textures){
+            Frame f=clear_frame(0xff101010);
+            auto pp=std::make_shared<ProgrammableDraw>();
+            pp->pixel=program;pp->uniforms=u;pp->uniforms.values[0][3]=1;
+            pp->varying_mask=3;pp->first_vertex=uint32_t(f.vertices.size());
+            for(auto pos:{ShaderVec{-1,1,.3f,1},ShaderVec{2,2,.6f,2},ShaderVec{-1,-1,.3f,1}}){
+                ShaderVertex sv{pos,input};pp->vertices.push_back(sv);f.vertices.push_back({0,0,0,0xffffffff,0,0});
+            }
+            Draw d{uint32_t(f.indices.size()),3,Material::color,Blend::opaque,true};d.programmable=pp;
+            for(unsigned k=0;k<3;++k)f.indices.push_back(uint16_t(pp->first_vertex+k));
+            f.draws.push_back(d);ReferenceSurface surface;reference_submit(f,surface,32,32,false);
+            auto pixel=surface.color.rgba[3*32+3];
+            check(std::abs(int(pixel&255)-38)<=1&&std::abs(int(pixel>>24)-77)<=1&&
+                  surface.color.rgba[31*32+31]==0xff101010,"programmable rasterization with non-unit W");
+            if(argc==2){
+                auto gradient=std::make_shared<ProgrammableDraw>(*pp);
+                gradient->vertices[0].varying[0]={.1f,.7f,.9f,1};
+                gradient->vertices[1].varying[0]={.9f,.1f,.3f,1};
+                gradient->vertices[2].varying[0]={.3f,.9f,.1f,1};
+                gradient->vertices[0].varying[1]={.8f,.8f,.8f,.8f};
+                gradient->vertices[1].varying[1]={.4f,.4f,.4f,.4f};
+                gradient->vertices[2].varying[1]={1,1,1,1};
+                f.draws.back().programmable=gradient;
+                reference_submit(f,surface,320,180,false);
+                std::ofstream ppm(std::string(argv[1])+".m27-programmable.ppm",std::ios::binary);
+                ppm<<"P6\n320 180\n255\n";
+                for(uint32_t c:surface.color.rgba){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}
+                check(bool(ppm),"programmable shader reference image");
+                f.draws.back().programmable=pp;
+            }
+
+            auto copied=std::make_shared<ProgrammableDraw>(*pp);copied->pixel=textures;
+            auto t0=std::make_shared<const Texture>(Texture{1,1,{0xff804020}}),t1=std::make_shared<const Texture>(Texture{1,1,{0x80808080}});
+            f.textures={t0,t1};copied->samplers[0].texture=t0;copied->samplers[1].texture=t1;
+            f.draws.back().programmable=copied;reference_submit(f,surface,32,32,false);
+            pixel=surface.color.rgba[3*32+3];
+            check(std::abs(int(pixel&255)-16)<=1&&std::abs(int(pixel>>24)-128)<=1,"programmable actual two-texture raster sampling");
+            f.draws.back().alpha_test=Depth::greater;f.draws.back().alpha_ref=.75f;
+            reference_submit(f,surface,32,32,false);
+            check(surface.color.rgba[3*32+3]==0xff101010&&surface.depth[3*32+3]==1.f,"alpha test rejects before color/depth update");
+        }
+        // Full ring/draw bridge with two varyings and packed mini fetch.
+        auto vs=shader({
+            1u|(4u<<12)|(5u<<16),0x2000u,0,
+            (1u<<12)|(1u<<19),0xa88u|(57u<<16),4,
+            (2u<<12)|(1u<<19),0x688u|(6u<<16)|(1u<<30),3u<<8,
+            62u|write_export|mask|retain,0,(1u<<16)|(1u<<8)|maxv|(3u<<30),
+            write_export|mask|retain,0,(2u<<16)|(2u<<8)|maxv|(3u<<30)});
+        auto vp=decode_program(vs,true,error);
+        check(vp&&vp->vertex_slots.test(0)&&vp->varying_mask==1,"generic vertex full and mini fetch decoder");
+        auto unpatched=std::make_shared<std::vector<uint32_t>>(*vs);
+        (*unpatched)[3]|=(31u<<20)|(2u<<25);(*unpatched)[4]&=~(63u<<16);(*unpatched)[5]=0;
+        auto offline=decode_program(unpatched,true,error,true);
+        check(!decode_program(unpatched,true,error)&&offline&&offline->requires_vertex_patch,"offline fetch template accepted only by structural audit");
+        if(offline)rejects([&]{(void)execute_program(*offline,binding);},"unpatched offline shader cannot execute");
+
+        auto mem=std::make_unique<GuestMemory>(512*1024);PhysicalArena physical(*mem);GpuRing ring(*mem,physical);
+        ReferenceTargetRenderer backend;EdramBridge bridge(backend,true);
+        auto v=physical.allocate(0x10000,4,0,0xffffffff,4096),paddr=physical.physical_address(v);
+        ring.initialize(paddr,9);ring.set_draw_sink(&bridge);uint32_t at=0;
+        auto emit=[&](uint32_t w){mem->store<uint32_t>(v+4*(at++%1024),w);};
+        auto upload=[&](uint32_t stage,const GpuRing::Shader& w){
+            emit(0xc0002b00u|(uint32_t(w->size()+1)<<16));emit(stage);emit(uint32_t(w->size()));
+            for(auto n:*w)emit(n);
+        };
+        auto set=[&](uint32_t r,uint32_t value){if(!ring.write_register(r,value))throw std::runtime_error("fixture register");};
+        auto bits=[](float f){uint32_t w;std::memcpy(&w,&f,4);return w;};
+        upload(0,vs);upload(1,ps);
+        float vertices[]={-1,1,.3f,1,1,.3f,-1,-1,.3f};
+        for(unsigned n=0;n<3;++n){
+            for(unsigned k=0;k<3;++k)mem->store<uint32_t>(v+0x2000+16*n+4*k,bits(vertices[3*n+k]));
+            mem->store<uint32_t>(v+0x2000+16*n+12,0x80604020);
+        }
+        set(0x4800,(paddr+0x2000)|3);set(0x4801,12u*4|2);
+        set(0x2000,32);set(0x2001,0);set(0x2002,32);
+        set(0x200e,0);set(0x200f,32|(32u<<16));set(0x2080,0);set(0x2081,0);set(0x2082,32|(32u<<16));
+        set(0x2104,15);set(0x210f,bits(16));set(0x2110,bits(16));set(0x2111,bits(-16));set(0x2112,bits(16));
+        set(0x2113,bits(1));set(0x2114,0);set(0x2200,0);set(0x2201,0x10001);set(0x2202,0);
+        set(0x2205,0);set(0x2206,0x3f);set(0x2208,4);set(0x2302,5);
+        set(0x2307,0xff000);set(0x2308,0xff100);
+        set(0x4403,0);for(unsigned k=0;k<4;++k)set(0x4404+k,bits(.1f));
+        emit(0xc0003600);emit(0x00030084);emit(0xc0002600);emit(0);
+        ring.submit(at%1024);auto status=ring.pump();
+        if(status.state!=GpuRing::State::idle)std::cerr<<ring.pending_packet()<<"\n";
+        check(status.state==GpuRing::State::idle&&bridge.submissions()==1,"generic PM4 draw retires through EDRAM");
+        if(status.state==GpuRing::State::idle){
+            auto image=backend.snapshot({0,32,32,32,32});auto color=image.rgba[3*32+3];
+            check(std::abs(int(color&255)-58)<=1&&std::abs(int(color>>24)-154)<=1,
+                  "guest packed stream and PS constants reach framebuffer");
+        }
+    }
     // Host reference consumes the same indexed packet as native GXM.
     {
         auto frame=render::test_scene();

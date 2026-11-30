@@ -11,10 +11,11 @@ class XenosDrawBridge final:public GpuRing::DrawSink{
 public:
     void begin(uint32_t clear=0xff16101a,uint32_t w=width,uint32_t h=height,bool seed=true);
     bool draw(const GpuRing&,const GpuRing::DrawPacket&) override;
+    void enable_programmable(bool enabled=true){programmable_=enabled;}
     Frame finish();
     bool needs_retire()const noexcept{return needs_retire_;}
     bool can_replace_target() const noexcept{return fully_overwrites_planes(frame_);}
-    void cancel() noexcept{frame_={};frame_bytes_=0;recording_=false;}
+    void cancel() noexcept{frame_={};frame_bytes_=program_bytes_=0;recording_=false;}
     void retire() noexcept {in_flight_=false;}
     bool complete()const noexcept override{return !in_flight_&&frame_.draws.empty();}
     const char* failure_detail()const noexcept override{return error_.c_str();}
@@ -28,6 +29,12 @@ public:
     void remember_resolve(const TextureFetch&,const uint8_t*,uint32_t,std::shared_ptr<const Texture>);
 private:
     struct TextureCache {TextureFetch desc;std::vector<uint8_t> bytes;std::shared_ptr<const Texture> texture;bool resolved=false;};
+    struct ProgramCache {GpuRing::Shader code;bool vertex;std::shared_ptr<const ShaderProgram> program;std::string error;};
+    std::vector<ProgramCache> programs_;
+    std::shared_ptr<const ShaderProgram> cached_program(const GpuRing::Shader&,bool vertex);
+    bool draw_programmable(const GpuRing&,const GpuRing::DrawPacket&);
+    bool programmable_=false;
+    size_t program_bytes_=0;
     Frame frame_;
     std::string error_;
     bool recording_=false,in_flight_=false,needs_retire_=false;

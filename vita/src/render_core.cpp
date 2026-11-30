@@ -115,6 +115,7 @@ void validate_draw(const Draw& d){
        d.cull>Cull::counterclockwise||d.filter>Filter::linear||d.address_u>Address::mirror||d.address_v>Address::mirror||
        d.color_mask>15||!valid_blend_word(effective_blend_word(d)))
         throw std::invalid_argument("invalid draw state");
+    if(d.alpha_test&&(!d.programmable||*d.alpha_test>Depth::always||!std::isfinite(d.alpha_ref)))throw std::invalid_argument("invalid alpha test");
     if(d.viewport){
         auto v=*d.viewport;
         for(float n:{v.xs,v.xo,v.ys,v.yo,v.zs,v.zo})if(!std::isfinite(n)||std::abs(n)>16384)
@@ -142,10 +143,29 @@ void validate(const Frame& f){
         total+=texture_storage(*t);
         if(total>max_texture_bytes)throw std::invalid_argument("frame texture budget");
     }
-    for(auto d:f.draws){
+    size_t program_bytes=0;
+    for(const auto& d:f.draws){
         validate_draw(d);
         if(!d.count||d.count%3||uint64_t(d.first)+d.count>f.indices.size())
             throw std::invalid_argument("invalid draw range");
+        if(d.programmable){
+            const auto& p=*d.programmable;
+            program_bytes+=sizeof(p)+p.vertices.size()*sizeof(ShaderVertex);
+            if(program_bytes>max_program_bytes||p.vertices.empty()||uint64_t(p.first_vertex)+p.vertices.size()>f.vertices.size()||
+               (p.pixel&&p.pixel->vertex)||(!p.pixel&&d.color_mask))throw std::invalid_argument("programmable frame bounds");
+            for(uint32_t i=d.first;i<d.first+d.count;++i)
+                if(f.indices[i]<p.first_vertex||f.indices[i]-p.first_vertex>=p.vertices.size())throw std::invalid_argument("programmable vertex index");
+            for(const auto& v:p.vertices){
+                for(float a:v.position)if(!std::isfinite(a)||std::abs(a)>1e6f)throw std::invalid_argument("invalid clip position");
+                for(unsigned j=0;j<16;++j)if(p.varying_mask&(1u<<j))for(float a:v.varying[j])
+                    if(!std::isfinite(a)||std::abs(a)>1e15f)throw std::invalid_argument("invalid shader varying");
+            }
+            if(p.pixel)for(unsigned j=0;j<32;++j)if(p.pixel->texture_mask&(1u<<j)){
+                const auto& tex=p.samplers[j].texture;
+                if(!tex||std::find(f.textures.begin(),f.textures.end(),tex)==f.textures.end())
+                    throw std::invalid_argument("unbound programmable sampler");
+            }
+        }
         if(d.material==Material::texture){(void)texture_storage(texture_for(f,d.texture_slot));}
         else if(d.texture_slot)throw std::invalid_argument("color draw has a texture binding");
     }
@@ -190,17 +210,19 @@ Frame status_frame(const uint32_t* pixels,uint32_t pitch){
     return f;
 }
 namespace {
-struct Clip {float x,y,z,w,u,v;Pixel c;};
+struct Clip {float x,y,z,w,u,v;Pixel c;ShaderVaryings varying{};};
 Clip transform(Vertex v,const Matrix& m){
     return {v.x*m[0]+v.y*m[4]+v.z*m[8]+m[12],
             v.x*m[1]+v.y*m[5]+v.z*m[9]+m[13],
             v.x*m[2]+v.y*m[6]+v.z*m[10]+m[14],
             v.x*m[3]+v.y*m[7]+v.z*m[11]+m[15],v.u,v.v,unpack(v.rgba)};
 }
-Clip lerp(const Clip& a,const Clip& b,float t){
+Clip lerp(const Clip& a,const Clip& b,float t,uint16_t mask=0){
     auto f=[&](float x,float y){return x+(y-x)*t;};
-    return {f(a.x,b.x),f(a.y,b.y),f(a.z,b.z),f(a.w,b.w),f(a.u,b.u),f(a.v,b.v),
+    Clip v{f(a.x,b.x),f(a.y,b.y),f(a.z,b.z),f(a.w,b.w),f(a.u,b.u),f(a.v,b.v),
         {f(a.c.r,b.c.r),f(a.c.g,b.c.g),f(a.c.b,b.c.b),f(a.c.a,b.c.a)}};
+    for(unsigned j=0;j<16;++j)if(mask&(1u<<j))for(unsigned k=0;k<4;++k)v.varying[j][k]=f(a.varying[j][k],b.varying[j][k]);
+    return v;
 }
 float clip_dist(const Clip& v,unsigned plane){
     switch(plane){case 0:return v.w-1e-5f;case 1:return v.x+v.w;case 2:return v.w-v.x;
@@ -218,19 +240,30 @@ int wrapped(int x,int n,Address mode){
     if(mode==Address::mirror){int period=2*n;int q=(x%period+period)%period;return q<n?q:period-1-q;}
     return (x%n+n)%n;
 }
-Pixel sample(const Texture& t,float u,float v,const Draw& d){
+Pixel sample(const Texture& t,float u,float v,Filter filter,Address address_u,Address address_v){
     // Bound before conversion to int (finite perspective-correct inputs).
     float x=std::clamp(u,-1e6f,1e6f)*t.width,y=std::clamp(v,-1e6f,1e6f)*t.height;
-    auto tex=[&](int a,int b){return unpack(t.rgba[size_t(wrapped(b,int(t.height),d.address_v))*t.width+wrapped(a,int(t.width),d.address_u)]);};
-    if(d.filter==Filter::point)return tex(int(std::floor(x)),int(std::floor(y)));
+    auto tex=[&](int a,int b){return unpack(t.rgba[size_t(wrapped(b,int(t.height),address_v))*t.width+wrapped(a,int(t.width),address_u)]);};
+    if(filter==Filter::point)return tex(int(std::floor(x)),int(std::floor(y)));
     x-=.5f;y-=.5f;int a=int(std::floor(x)),b=int(std::floor(y));float fx=x-a,fy=y-b;
     auto p=tex(a,b),q=tex(a+1,b),r=tex(a,b+1),s=tex(a+1,b+1);
     auto f=[&](float i,float j,float k,float l){return (i+(j-i)*fx)*(1-fy)+(k+(l-k)*fx)*fy;};
     return {f(p.r,q.r,r.r,s.r),f(p.g,q.g,r.g,s.g),f(p.b,q.b,r.b,s.b),f(p.a,q.a,r.a,s.a)};
 }
+ShaderVec program_sample(const void* context,unsigned slot,float u,float v,int mag,int min,bool unnormalized,float ox,float oy){
+    const auto& p=*static_cast<const ProgrammableDraw*>(context);
+    const auto& s=p.samplers.at(slot);
+    if(!s.texture||!std::isfinite(u)||!std::isfinite(v))throw std::invalid_argument("invalid programmable sample");
+    auto filter=[&](int n){return n==3?s.filter:Filter(n);};
+    if(filter(mag)!=filter(min))throw std::invalid_argument("programmable mixed min/mag filtering");
+    if(unnormalized){u/=s.texture->width;v/=s.texture->height;}
+    u+=ox/s.texture->width;v+=oy/s.texture->height;
+    auto c=sample(*s.texture,u,v,filter(mag),s.u,s.v);
+    return {c.r/255,c.g/255,c.b/255,c.a/255};
+}
 }
 static bool full_quad(const Frame& f,const Draw& d) noexcept{
-    if(d.count!=6||uint64_t(d.first)+6>f.indices.size()||
+    if(d.programmable||d.alpha_test||d.count!=6||uint64_t(d.first)+6>f.indices.size()||
        d.cull!=Cull::none||d.depth!=Depth::always||d.stencil_front.test!=Depth::always||d.stencil_back.test!=Depth::always||d.viewport||d.scissor)return false;
     unsigned masks[2]={};
     for(unsigned i=0;i<6;++i){
@@ -312,10 +345,10 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
         depth.assign(pixels.size(),1.f);
         stencil.assign(pixels.size(),0);
     }
-    struct P {float x,y,z,iw,u,v;Pixel c;};
+    struct P {float x,y,z,iw,u,v;Pixel c;ShaderVaryings varying;};
     auto convert=[&](const Clip& v,const std::optional<Viewport>& vp){float iw=1/v.w;
-        if(!vp)return P{(v.x*iw+1)*.5f*w,(1-v.y*iw)*.5f*h,v.z*iw,iw,v.u,v.v,v.c};
-        return P{v.x*iw*vp->xs+vp->xo,v.y*iw*vp->ys+vp->yo,v.z*iw*vp->zs+vp->zo,iw,v.u,v.v,v.c};};
+        if(!vp)return P{(v.x*iw+1)*.5f*w,(1-v.y*iw)*.5f*h,v.z*iw,iw,v.u,v.v,v.c,v.varying};
+        return P{v.x*iw*vp->xs+vp->xo,v.y*iw*vp->ys+vp->yo,v.z*iw*vp->zs+vp->zo,iw,v.u,v.v,v.c,v.varying};};
     auto edge=[](const P& a,const P& b,float x,float y){return (x-a.x)*(b.y-a.y)-(y-a.y)*(b.x-a.x);};
     auto triangle=[&](P a,P b,P c,const Draw& d,const Texture* tex){
         float area=edge(a,b,c.x,c.y);if(std::abs(area)<1e-6f)return;
@@ -347,14 +380,33 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                 }
                 stencil[at]=uint8_t((old&~st.write_mask)|(next&st.write_mask));
             };
-            if(!passes(st.test,float(st.reference&st.compare_mask),float(stencil[at]&st.compare_mask))){update_stencil(st.fail);continue;}
-            if(!passes(d.depth,z,depth[at])){update_stencil(st.depth_fail);continue;}
-            update_stencil(st.pass);
+            auto tests=[&](){
+                if(!passes(st.test,float(st.reference&st.compare_mask),float(stencil[at]&st.compare_mask))){update_stencil(st.fail);return false;}
+                if(!passes(d.depth,z,depth[at])){update_stencil(st.depth_fail);return false;}
+                update_stencil(st.pass);return true;
+            };
+            if(!d.programmable&&!tests())continue;
             // Attributes are perspective-correct; depth is post-divide linear.
             float wa=aa*a.iw,wb=bb*b.iw,wc=cc*c.iw,sum=wa+wb+wc;
             wa/=sum;wb/=sum;wc/=sum;
             Pixel src;
-            if(tex)src=sample(*tex,wa*a.u+wb*b.u+wc*c.u,wa*a.v+wb*b.v+wc*c.v,d);
+            if(d.programmable){
+                const auto& p=*d.programmable;
+                src={255,255,255,255};
+                if(p.pixel){
+                    ShaderVaryings varying{};
+                    for(unsigned j=0;j<16;++j)if(p.varying_mask&(1u<<j))for(unsigned k=0;k<4;++k)
+                        varying[j][k]=wa*a.varying[j][k]+wb*b.varying[j][k]+wc*c.varying[j][k];
+                    ShaderBindings bindings{&p.uniforms,&p,nullptr,program_sample};
+                    auto r=execute_program(*p.pixel,bindings,0,&varying);
+                    if(r.discarded)continue;
+                    if((r.color_mask&d.color_mask)!=d.color_mask)throw std::invalid_argument("fragment color export missing");
+                    auto channel=[](float f){return std::isnan(f)?0.f:std::clamp(f,0.f,1.f)*255;};
+                    src={channel(r.color[0]),channel(r.color[1]),channel(r.color[2]),channel(r.color[3])};
+                }
+                if(d.alpha_test&&!passes(*d.alpha_test,src.a/255.f,d.alpha_ref))continue;
+                if(!tests())continue;
+            }else if(tex)src=sample(*tex,wa*a.u+wb*b.u+wc*c.u,wa*a.v+wb*b.v+wc*c.v,d.filter,d.address_u,d.address_v);
             else src={wa*a.c.r+wb*b.c.r+wc*c.c.r,wa*a.c.g+wb*b.c.g+wc*c.c.g,
                       wa*a.c.b+wb*b.c.b+wc*c.c.b,wa*a.c.a+wb*b.c.a+wc*c.c.a};
             if(d.tinted){src.r*=d.tint[0];src.g*=d.tint[1];src.b*=d.tint[2];src.a*=d.tint[3];}
@@ -385,7 +437,14 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
         const Texture* tex=d.material==Material::texture?&texture_for(f,d.texture_slot):nullptr;
         for(uint32_t i=d.first;i<d.first+d.count;i+=3){
             std::array<Clip,16> a{},b{};size_t n=3;
-            for(unsigned j=0;j<3;++j)a[j]=transform(f.vertices[f.indices[i+j]],d.transform);
+            uint16_t mask=d.programmable?d.programmable->varying_mask:0;
+            for(unsigned j=0;j<3;++j){
+                auto idx=f.indices[i+j];
+                if(d.programmable){
+                    const auto& v=d.programmable->vertices[idx-d.programmable->first_vertex];
+                    a[j]={v.position[0],v.position[1],v.position[2],v.position[3],0,0,{},v.varying};
+                }else a[j]=transform(f.vertices[idx],d.transform);
+            }
             // Sutherland-Hodgman in clip space, including positive w.
             for(unsigned plane=0;plane<7&&n;++plane){
                 size_t out=0;
@@ -393,7 +452,7 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                     const auto& p=a[j];const auto& q=a[(j+1)%n];
                     float dp=clip_dist(p,plane),dq=clip_dist(q,plane);
                     if(dp>=0)b[out++]=p;
-                    if((dp>=0)!=(dq>=0))b[out++]=lerp(p,q,dp/(dp-dq));
+                    if((dp>=0)!=(dq>=0))b[out++]=lerp(p,q,dp/(dp-dq),mask);
                 }
                 if(out>12)throw std::logic_error("clipping invariant");
                 n=out;std::swap(a,b);
@@ -416,6 +475,7 @@ Frame clip_scissors(const Frame& frame,uint32_t w,uint32_t h){
         auto i=uint16_t(out.vertices.size());out.vertices.push_back(p.v);return i;
     };
     for(auto d:frame.draws){
+        if(d.programmable)throw std::invalid_argument("native clipper cannot lower programmable draw");
         auto sc=effective_scissor(d,w,h);
         if(sc.left==sc.right||sc.top==sc.bottom)continue;
         uint32_t original=d.first,end=original+d.count;

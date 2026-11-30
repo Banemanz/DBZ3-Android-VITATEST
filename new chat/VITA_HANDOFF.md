@@ -1436,3 +1436,52 @@ only runtime, original fixtures and documentation.
 **Private M26 VPK:** 5,378,687 bytes, SHA256
 `9efe6ce48f77e0271def58b37f3b2784b946f0fc878fedef6f9dd185a844b685`.
 Install over VRTP00001; preserve verified disc data.
+
+## M27 — batch programmable shader compatibility and inventory coverage
+
+User's M26 report moved beyond the initial clear and rejected a
+DRAW_INDX with VS 60 dwords and PS 33 dwords, two interpolators,
+full/mini packed vertex fetch on slot 95 and predicate-controlled
+fragment color arithmetic. Do not add another hardcoded shader
+signature. New source: `vita/{include/vita_recomp,src}/xenos_program.*`,
+integrated into `xenos_draw`, `render_core`, EDRAM bridge and GXM.
+It is a bounded CPU implementation of common Xenos ALU/EXEC/fetch
+instruction families and a real programmable reference raster path.
+Opt-in AOT mode mirrors native target contents to CPU before first
+generic draw, switches game target rendering to the reference
+renderer, then presents via native GXM output at 960x544. Native
+specialized renderer still works for existing native probe/fixtures.
+Do not infer real hardware speed from CPU fallback.
+
+Owner-local decoded PE batch audit `tools/vita/audit-shader-coverage.{cpp,py}`:
+108 distinct embedded shader containers, 74/74 PS and 34/34 VS
+structural decode, all 34 VS require runtime vertex fetch patching
+(no offline execution). Maximum 148 VS and 85 PS scheduled operations;
+59 PS sample textures and maximum 4 distinct texture slots. Actual
+runtime-constructed shaders may be absent from those containers.
+Private captured pair passed analytic predicate arithmetic, full/mini
+fetch and the exact reported state in a PM4 replay with synthetic
+vertex backing (640x480 EDRAM retired). No raw shader assets from
+the binary or owner-local logs are committed. Do not interpret
+these coverage results as validation of every runtime shader,
+descriptor, blend, or EDRAM transition.
+
+Detailed cross-platform contract and outstanding native compiler
+work are in vita/README.md M27. In particular CPU per-pixel execution
+is a temporary compatibility backend, not a 30/60fps expectation.
+Continue with native GXP compilation, sampler/format coverage,
+general EDRAM transfers and the high-level D3D interception plan.
+Preserve original owned-ISO verification.
+
+Final verification: host 281/281, loader/graphics 339/339, tooling
+11/11, 124,584 nearest-even arithmetic cases and native backing
+fixture passed. ARMv7 ELF hard-float and VPK archive validated,
+linked PPCFuncMappings and new shader runtime symbols confirmed.
+Private package VitaRecomp-M27-Local-AOT.vpk 5,402,067 bytes,
+SHA256 0cc63193b67f65508d101f1dcd8161f4d6f44fcb17fa5284c1ea5136a54e12b7.
+Build with VITA_LOCAL_AOT_OBJECT_DIR=out/vita/m20-private-objects
+and the existing pinned SDK/libvita2d/FFmpeg dependencies.
+Exact outputs: out/vita/m27-final-host, out/vita/m27-final-release;
+private audit/replay under out/vita/m27-private. User tests Vita3K
+with original import receipt; no owner ISO was available in this
+workspace and no in-game frame is claimed.

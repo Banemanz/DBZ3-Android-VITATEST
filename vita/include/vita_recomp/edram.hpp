@@ -2,7 +2,7 @@
 #include "xenos_draw.hpp"
 #include <bitset>
 namespace vita_recomp::render {
-// CPU oracle for independent tests, not used for GPU rendering on Vita.
+// CPU reference renderer and optional programmable compatibility backend.
 class ReferenceTargetRenderer final:public TargetRenderer {
 public:
     void submit(const TargetSpec&,const Frame&,bool preserve) override;
@@ -25,7 +25,7 @@ private:
 // scene retirement, rectangle resolves to guest-visible tiled texture memory.
 class EdramBridge final:public GpuRing::DrawSink {
 public:
-    explicit EdramBridge(TargetRenderer& backend):backend_(backend){targets_.reserve(max_targets);}
+    explicit EdramBridge(TargetRenderer& backend,bool programmable=false):backend_(backend){targets_.reserve(max_targets);pending_.enable_programmable(programmable);}
     bool draw(const GpuRing&,const GpuRing::DrawPacket&) override;
     bool complete()const noexcept override{return pending_.complete();}
     const char* failure_detail()const noexcept override{return error_.c_str();}

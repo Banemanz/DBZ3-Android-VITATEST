@@ -144,7 +144,7 @@ int main() {
             screen.message("LAUNCHING LOCAL AOT","ORIGINAL DISC INSTALL VERIFIED","EXPERIMENTAL BOOT. UNIMPLEMENTED IMPORTS STOP.","PLEASE WAIT");
             present_status();
             try{
-                render::GxmBackend graphics(address);
+                render::GxmBackend graphics(address,true,log);
                 run_local_aot(root,destination,graphics,log);
                 screen.message("AOT ENTRY RETURNED","SEE PROBE.LOG","SQUARE: RETRY","START: EXIT");
             }catch(const std::exception& e){

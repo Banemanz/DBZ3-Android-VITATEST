@@ -6,6 +6,8 @@
 #include <memory>
 #include <cstddef>
 #include <optional>
+#include <cstdio>
+#include "xenos_program.hpp"
 namespace vita_recomp::render {
 constexpr uint32_t width=960,height=544,display_pitch=1024;
 constexpr uint32_t max_vertices=65535,max_indices=196608,max_draws=1024;
@@ -44,6 +46,17 @@ struct StencilFace {
                reference==b.reference&&compare_mask==b.compare_mask&&write_mask==b.write_mask;
     }
 };
+struct Texture;
+struct ProgramSampler {std::shared_ptr<const Texture> texture;Filter filter=Filter::point;Address u=Address::clamp,v=Address::clamp;};
+struct ProgrammableDraw {
+    std::shared_ptr<const ShaderProgram> pixel;
+    ShaderUniforms uniforms;
+    std::array<ProgramSampler,32> samplers;
+    uint16_t varying_mask=0;
+    uint32_t first_vertex=0;
+    std::vector<ShaderVertex> vertices;
+};
+constexpr size_t max_program_bytes=8*1024*1024;
 struct Draw {
     uint32_t first,count;
     Material material;Blend blend;bool depth_write;
@@ -60,6 +73,9 @@ struct Draw {
     std::optional<uint32_t> blend_word{};
     StencilFace stencil_front{},stencil_back{}; // screen-space CCW and CW
     uint8_t color_mask=15; // Xenos R,G,B,A bits (GXM uses A,R,G,B).
+    std::shared_ptr<const ProgrammableDraw> programmable{};
+    std::optional<Depth> alpha_test{};
+    float alpha_ref=0;
 };
 uint32_t effective_blend_word(const Draw&) noexcept;
 bool valid_blend_word(uint32_t) noexcept;
@@ -139,7 +155,7 @@ std::vector<uint32_t> reference_draw(const Frame&,uint32_t w=width,uint32_t h=he
 #ifdef __vita__
 class GxmBackend final:public TargetRenderer {
 public:
-    explicit GxmBackend(void* restore_framebuffer);
+    explicit GxmBackend(void* restore_framebuffer,bool programmable=false,FILE* log=nullptr);
     ~GxmBackend();
     GxmBackend(const GxmBackend&)=delete;
     GxmBackend& operator=(const GxmBackend&)=delete;
@@ -152,10 +168,13 @@ public:
     bool present(std::shared_ptr<const Texture>) override;
     void present_target(const TargetSpec&);
     size_t native_resolve_samples() const noexcept;
+    bool software_mode() const noexcept;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     void* restore_;
+    bool programmable_;
+    FILE* log_;
     Impl& ensure();
 };
 struct GxmSceneStats {size_t frames,submits,resolves,resolve_hits,native_samples,presents;};

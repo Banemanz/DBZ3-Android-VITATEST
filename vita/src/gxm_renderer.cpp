@@ -589,25 +589,55 @@ public:
 struct GxmBackend::Impl {
     Renderer renderer;
     void* restore=nullptr;
+    ReferenceTargetRenderer shadow;
+    std::vector<TargetSpec> native_targets;
+    bool software=false;
     explicit Impl(void* p):restore(p){if(!p)throw std::invalid_argument("restore framebuffer required");renderer.init();}
     ~Impl(){if(restore){try{renderer.finish_display();present_display(restore);}catch(...){}}}
 };
-GxmBackend::GxmBackend(void* restore):restore_(restore){if(!restore)throw std::invalid_argument("restore framebuffer required");}
+GxmBackend::GxmBackend(void* restore,bool programmable,FILE* log):restore_(restore),programmable_(programmable),log_(log){if(!restore)throw std::invalid_argument("restore framebuffer required");}
 GxmBackend::Impl& GxmBackend::ensure(){
     if(!impl_)impl_=std::make_unique<Impl>(restore_);
     return *impl_;
 }
 GxmBackend::~GxmBackend()=default;
 void GxmBackend::draw(const Frame& frame){ensure().renderer.draw(frame);}
-void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve){ensure().renderer.submit(spec,frame,preserve);}
-void GxmBackend::discard(const TargetSpec& spec){ensure().renderer.discard(spec);}
-void GxmBackend::clear_depth(const TargetSpec& spec,float value,uint8_t stencil){ensure().renderer.clear_depth(spec,value,stencil);}
-Texture GxmBackend::snapshot(const TargetSpec& spec){return ensure().renderer.snapshot(spec);}
-std::shared_ptr<const Texture> GxmBackend::capture(const TargetSpec& spec){return ensure().renderer.capture(spec);}
+void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve){
+    auto& b=ensure();
+    if(programmable_){
+        bool generic=std::any_of(frame.draws.begin(),frame.draws.end(),[](const Draw& d){return bool(d.programmable);});
+        if(generic&&!b.software){
+            for(const auto& t:b.native_targets)b.renderer.discard(t);
+            b.native_targets.clear();b.software=true;
+            if(log_){std::fprintf(log_,"AOT GRAPHICS PROGRAMMABLE CPU FALLBACK (GXM SCANOUT)\n");std::fflush(log_);}
+        }
+        b.shadow.submit(spec,frame,preserve);
+        if(b.software)return;
+    }
+    b.renderer.submit(spec,frame,preserve);
+    if(programmable_&&std::find(b.native_targets.begin(),b.native_targets.end(),spec)==b.native_targets.end())b.native_targets.push_back(spec);
+}
+void GxmBackend::discard(const TargetSpec& spec){
+    auto& b=ensure();
+    if(programmable_)b.shadow.discard(spec);
+    if(!b.software){
+        b.renderer.discard(spec);
+        auto it=std::find(b.native_targets.begin(),b.native_targets.end(),spec);
+        if(it!=b.native_targets.end())b.native_targets.erase(it);
+    }
+}
+void GxmBackend::clear_depth(const TargetSpec& spec,float value,uint8_t stencil){
+    auto& b=ensure();
+    if(programmable_)b.shadow.clear_depth(spec,value,stencil);
+    if(!b.software)b.renderer.clear_depth(spec,value,stencil);
+}
+Texture GxmBackend::snapshot(const TargetSpec& spec){auto& b=ensure();return b.software?b.shadow.snapshot(spec):b.renderer.snapshot(spec); }
+std::shared_ptr<const Texture> GxmBackend::capture(const TargetSpec& spec){auto& b=ensure();return b.software?b.shadow.capture(spec):b.renderer.capture(spec); }
 bool GxmBackend::present(std::shared_ptr<const Texture> image){
     draw(texture_frame(std::move(image)));return true;
 }
-void GxmBackend::present_target(const TargetSpec& spec){ensure().renderer.present_target(spec);}
+void GxmBackend::present_target(const TargetSpec& spec){auto& b=ensure();if(b.software)present(b.shadow.capture(spec));else b.renderer.present_target(spec); }
+bool GxmBackend::software_mode()const noexcept{return impl_&&impl_->software;}
 size_t GxmBackend::native_resolve_samples()const noexcept{return impl_?impl_->renderer.native_resolve_samples():0;}
 GxmSceneStats show_gxm_scene(GxmBackend& backend){
     EdramFixture fixture(backend);

@@ -676,3 +676,89 @@ commands, exact toolchain/SDK pins, limitations and milestones.
   archive integrity passed, only generic probe with MIT libvita2d
   license. No physical or Vita3K execution established. M12 leaves
   installer, original media validation and import inventory unchanged.
+
+## M13 — single-sample EDRAM targets, copy mode and actual scene retirement
+
+- `TargetSpec` describes color/depth tile bases, guest pixel pitch and
+  explicit viewport extent. Tile span = ceil(pitch/80)*ceil(height/16)
+  for 32bpp 1xAA; require ranges disjoint and within 2048 tiles. At
+  most four persistent color/depth mappings. Reject cross-target and
+  same-target aliasing, wrapping, format reinterpretation, non-RGBA8,
+  non-D24S8, nonzero window offsets, HiZ, MSAA or partial scissors.
+  Extents currently <=1024x1024 and must be explicit full viewport.
+- `EdramBridge` accepts mode 4 draws using the existing verified shader
+  subset, with target dimensions propagated into XenosDrawBridge.
+  Switches and explicit waits call backend submit; no acknowledgement
+  until it returns retired. GpuRing::DrawSink::synchronize() defaults
+  to complete() so old asynchronous sinks still block. EVENT_WRITE
+  shader completion and WAIT_FOR_IDLE now support actual mid-frame
+  flush. Ring reinitialization also refuses accepted unretired work.
+- `TargetRenderer` contract has submit(spec,frame,preserve) and
+  snapshot(spec). Host ReferenceTargetRenderer retains pixels and
+  depth across scene breaks. GXM native stores and loads the depth
+  attachment, uses two GPU color surfaces per target and explicitly
+  restores the prior one with a textured quad if necessary; no
+  undocumented color load assumption. Initial target color opaque
+  black / depth one is a probe convention, not actual reset semantics.
+  Full opaque target overwrite proved from clip-space corner coverage
+  and shared diagonal skips the restore and reuses the same buffer.
+  Native final presentation samples the GPU color directly, no final
+  image CPU round trip. Synchronous GXM finish is required for now.
+- Mode 6 rectangle-list auto-index (0,1,2) copy path reads three
+  independent float2 vertices from VF0, delimits the rectangle, applies
+  D3D half-pixel correction, restricts to integral 8-aligned coordinates
+  inside full-target screen/window scissors. RT0 sample0, raw or
+  identity-convert RGBA8, tiled destination, dword endian modes 0..3,
+  optional R/B swap; no shifted base/depth/MSAA/other packing. Full
+  resolve may clear both color and depth afterward, restrict D24 to
+  1.0 and stencil zero and require replicated color-clear registers.
+  Partial or separate depth/color clears refused. Resolve destination
+  range validated writable and contiguous before submitting, excludes
+  ring, indirect buffers and read pointer writeback. Nonmatching state
+  stops at draw packet, backend exceptions fail rather than pretend
+  completion. Preserve all destination bytes outside copied rectangle.
+- Four-pixel RGBA8 microtile segments are contiguous. Resolve now
+  calculates address once per 16 bytes, swaps dwords, copies whole
+  segment. Direct RGBA8 decode writes to final uint32_t image, eliminates
+  intermediate linear byte buffer and extra decoder copy; tests cover
+  odd widths, macro boundaries, all four endian modes and linear/tiled.
+  BC1/2/3, RGB565, swizzle behavior retained. No SIMD hand assembly
+  required. CPU readback and retiling remain necessary for this explicit
+  guest-visible resolve; native GPU-to-GPU aliasing and deferred memory
+  visibility are the next optimization.
+- Native Triangle probe uses EdramFixture: independent 128x96 offscreen
+  textured planes, actual WAIT_FOR_IDLE and shader event, second
+  depth-tested plane, resolve to guest tiled texture, full clear, then a
+  960x544 composition target and direct GXM display. Both shader plans
+  reused, 4 retired scenes/frame. Host test proves exact pixel-for-pixel
+  composition, depth across scene retire (near geometry wins), clear
+  after resolve, repeated ring wraps, partial rectangle raw copy and R/B
+  swap, sentinel preservation, rejection of command ring destination.
+  Host output `host-import-screen.ppm.edram-target.ppm` (128x96) and
+  `host-import-screen.ppm.edram-composite.ppm` (960x544).
+  These are independent CPU rasterizer results, not emulator captures.
+- Relevant sources: pinned ReXGlue `registers.h`, `xenos.h` and
+  `register_table.inc`, Xenia GPU draw_util.cc/GetResolveInfo (public
+  rectangle geometry, half-pixel, EDRAM/resolve register meanings),
+  VitaSDK gxm.h, libvita2d render target creation. Independent protocol
+  implementation; no title-derived shader, game code, media or AOT.
+
+### M13 verification
+
+- Real SDK Linux 209/209 runtime, 205/205 loader/render/storage checks,
+  7/7 Python overlay checks. Synthetic ASan/UBSan 204/204 runtime and
+  205/205 loader/render/storage, 7/7 overlays with leak detection
+  disabled. No regression in previous M12 test suite.
+- CPU-only benchmark `VITA_FETCH_BASELINE=8c666f8 bash
+  tools/vita/bench-fetch.sh`: 64 960x544 tiled RGBA8 mode2 decodes per
+  run, 3 repeated runs, identical 274359863712 checksum. Median
+  7.091 ms baseline and 1.328 ms current (~5.3x) in the reproducible
+  script; another run under variable concurrent load was ~6.8x.
+  Excludes resolve write, guest work, rasterization, actual GPU,
+  display/vblank and Vita hardware. No 60 FPS measurement.
+- Next GPU blockers: overlapping/retargeted EDRAM mappings, resolution
+  and viewport/scissor changes, copy conversion/clear variants,
+  GPU-resident resolve aliases with safe deferred guest RAM writeback,
+  wider shader/texture/state coverage, guest GPU IRQ/swap/vblank.
+  No title execution proof; mandatory disc installer unchanged.
+- Final cross-compile: VitaSDK ARMv7 hard-float EABI5 ELF and synthetic probe VPK archive verified; the latter is kept as an internal build check, not an in-game playable package.

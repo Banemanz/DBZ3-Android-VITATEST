@@ -23,10 +23,15 @@ public:
         virtual ~DrawSink()=default;
         virtual bool draw(const GpuRing&,const DrawPacket&)=0;
         virtual bool complete()const noexcept=0;
+        // Default asynchronous sink still blocks; an executing backend may
+        // submit and retire pending work synchronously before acknowledging.
+        virtual bool synchronize(){return complete();}
     };
     void set_draw_sink(DrawSink* sink)noexcept{sink_=sink;}
     Shader shader(unsigned stage)const{return stage<2?shaders_[stage]:Shader{};}
     const uint8_t* physical_read(uint32_t address,uint32_t bytes)const;
+    // Guarded write span: rejects overlap with command and writeback memory.
+    uint8_t* physical_write(uint32_t address,uint32_t bytes)const;
     std::vector<uint32_t> indices(const DrawPacket&)const;
     static constexpr uint32_t mmio_base=0x7fc80000,reg_base=0x1c0,reg_control=0x1c1,
         reg_readback=0x1c3,reg_read=0x1c4,reg_write=0x1c5;

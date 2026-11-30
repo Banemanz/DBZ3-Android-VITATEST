@@ -13,8 +13,18 @@ uint32_t reg(const GpuRing& ring,uint32_t n){
 uint32_t align_up(uint32_t v,uint32_t n){return (v+n-1)&~(n-1);}
 constexpr unsigned endian_xor[]={0,1,3,2};
 uint32_t word_le(const uint8_t* raw,unsigned endian){
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    uint32_t word;std::memcpy(&word,raw,4);
+    switch(endian){
+        case 1:return ((word&0x00ff00ffu)<<8)|((word&0xff00ff00u)>>8);
+        case 2:return __builtin_bswap32(word);
+        case 3:return (word<<16)|(word>>16);
+        default:return word;
+    }
+#else
     return uint32_t(raw[0^endian_xor[endian]])|uint32_t(raw[1^endian_xor[endian]])<<8|
            uint32_t(raw[2^endian_xor[endian]])<<16|uint32_t(raw[3^endian_xor[endian]])<<24;
+#endif
 }
 uint32_t format_bytes(uint32_t format){
     switch(format){case 6:case 7:case 25:case 31:case 36:return 4;case 26:case 32:case 37:return 8;case 57:return 12;case 38:return 16;default:throw std::invalid_argument("unsupported vertex format");}
@@ -145,19 +155,38 @@ uint32_t texture_extent(const TextureFetch& f){return layout(f).span;}
 Texture read_texture(const GpuRing& ring,const TextureFetch& f){
     auto [cols,rows,unit,pitch_blocks,row_bytes,span]=layout(f);
     auto raw=ring.physical_read(f.physical,span);
-    // Apply byte-lane endian permutation to the original storage, then
-    // untile individual blocks; RGB565 decoder uses big-endian words.
-    std::vector<uint8_t> linear(size_t(cols)*rows*unit);
-    for(uint32_t y=0;y<rows;++y)for(uint32_t x=0;x<cols;++x){
-        uint32_t at=f.tiled?xenos_tiled_offset(x,y,pitch_blocks,unit):y*row_bytes+x*unit;
-        auto dst=linear.data()+(size_t(y)*cols+x)*unit;
-        for(uint32_t i=0;i<unit;++i){
-            uint32_t lane=(at+i)^endian_xor[f.endian];
-            if(lane>=span)throw std::invalid_argument("tiled texture extent");
-            dst[i^(f.format==TextureFormat::rgb565_be?1u:0u)]=raw[lane];
+    Texture tex;
+    if(f.format==TextureFormat::rgba8){
+        // RGBA8 has four adjacent pixels per 16-byte microtile segment.
+        // Bypass the intermediate linear byte image and its second copy.
+        tex={f.width,f.height,std::vector<uint32_t>(size_t(cols)*rows)};
+        for(uint32_t y=0;y<rows;++y)for(uint32_t x=0;x<cols;){
+            unsigned count=std::min(4u,cols-x);
+            uint32_t at=f.tiled?xenos_tiled_offset(x,y,pitch_blocks,4):y*row_bytes+x*4;
+            if(uint64_t(at)+count*4>span)throw std::invalid_argument("RGBA tiled extent");
+            auto dst=tex.rgba.data()+size_t(y)*cols+x;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+            if(!f.endian)std::memcpy(dst,raw+at,count*4);
+            else
+#endif
+                for(unsigned i=0;i<count;++i)dst[i]=word_le(raw+at+i*4,f.endian);
+            x+=count;
         }
+    }else{
+        // Apply byte-lane endian permutation to the original storage, then
+        // untile individual blocks; RGB565 decoder uses big-endian words.
+        std::vector<uint8_t> linear(size_t(cols)*rows*unit);
+        for(uint32_t y=0;y<rows;++y)for(uint32_t x=0;x<cols;++x){
+            uint32_t at=f.tiled?xenos_tiled_offset(x,y,pitch_blocks,unit):y*row_bytes+x*unit;
+            auto dst=linear.data()+(size_t(y)*cols+x)*unit;
+            for(uint32_t i=0;i<unit;++i){
+                uint32_t lane=(at+i)^endian_xor[f.endian];
+                if(lane>=span)throw std::invalid_argument("tiled texture extent");
+                dst[i^(f.format==TextureFormat::rgb565_be?1u:0u)]=raw[lane];
+            }
+        }
+        tex=decode_texture_linear(linear.data(),linear.size(),f.width,f.height,f.format);
     }
-    auto tex=decode_texture_linear(linear.data(),linear.size(),f.width,f.height,f.format);
     // R5G6B5 Xenos stores R in the low bits and replicates B in W
     // before the descriptor swizzle; the linear decoder uses RGB565.
     if(f.format==TextureFormat::rgb565_be)for(auto& px:tex.rgba){

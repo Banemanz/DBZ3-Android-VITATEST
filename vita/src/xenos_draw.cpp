@@ -1,4 +1,5 @@
 #include "vita_recomp/xenos_draw.hpp"
+#include "vita_recomp/edram.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -23,16 +24,16 @@ template<class T>void grow(std::vector<T>& v,size_t n,size_t max){
     size_t needed=v.size()+n;
     if(needed>v.capacity())v.reserve(std::min(max,std::max(needed,v.capacity()*2)));
 }
-Draw state(const GpuRing& ring){
+Draw state(const GpuRing& ring,uint32_t w,uint32_t h){
     Draw d{0,0,Material::color,Blend::opaque,false};
     // A single externally bound color/depth target, complete viewport,
     // no stencil/alpha test/restart/tessellation/scissor subrect support.
     if(mandatory(ring,0x2208)!=4||mandatory(ring,0x2104)!=15||
        mandatory(ring,0x2202)!=0||mandatory(ring,0x2206)!=0x3f||
-       as_float(mandatory(ring,0x210f))!=width*.5f||as_float(mandatory(ring,0x2110))!=width*.5f||
-       as_float(mandatory(ring,0x2111))!=-height*.5f||as_float(mandatory(ring,0x2112))!=height*.5f||
+       as_float(mandatory(ring,0x210f))!=w*.5f||as_float(mandatory(ring,0x2110))!=w*.5f||
+       as_float(mandatory(ring,0x2111))!=-h*.5f||as_float(mandatory(ring,0x2112))!=h*.5f||
        as_float(mandatory(ring,0x2113))!=1||as_float(mandatory(ring,0x2114))!=0||
-       mandatory(ring,0x2081)!=0x80000000u||mandatory(ring,0x2082)!=(width|(height<<16)))
+       mandatory(ring,0x2081)!=0x80000000u||mandatory(ring,0x2082)!=(w|(h<<16)))
         throw std::invalid_argument("unsupported target state");
     uint32_t mode=mandatory(ring,0x2205),z=mandatory(ring,0x2200),blend=mandatory(ring,0x2201);
     if((mode&~7u)||(mode&3)==3||(z&~0x76u))throw std::invalid_argument("unsupported raster state");
@@ -50,12 +51,10 @@ Draw state(const GpuRing& ring){
     return d;
 }
 }
-void XenosDrawBridge::begin(uint32_t clear){
-    if(recording_||in_flight_)throw std::logic_error("GPU frame still active");
-    frame_={};frame_bytes_=0;recording_=true;
-    frame_.vertices={{-1,1,1,clear,0,0},{1,1,1,clear,0,0},{1,-1,1,clear,0,0},{-1,-1,1,clear,0,0}};
-    frame_.indices={0,1,2,0,2,3};
-    Draw d{0,6,Material::color,Blend::opaque,false};d.depth=Depth::always;frame_.draws.push_back(d);
+void XenosDrawBridge::begin(uint32_t clear,uint32_t w,uint32_t h,bool seed){
+    if((recording_&&!frame_.draws.empty())||in_flight_)throw std::logic_error("GPU frame still active");
+    if(!w||!h||w>1024||h>1024)throw std::invalid_argument("draw target dimensions");
+    frame_=seed?clear_frame(clear):Frame{};frame_bytes_=0;recording_=true;width_=w;height_=h;
 }
 std::shared_ptr<const Texture> XenosDrawBridge::cached_texture(const GpuRing& r,const TextureFetch& desc){
     auto extent=texture_extent(desc);
@@ -99,7 +98,7 @@ bool XenosDrawBridge::draw(const GpuRing& ring,const GpuRing::DrawPacket& packet
         const auto& plan=cached_plan(vs,ps);
         if(!plan)return false;
         const auto& p=*plan;
-        Draw d=state(ring);
+        Draw d=state(ring,width_,height_);
         if(p.matrix)for(unsigned i=0;i<4;++i)for(unsigned j=0;j<4;++j)
             d.transform[j*4+i]=as_float(mandatory(ring,0x4000+4*p.matrix_constants[i]+j));
         auto pos=vertex_fetch(ring,p.position.slot),var=vertex_fetch(ring,p.varying.slot);
@@ -277,5 +276,142 @@ Frame Pm4Fixture::frame(float phase){
     auto result=ring_.pump();
     if(result.state!=GpuRing::State::idle)throw std::runtime_error("PM4 fixture draw rejected at "+std::to_string(result.header));
     return bridge_.finish();
+}
+// A separate original, non-title multipass fixture exercises target switching,
+// shader events, resolves, cleared depth, and texture reuse from guest RAM.
+EdramFixture::EdramFixture(TargetRenderer& renderer)
+    :memory_(512*1024),physical_(memory_),ring_(memory_,physical_),backend_(renderer),bridge_(renderer){
+    virt_=physical_.allocate(0x20000,4,0,0xffffffff,4096);
+    if(!virt_)throw std::runtime_error("EDRAM fixture allocation");
+    base_=physical_.physical_address(virt_);
+    ring_.initialize(base_,9);ring_.enable_writeback(base_+0x1000,2);ring_.set_draw_sink(&bridge_);
+    float xyz[4][3]={{-1,1,0},{1,1,0},{-1,-1,0},{1,-1,0}};
+    constexpr uint16_t one=0x3c00;
+    uint16_t uv[4][2]={{0,0},{one,0},{0,one},{one,one}};
+    for(unsigned i=0;i<4;++i){
+        for(unsigned j=0;j<3;++j)memory_.store<uint32_t>(virt_+0x2000+i*12+j*4,bits(xyz[i][j]));
+        memory_.store<uint32_t>(virt_+0x2100+i*4,uint32_t(uv[i][0])|(uint32_t(uv[i][1])<<16));
+    }
+    // Separate patterned RGBA texture. Unequal edges distinguish orientation
+    // and R/B swaps after resolve.
+    for(unsigned y=0;y<64;++y)for(unsigned x=0;x<64;++x){
+        uint32_t rgba=(((x/8)^(y/8))&1)?0xffe58430u:0xff28685du;
+        if(x<6)rgba=0xff2840e0u;
+        if(y<5)rgba=0xff83d4e0u;
+        memory_.store<uint32_t>(virt_+0x4000+xenos_tiled_offset(x,y,64,4),rgba);
+    }
+    float rectangle[6]={-.5f,-.5f,127.5f,-.5f,-.5f,95.5f};
+    for(unsigned i=0;i<6;++i)memory_.store<uint32_t>(virt_+0x2300+i*4,bits(rectangle[i]));
+    auto vs=vertex_code();
+    for(size_t i=0;i<vs.size();++i)memory_.store<uint32_t>(virt_+0x3000+i*4,vs[i]);
+    packet(commands_,0x27,{base_+0x3000,uint32_t(vs.size())});
+    registers(commands_,0x2200,{0x36,0x00010001,0});
+    registers(commands_,0x2205,{0,0x3f});
+    registers(commands_,0x2100,{0xffffff,0,0});
+    registers(commands_,0x2104,{15});
+    execute();
+}
+void EdramFixture::execute(){
+    for(auto v:commands_){memory_.store<uint32_t>(virt_+4*wptr_,v);wptr_=(wptr_+1)%1024;}
+    commands_.clear();ring_.submit(wptr_);
+    auto result=ring_.pump();
+    if(result.state!=GpuRing::State::idle)
+        throw std::runtime_error("EDRAM fixture ring stopped at "+std::to_string(result.header)+" cursor "+std::to_string(ring_.read_pointer()));
+}
+void EdramFixture::render(float phase){
+    auto bind_target=[&](const TargetSpec& t){
+        registers(commands_,0x2000,{t.pitch,t.color_base,t.depth_base});
+        registers(commands_,0x200e,{0,t.width|(t.height<<16)});
+        registers(commands_,0x2080,{0,0x80000000u,t.width|(t.height<<16)});
+        registers(commands_,0x210f,{bits(t.width*.5f),bits(t.width*.5f),
+            bits(-t.height*.5f),bits(t.height*.5f),bits(1),bits(0)});
+        registers(commands_,0x2208,{4});
+    };
+    auto bind_vertices=[&]{
+        packet(commands_,0x2d,{1u<<16,(base_+0x2000)|3u,(12u<<2)|2u,(base_+0x2100)|3u,(4u<<2)|2u});
+    };
+    auto bind_texture=[&](uint32_t addr,uint32_t w,uint32_t h,uint32_t endian){
+        uint32_t address=2u|((w/32)<<22)|(1u<<31),filter=1u<<19|1u<<21;
+        if(w==128){address|=(2u<<10)|(2u<<13);filter=0;} // exact nearest composition
+        packet(commands_,0x2d,{(1u<<16)|6u,address,
+            ((base_+addr)&0xfffff000u)|6u|(endian<<6),(w-1)|((h-1)<<13),
+            0x688u<<1|filter,0,1u<<9});
+    };
+    auto upload=[&](bool tint){
+        auto ps=pixel_code(tint);
+        commands_.push_back(header(0x2b,uint32_t(ps.size()+2)));commands_.push_back(1);
+        commands_.push_back(ps.size());commands_.insert(commands_.end(),ps.begin(),ps.end());
+    };
+    auto matrix=[&](float sx,float sy,float x,float y,float z,float wave=0){
+        float row[16]={sx,0,0,x,0,sy,0,y,0,0,0,z,wave,0,0,1};
+        commands_.push_back(header(0x2d,17));commands_.push_back(0);
+        for(float v:row)commands_.push_back(bits(v));
+    };
+    auto draw=[&]{packet(commands_,0x36,{(4u<<16)|6u|(2u<<6)});};
+    bind_target(small_target);bind_vertices();bind_texture(0x4000,64,64,2);
+    registers(commands_,0x2200,{0x36,0x00010001,0});
+    upload(false);matrix(.72f,.76f,-.18f,.06f,.2f,.08f*std::sin(phase));draw();
+    // This is an actual mid-frame retirement, not an idle bit override.
+    packet(commands_,0x26,{0});
+    packet(commands_,0x58,{3,(base_+0x1010)|2u,0x6070a0b0});
+    upload(true);
+    packet(commands_,0x2d,{1024+3*4,bits(.5f),bits(1.f),bits(.25f),bits(1.f)});
+    matrix(.72f,.72f,.27f,-.18f,.8f);draw();
+    // First target resolves into an actual guest-owned tiled texture.
+    float rectangle[6]={-.5f,-.5f,127.5f,-.5f,-.5f,95.5f};
+    for(unsigned i=0;i<6;++i)memory_.store<uint32_t>(virt_+0x2300+i*4,bits(rectangle[i]));
+    registers(commands_,0x2208,{6});
+    registers(commands_,0x2302,{0});
+    registers(commands_,0x2318,{0x100300u,base_+0x8000,128u|(96u<<16),6u<<7|2u});
+    registers(commands_,0x231d,{0xffffff00u,0xff211b16u,0xff211b16u});
+    packet(commands_,0x2d,{1u<<16,(base_+0x2300)|3u,(6u<<2)|2u});
+    packet(commands_,0x36,{(3u<<16)|8u|(2u<<6)});
+    // A full-screen second target samples the resolved surface, with depth
+    // disabled because this is a composition pass.
+    bind_target(big_target);bind_vertices();bind_texture(0x8000,128,96,2);
+    registers(commands_,0x2200,{0,0x00010001,0});
+    upload(false);matrix(1,1,0,0,.5f);draw();
+    packet(commands_,0x26,{0});
+    execute();
+    if(fence_value()!=0x6070a0b0||!bridge_.complete())
+        throw std::runtime_error("EDRAM fixture did not retire");
+}
+Texture EdramFixture::frame(float phase){render(phase);return backend_.snapshot(big_target);}
+Texture EdramFixture::resolved_texture()const{
+    TextureFetch f{};f.physical=base_+0x8000;f.width=128;f.height=96;f.pitch=128;f.endian=2;
+    f.swizzle=0x688;f.tiled=true;return read_texture(ring_,f);
+}
+uint32_t EdramFixture::fence_value()const{return memory_.load<uint32_t>(virt_+0x1010);}
+void EdramFixture::partial_commands(uint32_t dest){
+    // Half-pixel coordinates are exact multiples of the resolve alignment
+    // after correction. Independent subrectangle and raw copy, R/B swap.
+    float rectangle[6]={7.5f,7.5f,47.5f,7.5f,7.5f,31.5f};
+    for(unsigned i=0;i<6;++i)memory_.store<uint32_t>(virt_+0x2300+i*4,bits(rectangle[i]));
+    const auto& t=small_target;
+    registers(commands_,0x2000,{t.pitch,t.color_base,t.depth_base});
+    registers(commands_,0x200e,{0,t.width|(t.height<<16)});
+    registers(commands_,0x2080,{0,0x80000000u,t.width|(t.height<<16)});
+    registers(commands_,0x2208,{6});
+    registers(commands_,0x2302,{0});
+    registers(commands_,0x2318,{0,dest,128u|(96u<<16),6u<<7|3u|(1u<<24)});
+    packet(commands_,0x2d,{1u<<16,(base_+0x2300)|3u,(6u<<2)|2u});
+    packet(commands_,0x36,{(3u<<16)|8u|(2u<<6)});
+}
+Texture EdramFixture::partial_resolve(){
+    constexpr uint32_t dest=0x14000;
+    std::vector<uint8_t> sentinel(128*96*4,0xa5);
+    memory_.write(virt_+dest,sentinel.data(),sentinel.size());
+    partial_commands(base_+dest);execute();
+    TextureFetch f{};f.physical=base_+dest;f.width=128;f.height=96;f.pitch=128;
+    f.endian=3;f.swizzle=0x688;f.tiled=true;return read_texture(ring_,f);
+}
+bool EdramFixture::reject_overlapping_resolve(){
+    partial_commands(base_);
+    // Submit once; a failed copy must stop precisely at its draw packet.
+    auto expected=(wptr_+commands_.size()-2)%1024;
+    for(auto v:commands_){memory_.store<uint32_t>(virt_+4*wptr_,v);wptr_=(wptr_+1)%1024;}
+    commands_.clear();ring_.submit(wptr_);
+    auto result=ring_.pump();
+    return result.state==GpuRing::State::unsupported&&ring_.read_pointer()==expected&&ring_.pending();
 }
 }

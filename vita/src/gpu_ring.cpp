@@ -27,7 +27,7 @@ void GpuRing::initialize(uint32_t physical,uint32_t log2){
     if(log2<3||log2>17)throw std::invalid_argument("GPU ring size");
     uint32_t bytes=1u<<(log2+3);
     uint32_t address=mapped(physical,bytes,false);
-    if(pending())throw std::runtime_error("GPU ring reinitialize with pending work");
+    if(pending()||(sink_&&!sink_->complete()))throw std::runtime_error("GPU ring reinitialize with pending work");
     auto regs=std::make_unique<Registers>();
     auto init=[&](uint32_t i,uint32_t v){regs->value[i]=v;regs->valid[i]=true;};
     init(reg_base,physical);init(reg_control,log2);init(reg_read,0);init(reg_write,0);init(reg_readback,0);
@@ -77,6 +77,11 @@ uint32_t GpuRing::word(uint32_t i)const{
 }
 const uint8_t* GpuRing::physical_read(uint32_t p,uint32_t bytes)const{
     return static_cast<const uint8_t*>(memory_.raw_read(mapped(p,bytes,false),bytes,4));
+}
+uint8_t* GpuRing::physical_write(uint32_t p,uint32_t bytes)const{
+    auto a=mapped(p,bytes,true);
+    if(!safe_write(a,bytes))throw std::invalid_argument("GPU write overlaps command memory");
+    return memory_.raw_write(a,bytes,4);
 }
 bool GpuRing::register_range(uint32_t offset,uint32_t count,bool typed,uint32_t& first)const{
     if(!count)return false;
@@ -142,7 +147,9 @@ bool GpuRing::accept_draw(uint32_t op,uint32_t count){
         if(d.dma_words<d.count||d.address&3)return false;
         (void)physical_read(d.address,(d.count*d.index_bytes+3)&~3u);
     }
-    if(at!=count+1||!sink_||!shaders_[0]||!shaders_[1]||!sink_->draw(*this,d))return false;
+    uint32_t mode=0;
+    (void)read_register(0x2208,mode);
+    if(at!=count+1||!sink_||(mode!=6&&(!shaders_[0]||!shaders_[1]))||!sink_->draw(*this,d))return false;
     store_register(0x21fc,d.initiator);
     if(d.source==0){
         store_register(0x21fa,d.address);
@@ -247,12 +254,12 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
                 if(count!=3||(word(1)!=2&&word(1)!=3)||!sink_)return unsupported();
                 uint32_t p=word(2),dst=mapped(p&~3u,4,true);
                 if(!safe_write(dst,4))return unsupported();
-                if(!sink_->complete()){writeback(false);return {State::blocked,consumed,header};}
+                if(!sink_->synchronize()){writeback(false);return {State::blocked,consumed,header};}
                 memory_.store<uint32_t>(dst,bswap(gpu_swap(word(3),p&3)));
                 store_register(0x21f9,word(1));
             }else if(op==0x26){ // WAIT_FOR_IDLE
                 if(count!=1||word(1)||!sink_)return unsupported();
-                if(!sink_->complete()){writeback(false);return {State::blocked,consumed,header};}
+                if(!sink_->synchronize()){writeback(false);return {State::blocked,consumed,header};}
             }else if(op==0x45){ // conditional write
                 if(count!=6)return unsupported();
                 uint32_t info=word(1),p=word(2),ref=word(3),mask=word(4),dst=word(5),v=0;

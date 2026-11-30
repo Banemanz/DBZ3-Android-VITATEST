@@ -20,6 +20,36 @@ void quad(Frame& f,float x,float y,float w,float h,float z,uint32_t c,Material m
     f.draws.push_back({first,6,m,b,depth});
 }
 }
+uint32_t target_tiles(const TargetSpec& t){
+    if(!t.width||!t.height||t.width>1024||t.height>1024||t.pitch<t.width||t.pitch>1024)
+        throw std::invalid_argument("invalid target dimensions");
+    return ((t.pitch+79)/80)*((t.height+15)/16);
+}
+void validate_target(const TargetSpec& t){
+    auto n=target_tiles(t);
+    if(t.color_base>=2048||t.depth_base>=2048||t.color_base+n>2048||t.depth_base+n>2048||
+       (t.color_base<t.depth_base+n&&t.depth_base<t.color_base+n))
+        throw std::invalid_argument("target EDRAM extent/alias");
+}
+bool targets_overlap(const TargetSpec& a,const TargetSpec& b){
+    validate_target(a);validate_target(b);
+    auto an=target_tiles(a),bn=target_tiles(b);
+    for(auto x:{a.color_base,a.depth_base})for(auto y:{b.color_base,b.depth_base})
+        if(x<y+bn&&y<x+an)return true;
+    return false;
+}
+Frame clear_frame(uint32_t color){
+    Frame f;
+    quad(f,-1,1,2,2,1,color,Material::color,Blend::opaque,false);
+    f.draws[0].depth=Depth::always;
+    return f;
+}
+Frame texture_frame(Texture image){
+    Frame f;f.texture=std::move(image);
+    quad(f,-1,1,2,2,.5f,0xffffffff,Material::texture,Blend::opaque,false);
+    f.draws[0].depth=Depth::always;
+    validate(f);return f;
+}
 uint32_t texture_pitch(uint32_t w){
     if(!w||w>1024)throw std::invalid_argument("invalid texture width");
     return (w+7u)&~7u;
@@ -142,10 +172,36 @@ Pixel sample(const Texture& t,float u,float v,const Draw& d){
     return {f(p.r,q.r,r.r,s.r),f(p.g,q.g,r.g,s.g),f(p.b,q.b,r.b,s.b),f(p.a,q.a,r.a,s.a)};
 }
 }
-std::vector<uint32_t> reference_draw(const Frame& f,uint32_t w,uint32_t h){
+bool fully_overwrites_target(const Frame& f) noexcept{
+    if(f.draws.empty())return false;
+    const auto& d=f.draws.front();
+    if(d.count!=6||uint64_t(d.first)+6>f.indices.size()||d.blend!=Blend::opaque||
+       d.cull!=Cull::none||d.depth!=Depth::always)return false;
+    unsigned masks[2]={};
+    for(unsigned i=0;i<6;++i){
+        auto index=f.indices[d.first+i];
+        if(index>=f.vertices.size())return false;
+        auto p=transform(f.vertices[index],d.transform);
+        if(!std::isfinite(p.w)||p.w<=0||!std::isfinite(p.z)||p.z<0||p.z>p.w||
+           (p.x!=p.w&&p.x!=-p.w)||(p.y!=p.w&&p.y!=-p.w))return false;
+        unsigned bit=1u<<((p.x==p.w?1:0)|(p.y==p.w?2:0));
+        if(masks[i/3]&bit)return false;
+        masks[i/3]|=bit;
+    }
+    // Opposite corners of the NDC rectangle must form the shared edge.
+    auto shared=masks[0]&masks[1];
+    return (masks[0]|masks[1])==15&&(shared==6||shared==9);
+}
+void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32_t h,bool preserve){
     validate(f);if(!w||!h||w>2048||h>2048)throw std::invalid_argument("invalid reference target");
-    std::vector<uint32_t> pixels(size_t(w)*h,0xff000000);
-    std::vector<float> depth(pixels.size(),1.f);
+    auto& pixels=surface.color.rgba;auto& depth=surface.depth;
+    if(preserve){
+        if(surface.color.width!=w||surface.color.height!=h||pixels.size()!=size_t(w)*h||depth.size()!=pixels.size())
+            throw std::invalid_argument("reference target preservation");
+    }else{
+        surface.color={w,h,std::vector<uint32_t>(size_t(w)*h,0xff000000)};
+        depth.assign(pixels.size(),1.f);
+    }
     struct P {float x,y,z,iw,u,v;Pixel c;};
     auto convert=[&](const Clip& v){float iw=1/v.w;return P{(v.x*iw+1)*.5f*w,(1-v.y*iw)*.5f*h,v.z*iw,iw,v.u,v.v,v.c};};
     auto edge=[](const P& a,const P& b,float x,float y){return (x-a.x)*(b.y-a.y)-(y-a.y)*(b.x-a.x);};
@@ -203,6 +259,10 @@ std::vector<uint32_t> reference_draw(const Frame& f,uint32_t w,uint32_t h){
             for(size_t j=1;j+1<n;++j)triangle(p,convert(a[j]),convert(a[j+1]),d,tex);
         }
     }
-    return pixels;
+}
+std::vector<uint32_t> reference_draw(const Frame& f,uint32_t w,uint32_t h){
+    ReferenceSurface surface;
+    reference_submit(f,surface,w,h,false);
+    return std::move(surface.color.rgba);
 }
 }

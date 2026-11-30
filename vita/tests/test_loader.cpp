@@ -7,6 +7,7 @@
 #include "vita_recomp/render_core.hpp"
 #include "vita_recomp/graphics_device.hpp"
 #include "vita_recomp/xenos_draw.hpp"
+#include "vita_recomp/edram.hpp"
 #include <chrono>
 #include <cmath>
 #include "vita_recomp/screen.hpp"
@@ -504,6 +505,74 @@ int main(int argc,char** argv){
         auto invalid=std::make_shared<const std::vector<uint32_t>>(std::initializer_list<uint32_t>{0,0,0});
         check(!specialize_shader(invalid,invalid),"shader without EXEC_END is not rendered with substitute");
     }
+    // Persistent EDRAM targets plus actual rectangle resolve packets.
+    {
+        using namespace render;
+        check(target_tiles(EdramFixture::small_target)==12&&target_tiles(EdramFixture::big_target)==408&&
+              !targets_overlap(EdramFixture::small_target,EdramFixture::big_target),
+              "32bpp single-sample EDRAM tile extents");
+        rejects([]{validate_target({0,1,128,128,96});},"overlapping color/depth tiles refused");
+        rejects([]{validate_target({2000,64,960,960,544});},"EDRAM end wrapping refused");
+        check(targets_overlap(EdramFixture::small_target,TargetSpec{10,100,128,128,96}),
+              "cross-target color/depth alias detection");
+        auto clear=clear_frame(0xff402010);
+        check(fully_overwrites_target(clear),"full color overwrite proven for unculled opaque quad");
+        auto partial=clear;partial.draws[0].transform[0]=.99f;
+        check(!fully_overwrites_target(partial),"partial quad must preserve prior color");
+        partial=clear;partial.draws[0].depth=Depth::less;
+        check(!fully_overwrites_target(partial),"depth-tested full quad may not overwrite");
+        partial=clear;partial.indices[5]=0;
+        check(!fully_overwrites_target(partial),"degenerate second triangle must preserve color");
+        ReferenceSurface surface;
+        auto near=clear;for(auto& v:near.vertices)v.z=.2f;near.draws[0].depth_write=true;
+        reference_submit(near,surface,32,32,false);
+        auto far=clear_frame(0xff00ff00);for(auto& v:far.vertices)v.z=.8f;far.draws[0].depth=Depth::less;
+        reference_submit(far,surface,32,32,true);
+        check(std::all_of(surface.color.rgba.begin(),surface.color.rgba.end(),[](uint32_t v){return v==0xff402010;}),
+              "partial scene retirement retains depth and prior color");
+        reference_submit(far,surface,32,32,false);
+        check(surface.color.rgba[16*32+16]==0xff00ff00,"new scene clear resets depth");
+        ReferenceTargetRenderer backend;
+        EdramFixture fixture(backend);
+        auto image=fixture.frame(.5f),resolved=fixture.resolved_texture();
+        check(image.width==960&&image.height==544&&resolved.width==128&&resolved.height==96,
+              "PM4 offscreen and composition target sizes");
+        check(fixture.bridge().target_count()==2&&fixture.bridge().submissions()==4&&
+              fixture.bridge().resolves()==1&&fixture.bridge().complete()&&fixture.fence_value()==0x6070a0b0,
+              "wait and memory event retire actual scenes, resolve and clear");
+        check(image.rgba==reference_draw(texture_frame(resolved)),
+              "resolved guest tiled memory sampled into second target pixel-for-pixel");
+        check(resolved.rgba[0]==0xff000000&&resolved.rgba[48*128+64]==0xffc98037,
+              "near textured plane survives farther draw across WAIT_FOR_IDLE");
+        auto cleared=backend.snapshot(EdramFixture::small_target);
+        check(std::all_of(cleared.rgba.begin(),cleared.rgba.end(),[](uint32_t v){return v==0xff211b16;}),
+              "copy completes before full color/depth clear");
+        auto next=fixture.frame(1.4f);
+        check(next.rgba!=image.rgba&&fixture.resolved_texture().rgba[0]==0xff211b16&&
+              fixture.bridge().shader_translations()==2&&fixture.bridge().resolves()==2,
+              "target persistence, animation and shader plan reuse");
+        // Exercise repeated ring wrap and multiple targets without relying
+        // on a visually plausible image alone.
+        for(unsigned i=0;i<8;++i)fixture.render(float(i)*.12f);
+        check(fixture.bridge().resolves()==10&&fixture.bridge().submissions()==40&&
+              backend.submissions()==40&&fixture.bridge().complete(),
+              "multipass retirement and resolve remain coherent across ring wraps");
+        auto patch=fixture.partial_resolve();
+        bool exact=true;
+        for(unsigned y=0;y<96;++y)for(unsigned x=0;x<128;++x)
+            exact&=patch.rgba[y*128+x]==((x>=8&&x<48&&y>=8&&y<32)?0xff161b21:0xa5a5a5a5);
+        check(exact,"partial raw resolve with R/B swap and endian mode preserves surrounding bytes");
+        check(fixture.reject_overlapping_resolve(),"resolve to live command ring rejected at draw cursor");
+        if(argc==2){
+            auto write=[&](const char* suffix,const Texture& src){
+                std::ofstream ppm(std::string(argv[1])+suffix,std::ios::binary);
+                ppm<<"P6\n"<<src.width<<" "<<src.height<<"\n255\n";
+                for(auto c:src.rgba){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}
+                check(bool(ppm),"EDRAM semantic reference saved");
+            };
+            write(".edram-target.ppm",resolved);write(".edram-composite.ppm",image);
+        }
+    }
     {
         using namespace render;
         auto mem=std::make_unique<GuestMemory>(256*1024);
@@ -552,6 +621,7 @@ int main(int argc,char** argv){
         packet(0x22,{0,(4u<<16)|6u,p+0x2200,4u|(2u<<30)});
         check(ring.pump().state==GpuRing::State::idle&&sink.data==std::vector<uint32_t>({1,2,3,4}),
               "DMA U16 8-in-32 byte exchange and draw sink dispatch");
+        rejects([&]{ring.initialize(p,5);},"ring reset cannot discard accepted unretired work");
         auto rptr=ring.read_pointer();
         packet(0x58,{3,(p+0x2008)|2,0xabcdef12});
         check(ring.pump().state==GpuRing::State::blocked&&ring.read_pointer()==rptr&&mem->load<uint32_t>(v+0x2008)==0,
@@ -573,6 +643,28 @@ int main(int argc,char** argv){
         uint8_t red[4]={0x1f,0,0x00,0xf8};mem->write(v+0x4000,red,4);
         auto rgb=read_texture(ring,f);
         check(rgb.rgba[0]==0xff0000ff&&rgb.rgba[1]==0xffff0000,"Xenos RGB565 low red and constant-one swizzle");
+        // Fast RGBA8 path must preserve partial 4-pixel tails and macro
+        // boundaries under every GPU byte permutation and both layouts.
+        bool rgba_exact=true;
+        f.format=TextureFormat::rgba8;f.width=37;f.height=35;f.pitch=64;f.swizzle=0x688;
+        constexpr unsigned lanes[]={0,1,3,2};
+        std::vector<uint32_t> expected_rgba(size_t(f.width)*f.height);
+        for(unsigned y=0;y<f.height;++y)for(unsigned x=0;x<f.width;++x)
+            expected_rgba[y*f.width+x]=0x80000000u|((x*7+y*3)&255)|(((y*11+x)&255)<<8)|(((x*13+y*5)&255)<<16);
+        for(bool tiled:{false,true})for(unsigned endian=0;endian<4;++endian){
+            f.tiled=tiled;f.endian=endian;
+            std::vector<uint8_t> storage(texture_extent(f),0xa5);
+            for(unsigned y=0;y<f.height;++y)for(unsigned x=0;x<f.width;++x){
+                uint32_t offset=tiled?xenos_tiled_offset(x,y,64,4):y*256+x*4;
+                auto color=expected_rgba[y*f.width+x];
+                for(unsigned c=0;c<4;++c)storage[(offset+c)^lanes[endian]]=uint8_t(color>>(8*c));
+            }
+            mem->write(v+0x4000,storage.data(),storage.size());
+            rgba_exact&=read_texture(ring,f).rgba==expected_rgba;
+        }
+        check(rgba_exact,"direct RGBA8 decode all endian modes, odd tails, linear/tiled macro boundaries");
+        rejects([&]{(void)ring.physical_write(p+0x1000,4);},"GPU resolve writeback overlap refused");
+        rejects([&]{(void)ring.physical_write(p,4);},"GPU resolve primary ring overlap refused");
         rptr=ring.read_pointer();packet(0x2d,{(2u<<16)|7u,1,2});
         check(ring.pump().state==GpuRing::State::unsupported&&ring.read_pointer()==rptr,"constant write crossing register bank is rejected atomically");
     }

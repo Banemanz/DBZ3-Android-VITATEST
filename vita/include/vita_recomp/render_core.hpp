@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <vector>
 #include <memory>
+#include <cstddef>
 namespace vita_recomp::render {
 constexpr uint32_t width=960,height=544,display_pitch=1024;
 constexpr uint32_t max_vertices=65535,max_indices=196608,max_draws=1024;
@@ -35,6 +36,33 @@ struct Frame {
     Texture texture;
     std::vector<std::shared_ptr<const Texture>> textures;
 };
+// Restricted EDRAM mappings: 32-bit single-sample color and D24S8.
+struct TargetSpec {
+    uint32_t color_base=0,depth_base=0,pitch=0,width=0,height=0;
+    bool operator==(const TargetSpec& b)const noexcept{
+        return color_base==b.color_base&&depth_base==b.depth_base&&pitch==b.pitch&&width==b.width&&height==b.height;
+    }
+};
+constexpr size_t max_targets=4;
+uint32_t target_tiles(const TargetSpec&);
+bool targets_overlap(const TargetSpec&,const TargetSpec&);
+void validate_target(const TargetSpec&);
+// Storage-preserving scene submission; a successful return means retired.
+class TargetRenderer {
+public:
+    virtual ~TargetRenderer()=default;
+    virtual void submit(const TargetSpec&,const Frame&,bool preserve)=0;
+    virtual Texture snapshot(const TargetSpec&)=0;
+};
+struct ReferenceSurface {
+    Texture color;
+    std::vector<float> depth;
+};
+void reference_submit(const Frame&,ReferenceSurface&,uint32_t w,uint32_t h,bool preserve);
+Frame clear_frame(uint32_t rgba);
+// Proof for the leading two triangles: can skip preservation of prior color.
+bool fully_overwrites_target(const Frame&) noexcept;
+Frame texture_frame(Texture image);
 uint32_t texture_pitch(uint32_t width);
 size_t texture_storage(const Texture&);
 const Texture& texture_for(const Frame&,uint16_t slot);
@@ -45,13 +73,16 @@ Frame test_scene(float phase=0);
 Frame status_frame(const uint32_t* pixels,uint32_t pitch);
 std::vector<uint32_t> reference_draw(const Frame&,uint32_t w=width,uint32_t h=height);
 #ifdef __vita__
-class GxmBackend {
+class GxmBackend final:public TargetRenderer {
 public:
     explicit GxmBackend(void* restore_framebuffer);
     ~GxmBackend();
     GxmBackend(const GxmBackend&)=delete;
     GxmBackend& operator=(const GxmBackend&)=delete;
     void draw(const Frame&);
+    void submit(const TargetSpec&,const Frame&,bool preserve) override;
+    Texture snapshot(const TargetSpec&) override;
+    void present_target(const TargetSpec&);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

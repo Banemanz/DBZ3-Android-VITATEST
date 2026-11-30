@@ -1,6 +1,7 @@
 #include "vita_recomp/render_core.hpp"
 #include "vita_recomp/graphics_device.hpp"
 #include "vita_recomp/xenos_draw.hpp"
+#include "vita_recomp/edram.hpp"
 #include <algorithm>
 #include <psp2/gxm.h>
 #include <psp2/display.h>
@@ -69,8 +70,52 @@ struct Pipeline {
     SceGxmVertexProgram* vertex=nullptr;SceGxmFragmentProgram* opaque=nullptr,*alpha=nullptr,*additive=nullptr;
     const SceGxmProgramParameter* matrix=nullptr,*tint=nullptr;
 };
+// Ping-pong color surfaces make previous contents explicit on scene
+// resume, without relying on undocumented color-load behavior. Depth is
+// stored and reloaded directly by GXM.
+struct NativeTarget {
+    TargetSpec spec;
+    uint32_t pitch=0;
+    SceGxmRenderTarget* rt=nullptr;
+    std::array<std::unique_ptr<Block>,2> storage;
+    std::array<SceGxmColorSurface,2> color{};
+    std::array<SceGxmTexture,2> image{};
+    std::unique_ptr<Block> d,s;
+    SceGxmDepthStencilSurface depth{};
+    unsigned current=0;
+    bool valid=false;
+    explicit NativeTarget(TargetSpec t):spec(t){}
+    ~NativeTarget(){if(rt)sceGxmDestroyRenderTarget(rt);}
+    void init(){
+        validate_target(spec);
+        pitch=texture_pitch(spec.width);
+        for(unsigned i=0;i<2;++i){
+            storage[i]=std::make_unique<Block>(pitch*spec.height*4,SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::data,SCE_GXM_MEMORY_ATTRIB_RW);
+            check(sceGxmColorSurfaceInit(&color[i],SCE_GXM_COLOR_FORMAT_A8B8G8R8,SCE_GXM_COLOR_SURFACE_LINEAR,
+                SCE_GXM_COLOR_SURFACE_SCALE_NONE,SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT,spec.width,spec.height,pitch,storage[i]->data),"offscreen color");
+            check(sceGxmTextureInitLinear(&image[i],storage[i]->data,SCE_GXM_TEXTURE_FORMAT_A8B8G8R8,spec.width,spec.height,0),"offscreen texture");
+            check(sceGxmTextureSetMinFilter(&image[i],SCE_GXM_TEXTURE_FILTER_POINT),"offscreen min");
+            check(sceGxmTextureSetMagFilter(&image[i],SCE_GXM_TEXTURE_FILTER_POINT),"offscreen mag");
+            check(sceGxmTextureSetUAddrMode(&image[i],SCE_GXM_TEXTURE_ADDR_CLAMP),"offscreen U");
+            check(sceGxmTextureSetVAddrMode(&image[i],SCE_GXM_TEXTURE_ADDR_CLAMP),"offscreen V");
+        }
+        uint32_t dw=(spec.width+SCE_GXM_TILE_SIZEX-1)&~(SCE_GXM_TILE_SIZEX-1);
+        uint32_t dh=(spec.height+SCE_GXM_TILE_SIZEY-1)&~(SCE_GXM_TILE_SIZEY-1);
+        d=std::make_unique<Block>(dw*dh*4,SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::data,SCE_GXM_MEMORY_ATTRIB_RW);
+        s=std::make_unique<Block>(dw*dh*4,SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::data,SCE_GXM_MEMORY_ATTRIB_RW);
+        check(sceGxmDepthStencilSurfaceInit(&depth,SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24,
+            SCE_GXM_DEPTH_STENCIL_SURFACE_TILED,dw,d->data,s->data),"offscreen depth");
+        sceGxmDepthStencilSurfaceSetBackgroundDepth(&depth,1.f);
+        sceGxmDepthStencilSurfaceSetBackgroundStencil(&depth,0);
+        sceGxmDepthStencilSurfaceSetForceStoreMode(&depth,SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
+        SceGxmRenderTargetParams p{};p.width=spec.width;p.height=spec.height;p.scenesPerFrame=4;
+        p.multisampleMode=SCE_GXM_MULTISAMPLE_NONE;p.driverMemBlock=-1;
+        check(sceGxmCreateRenderTarget(&p,&rt),"offscreen render target");
+    }
+};
 class Renderer {
     std::vector<std::unique_ptr<Block>> blocks;
+    std::vector<std::unique_ptr<NativeTarget>> targets;
     SceGxmContext* ctx=nullptr;SceGxmRenderTarget* target=nullptr;SceGxmShaderPatcher* patcher=nullptr;
     std::array<SceGxmColorSurface,2> colors{};
     std::array<SceGxmSyncObject*,2> sync{};
@@ -189,6 +234,7 @@ public:
             sceGxmShaderPatcherDestroy(patcher);
         }
         for(auto s:sync)if(s)sceGxmSyncObjectDestroy(s);
+        targets.clear();
         if(target)sceGxmDestroyRenderTarget(target);
         if(ctx)sceGxmDestroyContext(ctx);
         cache.clear();blocks.clear();
@@ -235,20 +281,49 @@ public:
         make_pipeline(color,color_v_gxp_start,color_f_gxp_start,false);
         make_pipeline(tex,texture_v_gxp_start,texture_f_gxp_start,true);
         make_pipeline(tinted,texture_v_gxp_start,texture_tint_f_gxp_start,true,&tex);
-        vertices=&block(max_vertices*sizeof(Vertex));indices=&block(max_indices*sizeof(uint16_t));
+        vertices=&block((max_vertices+4)*sizeof(Vertex));indices=&block((max_indices+6)*sizeof(uint16_t));
         texels=&block(1024*1024*4);
     }
-    void draw(const Frame& frame){
-        validate(frame);
-        std::memcpy(vertices->data,frame.vertices.data(),frame.vertices.size()*sizeof(Vertex));
-        std::memcpy(indices->data,frame.indices.data(),frame.indices.size()*sizeof(uint16_t));
+    // Shared scene submission. Everything is synchronous until the
+    // buffer ownership and queue model can safely support overlap.
+    void scene(const Frame* frame,SceGxmRenderTarget* rt,SceGxmColorSurface* output,
+               SceGxmDepthStencilSurface* ds,SceGxmSyncObject* object,uint32_t w,uint32_t h,
+               bool seed,const SceGxmTexture* previous){
         std::vector<SceGxmTexture> descriptors;
-        prepare_textures(frame,descriptors);
-        check(sceGxmBeginScene(ctx,0,target,nullptr,nullptr,sync[back],&colors[back],&depth),"begin scene");in_scene=true;
-        sceGxmSetViewport(ctx,width*.5f,width*.5f,height*.5f,-height*.5f,0.f,1.f);
+        if(frame){
+            validate(*frame);
+            std::memcpy(vertices->data,frame->vertices.data(),frame->vertices.size()*sizeof(Vertex));
+            std::memcpy(indices->data,frame->indices.data(),frame->indices.size()*sizeof(uint16_t));
+            prepare_textures(*frame,descriptors);
+        }
+        // Reserve separate stream/index ranges for the restore quad, so
+        // even a max-sized guest batch cannot overflow U16 indices.
+        auto quad_v=static_cast<Vertex*>(vertices->data)+max_vertices;
+        auto quad_i=static_cast<uint16_t*>(indices->data)+max_indices;
+        if(seed){
+            constexpr Vertex quad[]={{-1,1,1,0xff000000,0,0},{1,1,1,0xff000000,1,0},
+                {1,-1,1,0xff000000,1,1},{-1,-1,1,0xff000000,0,1}};
+            constexpr uint16_t order[]={0,1,2,0,2,3};
+            std::copy(std::begin(quad),std::end(quad),quad_v);
+            std::copy(std::begin(order),std::end(order),quad_i);
+        }
+        check(sceGxmBeginScene(ctx,0,rt,nullptr,nullptr,object,output,ds),"begin scene");in_scene=true;
+        sceGxmSetViewport(ctx,w*.5f,w*.5f,h*.5f,-h*.5f,0.f,1.f);
+        if(seed){
+            auto& p=previous?tex:color;
+            sceGxmSetVertexProgram(ctx,p.vertex);sceGxmSetFragmentProgram(ctx,p.opaque);
+            check(sceGxmSetVertexStream(ctx,0,quad_v),"restore stream");
+            sceGxmSetFrontDepthFunc(ctx,SCE_GXM_DEPTH_FUNC_ALWAYS);sceGxmSetBackDepthFunc(ctx,SCE_GXM_DEPTH_FUNC_ALWAYS);
+            sceGxmSetFrontDepthWriteEnable(ctx,SCE_GXM_DEPTH_WRITE_DISABLED);sceGxmSetBackDepthWriteEnable(ctx,SCE_GXM_DEPTH_WRITE_DISABLED);
+            sceGxmSetCullMode(ctx,SCE_GXM_CULL_NONE);
+            void* uniforms=nullptr;check(sceGxmReserveVertexDefaultUniformBuffer(ctx,&uniforms),"restore uniforms");
+            check(sceGxmSetUniformDataF(uniforms,p.matrix,0,16,identity.data()),"restore transform");
+            if(previous)check(sceGxmSetFragmentTexture(ctx,0,previous),"restore texture");
+            check(sceGxmDraw(ctx,SCE_GXM_PRIMITIVE_TRIANGLES,SCE_GXM_INDEX_FORMAT_U16,quad_i,6),"restore quad");
+        }
         SceGxmVertexProgram* last_vertex=nullptr;SceGxmFragmentProgram* last_fragment=nullptr;
         int last_depth=-1,last_write=-1,last_cull=-1;
-        for(const auto& call:frame.draws){
+        if(frame)for(const auto& call:frame->draws){
             auto& p=call.material==Material::texture?(call.tinted?tinted:tex):color;
             auto fragment=call.blend==Blend::opaque?p.opaque:call.blend==Blend::alpha?p.alpha:p.additive;
             if(last_vertex!=p.vertex){
@@ -290,6 +365,8 @@ public:
         // Synchronous finish is deliberate for first bring-up, not the
         // optimized eventual display queue. Do not overwrite GPU inputs early.
         sceGxmFinish(ctx);
+    }
+    void flip(){
         check(sceGxmPadHeartbeat(&colors[back],sync[back]),"display heartbeat");
         display_status.store(std::numeric_limits<int>::min(),std::memory_order_relaxed);
         DisplayData data{framebuffers[back],&display_status};
@@ -297,6 +374,45 @@ public:
         check(sceGxmDisplayQueueFinish(),"display queue finish");
         check(display_status.load(std::memory_order_acquire),"display callback");
         front=back;back^=1;
+    }
+    void draw(const Frame& f){
+        scene(&f,target,&colors[back],&depth,sync[back],width,height,false,nullptr);flip();
+    }
+    NativeTarget* find(const TargetSpec& spec){
+        for(auto& t:targets)if(t->spec==spec)return t.get();
+        return nullptr;
+    }
+    NativeTarget& ensure(const TargetSpec& spec,bool preserve){
+        validate_target(spec);
+        if(auto t=find(spec))return *t;
+        if(preserve||targets.size()>=max_targets)throw std::invalid_argument("native target budget/preservation");
+        for(const auto& old:targets)if(targets_overlap(spec,old->spec))throw std::invalid_argument("native target alias");
+        auto t=std::make_unique<NativeTarget>(spec);t->init();auto ptr=t.get();targets.push_back(std::move(t));return *ptr;
+    }
+    void submit(const TargetSpec& spec,const Frame& f,bool preserve){
+        auto& t=ensure(spec,preserve);
+        if(preserve&&!t.valid)throw std::logic_error("native target has no prior contents");
+        // If the first draw is proven full coverage and opaque, no color
+        // reload or ping-pong is necessary. Depth preservation is independent.
+        bool seed=!fully_overwrites_target(f);
+        unsigned next=t.valid?(seed&&preserve?t.current^1:t.current):0;
+        sceGxmDepthStencilSurfaceSetForceLoadMode(&t.depth,preserve?SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED:SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
+        scene(&f,t.rt,&t.color[next],&t.depth,nullptr,spec.width,spec.height,seed,seed&&preserve?&t.image[t.current]:nullptr);
+        t.current=next;t.valid=true;
+    }
+    Texture snapshot(const TargetSpec& spec){
+        auto t=find(spec);
+        if(!t||!t->valid)throw std::invalid_argument("unknown native target");
+        Texture result{spec.width,spec.height,std::vector<uint32_t>(size_t(spec.width)*spec.height)};
+        auto src=static_cast<const uint32_t*>(t->storage[t->current]->data);
+        for(uint32_t y=0;y<spec.height;++y)
+            std::copy_n(src+size_t(y)*t->pitch,spec.width,result.rgba.data()+size_t(y)*spec.width);
+        return result;
+    }
+    void present_target(const TargetSpec& spec){
+        auto t=find(spec);
+        if(!t||!t->valid)throw std::invalid_argument("unknown present target");
+        scene(nullptr,target,&colors[back],&depth,sync[back],width,height,true,&t->image[t->current]);flip();
     }
 };
 }
@@ -309,13 +425,16 @@ struct GxmBackend::Impl {
 GxmBackend::GxmBackend(void* restore):impl_(std::make_unique<Impl>(restore)){}
 GxmBackend::~GxmBackend()=default;
 void GxmBackend::draw(const Frame& frame){impl_->renderer.draw(frame);}
+void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve){impl_->renderer.submit(spec,frame,preserve);}
+Texture GxmBackend::snapshot(const TargetSpec& spec){return impl_->renderer.snapshot(spec);}
+void GxmBackend::present_target(const TargetSpec& spec){impl_->renderer.present_target(spec);}
 void show_gxm_scene(void* restore){
     GxmBackend backend(restore);
-    Pm4Fixture fixture;
+    EdramFixture fixture(backend);
     for(unsigned frame=0;;++frame){
         SceCtrlData pad{};sceCtrlPeekBufferPositive(0,&pad,1);
         if(pad.buttons&(SCE_CTRL_CIRCLE|SCE_CTRL_START))break;
-        backend.draw(fixture.frame(frame*.035f));fixture.retire();
+        fixture.render(frame*.035f);backend.present_target(EdramFixture::big_target);
     }
 }
 }

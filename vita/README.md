@@ -4,7 +4,7 @@ This target is independent of the Android build. It is an early native media ins
 recompilation on a 32-bit ARMv7 host, not a playable game. The VPK
 contains no game binary, generated game code, game-derived shaders or assets.
 
-## Status (M1–M12)
+## Status (M1–M13)
 
 - Sparse 32-bit guest address space with a 4 KiB-page two-level table; handles
   endian scalar loads/stores, unaligned accesses, non-contiguous page crossings
@@ -217,8 +217,8 @@ contains no game binary, generated game code, game-derived shaders or assets.
   cache, 16 entries; exact source bytes compared to prevent stale data).
   Source streams are mapped once per draw, and allocation growth is
   geometric. The Triangle test now submits real synthetic PM4 packets,
-  not direct native draw construction. Native render target selection,
-  EDRAM, interrupts and guest swap are still outstanding.
+  not direct native draw construction. M13 extends this via a bounded
+  multi-target EDRAM adapter; GPU IRQ and guest swap remain outstanding.
 
 - M12 extends the straight-line specialization with component-wise
   provenance for MAX aliases and masked DP4 temporary writes, including
@@ -241,6 +241,39 @@ contains no game binary, generated game code, game-derived shaders or assets.
   eviction. The PM4 fixture alternates plain/tinted shaders, half UVs and
   masked DP4 writes, retaining one decoded texture and two plans across
   frame/ring wraps.
+- M13 adds `EdramBridge` over the existing shader/draw specialization.
+  Single-sample RGBA8 and D24S8 color/depth targets map to disjoint
+  80×16-sample EDRAM tile ranges; at most four mappings, no wrap or
+  reinterpretation/alias support. The viewport and both scissors must
+  describe the whole target, with zero window offset. Target dimensions
+  up to 1024×1024; first bind initializes color to opaque black and depth
+  to one (deterministic probe convention, not a claim about hardware
+  power-on contents).
+- WAIT_FOR_IDLE and shader-completion events can synchronously submit
+  accepted work through the backend and retire it before acknowledging
+  the packet. An asynchronous sink without this capability still blocks.
+  Target switching also flushes pending work. The native backend retains
+  depth with GXM force-store/load, and preserves color via GPU-resident
+  ping-pong surfaces and a restore quad. When the first draw provably
+  covers the whole target (two opaque unculled triangles, no depth
+  rejection), skip the restore and reuse the color buffer.
+- Copy mode rectangle draws (primitive 8, auto indices 0,1,2) decode
+  float2 VF0 geometry and half-pixel adjustment. The bounded subset
+  supports 8-pixel aligned in-target rectangles, RT0 sample zero,
+  tiled RGBA8 round trip, raw/identity-convert, four dword endian modes
+  and optional R/B swap. Full copy may clear both surfaces afterward,
+  with depth one and stencil zero; partial or independent clears remain
+  unsupported. Guest writes are checked against contiguous backing,
+  primary and indirect command streams and the read-pointer writeback
+  slot before submission. A failed unsupported packet remains at its
+  cursor. The resolved bytes can be consumed by normal texture fetches.
+- Fast RGBA8 decode eliminates the intermediate linear byte image;
+  resolve and decode calculate one tiled address per up-to-four-pixel
+  segment and use word endian transforms rather than scattered individual
+  bytes. Native final presentation samples the GXM target directly.
+  Explicit guest-visible resolves still use synchronized CPU readback,
+  retiling and subsequent texture upload; GPU-resident resolve aliasing,
+  deferred writeback and broader EDRAM formats remain future work.
 
 ## Build and test
 
@@ -250,6 +283,16 @@ Linux with GCC and Python 3:
 bash tools/vita/test-host.sh
 SANITIZE=1 bash tools/vita/test-host.sh
 ```
+
+CPU-only tiled RGBA8 fetch throughput benchmark (optional baseline from
+git history):
+
+```sh
+VITA_FETCH_BASELINE=8c666f8 bash tools/vita/bench-fetch.sh
+```
+
+Outputs include a checksum and milliseconds per decoded 960×544 texture.
+This does not measure Vita performance, GPU or display submission.
 
 For the real SDK instruction context, not just a synthetic context:
 
@@ -330,18 +373,21 @@ until validated in a real/emulated Vita execution environment.
 
 ### Native GXM test
 
-Press Triangle from the setup screen to enter the native GXM path. M12
-submits original synthetic PM4 packets for two animated 960×544 textured
-planes: physical shader upload, immediate shader upload, fetch descriptors,
-constant banks, DMA indices and auto indices. Four DP4 temporary writes
-and a position export determine the native transform; half2 UVs and plain/
-tinted fragment shaders share the same untiled texture. Circle
-returns to setup. No original disc is required for this standalone test;
-the media import gate still applies to actual title data. Linux output:
-`out/vita/host-import-screen.ppm.pm4-reference.ppm`. The earlier
-resource-fixture reference remains `host-import-screen.ppm.graphics-device.ppm`.
-These are host semantic references, not Vita3K captures.
-A frame is retired only after the synchronous native display path returns.
+Press Triangle from the setup screen to enter the native GXM path. M13
+submits original synthetic PM4 packets for a 128×96 offscreen target,
+then WAIT_FOR_IDLE and shader memory event, resumes depth-tested
+rendering, performs a rectangle resolve to guest tiled RGBA8, clears
+the smaller target, samples the resolve in a 960×544 target, and directly
+presents the latter native surface. Circle returns to setup. No original
+disc is required for this standalone test; the media import gate still
+applies to actual title data. Linux output:
+`out/vita/host-import-screen.ppm.edram-target.ppm` and
+`out/vita/host-import-screen.ppm.edram-composite.ppm`.
+Earlier independent PM4/resource fixtures remain in the host suite
+(`host-import-screen.ppm.pm4-reference.ppm` and
+`host-import-screen.ppm.graphics-device.ppm`).
+These are CPU semantic references, not Vita3K captures. Native scene
+submission and presentation remain deliberately synchronous.
 M6 replaces the initial CPU-only bitmap presentation with an actual GXM
 textured setup-screen draw and normal display queue callback. The status
 surface uses a 1024-pixel pitch with a 960×544 visible image; queue completion
@@ -438,7 +484,7 @@ also identifies 12 guest variable imports requiring memory patching.
   scheduling, timer/DPC delivery and PCM transport. No preemptive busy-loop
   scheduling, kernel APC rundown, exception unwind, arbitrary new XEX
   modules, STFS/content archive mapping, XMA decode or Xbox graphics API
-  translation beyond the M12 partial command/fetch/shader bridge and independent resource
+  translation beyond the M13 partial command/fetch/shader/EDRAM bridge and independent resource
   backend. M8 resolves explicitly prelinked modules and callable
   exports, not external executable files.
   File metadata timestamps are unspecified; unopened/unauthorized paths
@@ -472,14 +518,13 @@ also identifies 12 guest variable imports requiring memory patching.
   to bound retained snapshots. Display queue/scene finish are deliberately
   synchronous. Native clip/depth/cull parity with the reference renderer
   remains unverified on hardware/Vita3K. No title shader execution, XMA
-  decoding or fake success stubs. M12 lowers a deliberately restricted
-  set of decoded shaders and draw states; unsupported packets do not
-  advance the ring. The bridge is connected to the independent PM4
-  fixture only, not a title execution context. The caller opens a frame,
-  binds an external full-screen target and synchronously retires it.
-  An in-frame WAIT_FOR_IDLE requires a future partial-scene flush
-  mechanism before guest-driven presentation. No render-target/EDRAM
-  resolves, GPU IRQ, or guest swap.
+  decoding or fake success stubs. M13 lowers a deliberately restricted
+  set of decoded shaders, draw states and EDRAM resolves; unsupported
+  packets do not advance the ring. The bridge is connected to independent
+  PM4 fixtures only, not a title execution context. Target aliasing,
+  format reinterpretation, MSAA, depth resolves, partial/independent
+  clears, arbitrary viewport/scissor, native resolve fast-path, GPU IRQ
+  and guest swap remain outstanding.
 
 ### Graphics implementation references
 
@@ -500,11 +545,13 @@ also identifies 12 guest variable imports requiring memory patching.
 - [Xenia GPU architecture notes](https://github.com/xenia-project/xenia/blob/master/docs/gpu.md)
   and [texture address model](https://github.com/xenia-project/xenia/blob/master/src/xenia/gpu/texture_address.h):
   tiled block addressing and separation of render backend/EDRAM.
+  [Resolve geometry and register semantics](https://github.com/xenia-project/xenia/blob/master/src/xenia/gpu/draw_util.cc)
+  clarify half-pixel correction, alignment, destination pitch and scissor.
 - [Daytona arcade recomp Vita development notes](https://github.com/alphanu1/daytona-arcade-recomp/blob/main/platform/vita/README.md):
   independent example of measured per-core performance, avoiding repeated
   shader patching, and keeping native geometry work on GPU. Different
   hardware/guest workload, not a performance prediction for this runtime.
-  These are protocol/architecture references; the M11 fixture is
+  These are protocol/architecture references; the M11–M13 fixtures are
   original and contains no title capture, shaders, data or AOT.
 
 ## Next milestones
@@ -519,8 +566,9 @@ also identifies 12 guest variable imports requiring memory patching.
    contracts only where their actual semantics are known.
 3. Expand the verified PM4 specialization into a real shader IR with
    general vertex ALU/constant operations, additional fetch formats,
-   varying interpolation, and pixel operations. Establish explicit
-   render-target/EDRAM lifetimes, resolve/copy, partial-scene flush,
+   varying interpolation, and pixel operations. Extend the M13 bounded
+   target/resolve path to aliasing, more formats and depth/MSAA, reduce
+   synchronization with safe deferred GPU-resident copies and implement
    GPU IRQ and guest swap. Do not silently substitute a universal shader
    or acknowledge asynchronous events before actual scene retirement.
 4. 960×544 / 60 Hz presentation target; simulation cadence independent

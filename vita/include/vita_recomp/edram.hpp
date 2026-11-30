@@ -1,0 +1,64 @@
+#pragma once
+#include "xenos_draw.hpp"
+namespace vita_recomp::render {
+// CPU oracle for independent tests, not used for GPU rendering on Vita.
+class ReferenceTargetRenderer final:public TargetRenderer {
+public:
+    void submit(const TargetSpec&,const Frame&,bool preserve) override;
+    Texture snapshot(const TargetSpec&) override;
+    size_t submissions()const noexcept{return submissions_;}
+private:
+    struct Entry {TargetSpec spec;ReferenceSurface surface;};
+    std::vector<Entry> targets_;
+    size_t submissions_=0;
+};
+// Bounded single-sample EDRAM adapter. Persistent target identity, partial
+// scene retirement, rectangle resolves to guest-visible tiled texture memory.
+class EdramBridge final:public GpuRing::DrawSink {
+public:
+    explicit EdramBridge(TargetRenderer& backend):backend_(backend){targets_.reserve(max_targets);}
+    bool draw(const GpuRing&,const GpuRing::DrawPacket&) override;
+    bool complete()const noexcept override{return pending_.complete();}
+    bool synchronize() override;
+    size_t submissions()const noexcept{return submissions_;}
+    size_t resolves()const noexcept{return resolves_;}
+    size_t target_count()const noexcept{return targets_.size();}
+    size_t shader_translations()const noexcept{return pending_.shader_translations();}
+    size_t texture_decodes()const noexcept{return pending_.texture_decodes();}
+private:
+    struct Entry {TargetSpec spec;bool initialized=false;};
+    TargetRenderer& backend_;
+    XenosDrawBridge pending_;
+    std::vector<Entry> targets_;
+    std::optional<TargetSpec> active_;
+    size_t submissions_=0,resolves_=0;
+    Entry* find(const TargetSpec&);
+    bool resolve(const GpuRing&,const GpuRing::DrawPacket&);
+};
+// Original multipass PM4 fixture, no title shaders/assets. Produces an
+// independently rendered offscreen image, resolves into guest texture memory,
+// then samples it in a second render target. Used by host and native GXM.
+class EdramFixture {
+public:
+    explicit EdramFixture(TargetRenderer&);
+    void render(float phase);
+    Texture frame(float phase);
+    Texture resolved_texture()const;
+    uint32_t fence_value()const;
+    Texture partial_resolve();
+    bool reject_overlapping_resolve();
+    EdramBridge& bridge(){return bridge_;}
+    static constexpr TargetSpec small_target{0,64,128,128,96};
+    static constexpr TargetSpec big_target{128,768,960,960,544};
+private:
+    GuestMemory memory_;
+    PhysicalArena physical_;
+    GpuRing ring_;
+    TargetRenderer& backend_;
+    EdramBridge bridge_;
+    uint32_t base_=0,virt_=0,wptr_=0;
+    std::vector<uint32_t> commands_;
+    void execute();
+    void partial_commands(uint32_t dest);
+};
+}

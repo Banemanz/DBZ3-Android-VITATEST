@@ -6,7 +6,7 @@ namespace vita_recomp::render {
 // Native draw specialization refuses any incompatible shader/state.
 class XenosDrawBridge final:public GpuRing::DrawSink{
 public:
-    void begin(uint32_t clear=0xff16101a);
+    void begin(uint32_t clear=0xff16101a,uint32_t w=width,uint32_t h=height,bool seed=true);
     bool draw(const GpuRing&,const GpuRing::DrawPacket&) override;
     Frame finish();
     void retire() noexcept {in_flight_=false;}
@@ -17,6 +17,7 @@ private:
     struct TextureCache {TextureFetch desc;std::vector<uint8_t> bytes;std::shared_ptr<const Texture> texture;};
     Frame frame_;
     bool recording_=false,in_flight_=false;
+    uint32_t width_=width,height_=height;
     struct PlanCache {GpuRing::Shader vs,ps;std::optional<NativeShaderPlan> plan;};
     std::vector<PlanCache> plans_;
     const std::optional<NativeShaderPlan>& cached_plan(const GpuRing::Shader&,const GpuRing::Shader&);

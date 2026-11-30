@@ -27,29 +27,41 @@ bool instructions(const std::vector<uint32_t>& words,std::vector<Instruction>& o
     return false;
 }
 constexpr uint32_t identity_swizzle=0x688,xyz1=0xa88;
-bool decode_fetch(const Instruction& i,FetchOp& f,uint32_t& dst){
-    // Full vfetch, integer vertex ID r0.x, no relative/predicated/mini,
-    // normalized unsigned byte or native float attributes.
-    if(!i.fetch||(i.a&31)||(i.a&0x40000u)||(i.a&0xfffu)||
-       !(i.a&(1u<<19))||(i.a>>30)||(i.b&0xffc0f000u)||(i.c>>31))return false;
-    uint32_t selector=(i.a>>25)&3;
-    if(selector>=3)return false;
-    f.slot=((i.a>>20)&31)*3+selector;
-    f.stride=(i.c&255)*4;
+bool decode_fetch(const Instruction& i,FetchOp& f,uint32_t& dst,const std::optional<FetchOp>& last){
+    // A mini vfetch inherits the validated full-fetch slot/stride and
+    // index source. Integer vertex IDs make floor/round equivalent.
+    const bool mini=(i.b&(1u<<30))!=0;
+    if(!i.fetch||(i.a&31)||(i.a&0x40000u)||!(i.a&(1u<<19))||
+       (i.b&0xbfc00000u)||(i.c>>31))return false;
+    if(mini){
+        if(!last)return false;
+        f.slot=last->slot;f.stride=last->stride;
+    }else{
+        if((i.a&0xfffu)||(i.a>>30))return false;
+        uint32_t selector=(i.a>>25)&3;if(selector>=3)return false;
+        f.slot=((i.a>>20)&31)*3+selector;f.stride=(i.c&255)*4;
+    }
     uint32_t off=(i.c>>8)&0x7fffff;
     f.offset=(off&0x400000u)?int32_t(off)-0x800000:int32_t(off);
     f.offset*=4;f.format=(i.b>>16)&63;f.swizzle=i.b&4095;
     dst=(i.a>>12)&63;
-    return f.stride&&dst!=0&&(f.format==6||f.format==7||f.format==25||f.format==26||f.format==31||f.format==32||f.format==36||f.format==37||f.format==38||f.format==57);
+    bool floating=f.format==31||f.format==32||f.format==36||f.format==37||f.format==38||f.format==57;
+    if(!floating&&(i.b&0x7000u))return false; // signed/integer conversion not yet supported
+    return f.stride&&dst!=0&&(floating||f.format==6||f.format==7||f.format==25||f.format==26);
 }
 bool alu(const Instruction& i,uint32_t& dst,uint32_t& mask,uint32_t& opcode,uint32_t& s1,uint32_t& s2,bool& t1,bool& t2,bool& exp){
-    // No scalar writes, clamp, relative addresses, predication, source
-    // modifiers; relative source swizzles are handled by the caller.
-    if(i.fetch||(i.a&0x03ff40c0u)&~0x000f0000u||(i.b&0xff000000u))return false;
+    if(i.fetch||(i.a&0x03ff40c0u)&~0x00ff4000u||(i.b&0xff000000u))return false;
     exp=bool(i.a&(1u<<15));
-    dst=i.a&63;mask=(i.a>>16)&15;opcode=(i.c>>24)&31;
+    uint32_t vm=(i.a>>16)&15,sm=(i.a>>20)&15;
+    if((!exp&&(sm||(i.a&0x4000u)))||(exp&&(sm&~vm)))return false; // real scalar result unsupported
+    dst=i.a&63;mask=vm;opcode=(i.c>>24)&31;
     s1=(i.c>>16)&255;s2=(i.c>>8)&255;t1=(i.c>>31)!=0;t2=(i.c&(1u<<30))!=0;
-    return mask&&(!t1||s1<64)&&(!t2||s2<64)&&((i.a>>26)==50);
+    unsigned scalar=i.a>>26;
+    // Unwritten scalar arithmetic has no observable results; still
+    // reject predicate, address and kill side effects.
+    bool scalar_safe=scalar<=22||scalar==25||scalar==26||scalar==40||(scalar>=42&&scalar<=50);
+    return (mask||(exp&&(i.a&0x4000u)))&&(!t1||s1<64)&&(!t2||s2<64)&&scalar_safe;
+
 }
 }
 bool shader_no_memory_export(const GpuRing::Shader& shader){
@@ -95,10 +107,15 @@ std::optional<NativeShaderPlan> specialize_shader(const GpuRing::Shader& vs,cons
             plan.texture_slot=(i.a>>20)&31;got_texture=true;
         }else{
             uint32_t dst,mask,op,s1,s2;bool t1,t2,exp;
-            if(result.kind!=Pixel::undefined||!alu(i,dst,mask,op,s1,s2,t1,t2,exp)||mask!=15)return {};
+            if(result.kind!=Pixel::undefined||!alu(i,dst,mask,op,s1,s2,t1,t2,exp))return {};
+            uint32_t ones=exp?((i.a>>20)&15):0,zeros=exp&&(i.a&0x4000u)?15u&~mask:0;
+            if((mask|zeros)!=15)return {};
             auto sw1=(i.b>>16)&255,sw2=(i.b>>8)&255;
             Pixel val;
-            if(op==2&&t1==t2&&s1==s2&&sw1==sw2){
+            if((ones|zeros)==15){
+                if(op>16)return {};
+                val={Pixel::uniform,0,0};
+            }else if(op==2&&t1==t2&&s1==s2&&sw1==sw2){
                 val=t1?pixel[s1]:Pixel{Pixel::uniform,0,s1};
                 if((val.kind==Pixel::sample||val.kind==Pixel::tinted)&&sw1)return {};
                 auto old=val.components;
@@ -108,6 +125,10 @@ std::optional<NativeShaderPlan> specialize_shader(const GpuRing::Shader& vs,cons
                 for(unsigned c=0;c<4;++c)val.components[c]=uint8_t(lane(t1?sw2:sw1,c));
             }else return {};
             if(val.kind==Pixel::undefined)return {};
+            if(ones||zeros){
+                if(val.kind==Pixel::sample||val.kind==Pixel::tinted)return {};
+                for(unsigned c=0;c<4;++c)if((ones|zeros)&(1u<<c))val.components[c]=(ones&(1u<<c))?5:4;
+            }
             if(exp){if(dst)return {};result=val;}else pixel[dst]=val;
         }
     }
@@ -119,14 +140,15 @@ std::optional<NativeShaderPlan> specialize_shader(const GpuRing::Shader& vs,cons
     // Build a bounded expression DAG for live vertex varyings. Position still
     // uses the native homogeneous matrix path. All arithmetic is per vertex,
     // not per fragment, and only reachable expressions are materialized.
-    struct Node{enum Kind{undefined,fetch,constant,add,mul,mad,dot} kind=undefined;
+    struct Node{enum Kind{undefined,fetch,constant,add,mul,mad,dot,literal,min,max} kind=undefined;
         uint16_t a=0,b=0,c=0;uint8_t index=0,lane=0;
         std::array<uint8_t,4> components{};};
     using Vec=std::array<uint16_t,4>;
     std::vector<Node> nodes(1);
     auto push=[&](Node n){nodes.push_back(n);return uint16_t(nodes.size()-1);};
     std::array<Vec,64> slots{};
-    std::vector<FetchOp> fetches;
+    std::vector<FetchOp> fetches;std::optional<FetchOp> last_full;
+    auto literal=[&](uint8_t x){return push({Node::literal,0,0,0,x,0});};
     Vec position{},attribute{};
     auto source=[&](uint32_t reg,bool temp,uint32_t sw){
         Vec v{};
@@ -137,15 +159,25 @@ std::optional<NativeShaderPlan> specialize_shader(const GpuRing::Shader& vs,cons
     for(auto& i:vi){
         if(i.fetch){
             FetchOp f;uint32_t dst;
-            if(!decode_fetch(i,f,dst))return {};
+            if(!decode_fetch(i,f,dst,last_full))return {};
+            if(!(i.b&0x40000000u))last_full=f;
+            uint32_t swizzle=f.swizzle;
+            // Keep-swizzle channels consume no newly fetched component.
+            for(unsigned c=0;c<4;++c){
+                unsigned sw=(swizzle>>(3*c))&7;if(sw==6)return {};
+                if(sw==7)f.swizzle=(f.swizzle&~(7u<<(3*c)))|(4u<<(3*c));
+            }
             auto id=uint8_t(fetches.size());fetches.push_back(f);
-            for(unsigned c=0;c<4;++c)slots[dst][c]=push({Node::fetch,0,0,0,id,uint8_t(c)});
+            for(unsigned c=0;c<4;++c)if(((swizzle>>(3*c))&7)!=7)
+                slots[dst][c]=push({Node::fetch,0,0,0,id,uint8_t(c)});
         }else{
             uint32_t dst,mask,op,s1,s2;bool t1,t2,exp;
             if(!alu(i,dst,mask,op,s1,s2,t1,t2,exp))return {};
             Vec lhs=source(s1,t1,(i.b>>16)&255),rhs=source(s2,t2,(i.b>>8)&255),val{};
-            if(op==2&&t1==t2&&s1==s2&&((i.b>>8)&255)==((i.b>>16)&255))val=lhs;
-            else if(op==0||op==1||op==11){
+            uint32_t ones=exp?((i.a>>20)&15):0,zeros=exp&&(i.a&0x4000u)?15u&~mask:0;
+            if((ones|zeros)==15){if(op>16)return {};}
+            else if(op==2&&t1==t2&&s1==s2&&((i.b>>8)&255)==((i.b>>16)&255))val=lhs;
+            else if(op==0||op==1||op==2||op==3||op==11){
                 Vec third{};
                 if(op==11){
                     bool temp=(i.c&(1u<<29))!=0;unsigned reg=i.c&255;
@@ -154,7 +186,7 @@ std::optional<NativeShaderPlan> specialize_shader(const GpuRing::Shader& vs,cons
                 }
                 for(unsigned c=0;c<4;++c)
                     if(lhs[c]&&rhs[c]&&(op!=11||third[c]))
-                        val[c]=push({op==0?Node::add:op==1?Node::mul:Node::mad,lhs[c],rhs[c],third[c]});
+                        val[c]=push({op==0?Node::add:op==1?Node::mul:op==2?Node::max:op==3?Node::min:Node::mad,lhs[c],rhs[c],third[c]});
             }else if(op==15&&t1!=t2){
                 auto& fs=t1?lhs:rhs;auto& cs=t1?rhs:lhs;
                 uint32_t seen=0;Node d;d.kind=Node::dot;
@@ -173,52 +205,62 @@ std::optional<NativeShaderPlan> specialize_shader(const GpuRing::Shader& vs,cons
                 continue;
             }
             auto& target=exp?(dst==62?position:attribute):slots[dst];
+            for(unsigned c=0;c<4;++c)if((ones|zeros)&(1u<<c))val[c]=literal((ones>>c)&1);
+            mask|=zeros;
             for(unsigned c=0;c<4;++c)if(mask&(1u<<c)){
                 if(!val[c]||(exp&&target[c]))return {};
                 target[c]=val[c];
             }
         }
     }
+    for(auto n:position)if(!n)return {};
     auto pk=nodes[position[0]].kind;auto id=nodes[position[0]].index;
-    if(pk!=Node::fetch&&pk!=Node::dot)return {};
-    plan.position=fetches[id];plan.matrix=pk==Node::dot;
-    uint32_t pos_swizzle=0;
-    for(unsigned c=0;c<4;++c){
-        const auto& n=nodes[position[c]];
-        if(n.kind!=pk||n.index!=id)return {};
-        if(plan.matrix){plan.matrix_constants[c]=n.lane;plan.matrix_components[c]=n.components;}
-        else pos_swizzle|=((plan.position.swizzle>>(3*n.lane))&7)<<(3*c);
-    }
-    if(!plan.matrix)plan.position.swizzle=pos_swizzle;
-    // GXM's native homogeneous position has implicit W=1.
-    if((plan.position.swizzle>>9)!=5)return {};
-    for(unsigned c=0;c<3;++c)if(((plan.position.swizzle>>(3*c))&7)>5)return {};
-    if(plan.pixel_constant)return plan;
-    unsigned count=plan.textured?2:4;
+    bool fast=pk==Node::fetch||pk==Node::dot;
+    for(auto n:position)if(nodes[n].kind!=pk||nodes[n].index!=id)fast=false;
+    if(fast){
+        plan.position=fetches[id];plan.matrix=pk==Node::dot;
+        uint32_t pos_swizzle=0;
+        for(unsigned c=0;c<4;++c){
+            const auto& n=nodes[position[c]];
+            if(plan.matrix){plan.matrix_constants[c]=n.lane;plan.matrix_components[c]=n.components;}
+            else pos_swizzle|=((plan.position.swizzle>>(3*n.lane))&7)<<(3*c);
+        }
+        if(!plan.matrix)plan.position.swizzle=pos_swizzle;
+        if(plan.matrix&&(plan.position.swizzle>>9)!=5)return {};
+        for(unsigned c=0;c<4;++c)if(((plan.position.swizzle>>(3*c))&7)>5)return {};
+    }else plan.position_expression=true;
+    unsigned count=plan.pixel_constant?0:plan.textured?2:4;
+    // Materialize only reachable expressions. Position arithmetic is
+    // evaluated on CPU when it cannot use the native matrix fast path.
     std::vector<bool> live(nodes.size());std::vector<uint16_t> remap(nodes.size());
+    if(plan.position_expression)for(unsigned c=0;c<4;++c){live[position[c]]=true;plan.position_outputs[c]=position[c];}
     for(unsigned c=0;c<count;++c){
-        auto n=attribute[plan.textured?c:result.components[c]];
+        unsigned component=plan.textured?c:result.components[c];
+        auto n=component>=4?literal(component-4):attribute[component];
         if(!n)return {};
+        if(live.size()<nodes.size()){live.resize(nodes.size());remap.resize(nodes.size());}
         live[n]=true;plan.attribute_outputs[c]=n;
     }
     for(size_t i=nodes.size();i-->1;)if(live[i]){
         const auto& n=nodes[i];
         if(n.kind==Node::dot||n.kind==Node::undefined)return {};
-        if(n.kind==Node::add||n.kind==Node::mul||n.kind==Node::mad){live[n.a]=live[n.b]=true;if(n.kind==Node::mad)live[n.c]=true;}
+        if(n.kind==Node::add||n.kind==Node::mul||n.kind==Node::mad||n.kind==Node::min||n.kind==Node::max){live[n.a]=live[n.b]=true;if(n.kind==Node::mad)live[n.c]=true;}
     }
     std::array<int,128> fetch_map{};fetch_map.fill(-1);
     for(size_t i=1;i<nodes.size();++i)if(live[i]){
         const auto& n=nodes[i];AttributeOp a;
-        a.kind=AttributeOp::Kind(n.kind-1);a.index=n.index;a.lane=n.lane;
+        a.kind=n.kind==Node::literal?AttributeOp::literal:n.kind==Node::min?AttributeOp::min:n.kind==Node::max?AttributeOp::max:AttributeOp::Kind(n.kind-1);
+        a.index=n.index;a.lane=n.lane;
         if(n.kind==Node::fetch){
             auto& f=fetch_map[n.index];
             if(f<0){f=int(plan.attribute_fetches.size());plan.attribute_fetches.push_back(fetches[n.index]);}
             a.index=uint8_t(f);
-        }else if(n.kind==Node::add||n.kind==Node::mul||n.kind==Node::mad){
+        }else if(n.kind==Node::add||n.kind==Node::mul||n.kind==Node::mad||n.kind==Node::min||n.kind==Node::max){
             a.a=remap[n.a];a.b=remap[n.b];a.c=remap[n.c];
         }
         remap[i]=uint16_t(plan.attributes.size());plan.attributes.push_back(a);
     }
+    if(plan.position_expression)for(auto& n:plan.position_outputs)n=remap[n];
     for(unsigned c=0;c<count;++c)plan.attribute_outputs[c]=remap[plan.attribute_outputs[c]];
     return plan;
 }

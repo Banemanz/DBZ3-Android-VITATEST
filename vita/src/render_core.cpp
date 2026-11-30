@@ -31,9 +31,15 @@ unsigned choose_color_slot(const std::array<ColorSlot,3>& slots,unsigned current
     return (current+1)%slots.size();
 }
 uint32_t target_tiles(const TargetSpec& t){
-    if(!t.width||!t.height||t.width>1024||t.height>1024||t.pitch<t.width||t.pitch>1024)
+    if(!bounded_surface(t.width,t.height)||t.pitch<t.width||t.pitch>max_surface_dimension||t.samples_log2>2)
         throw std::invalid_argument("invalid target dimensions");
-    return ((t.pitch+79)/80)*((t.height+15)/16);
+    return (((t.pitch<<(t.samples_log2==2))+79)/80)*(((t.height<<(t.samples_log2!=0))+15)/16);
+}
+uint32_t target_max_nonaliased_height(uint32_t pitch,uint8_t aa,uint32_t color,uint32_t depth){
+    if(!pitch||pitch>max_surface_dimension||aa>2||color>=2048||depth>=2048||color==depth)return 0;
+    uint32_t rows_per_tile=((pitch<<(aa==2))+79)/80;
+    uint32_t tiles=std::min(2048-std::max(color,depth),std::max(color,depth)-std::min(color,depth));
+    return (tiles/rows_per_tile)*(16u>>(aa!=0));
 }
 void validate_target(const TargetSpec& t){
     auto n=target_tiles(t);
@@ -68,11 +74,11 @@ Frame texture_frame(std::shared_ptr<const Texture> image){
     validate(f);return f;
 }
 uint32_t texture_pitch(uint32_t w){
-    if(!w||w>1024)throw std::invalid_argument("invalid texture width");
+    if(!w||w>max_surface_dimension)throw std::invalid_argument("invalid texture width");
     return (w+7u)&~7u;
 }
 size_t texture_storage(const Texture& t){
-    if(!t.height||t.height>1024||uint64_t(t.width)*t.height!=t.rgba.size())
+    if(!bounded_surface(t.width,t.height)||uint64_t(t.width)*t.height!=t.rgba.size())
         throw std::invalid_argument("invalid texture extent");
     return size_t(texture_pitch(t.width))*t.height*4;
 }
@@ -102,6 +108,9 @@ bool valid_blend_word(uint32_t word) noexcept{
     return true;
 }
 void validate_draw(const Draw& d){
+    for(const auto& st:{d.stencil_front,d.stencil_back})
+        if(st.test>Depth::always||st.fail>StencilOp::decr_wrap||st.depth_fail>StencilOp::decr_wrap||st.pass>StencilOp::decr_wrap)
+            throw std::invalid_argument("invalid stencil state");
     if(d.blend>Blend::additive||d.material>Material::texture||d.depth>Depth::always||
        d.cull>Cull::counterclockwise||d.filter>Filter::linear||d.address_u>Address::mirror||d.address_v>Address::mirror||
        d.color_mask>15||!valid_blend_word(effective_blend_word(d)))
@@ -224,7 +233,7 @@ bool fully_overwrites_target(const Frame& f) noexcept{
     if(f.draws.empty())return false;
     const auto& d=f.draws.front();
     if(d.count!=6||uint64_t(d.first)+6>f.indices.size()||effective_blend_word(d)!=0x00010001||d.color_mask!=15||
-       d.cull!=Cull::none||d.depth!=Depth::always||d.viewport||d.scissor)return false;
+       d.cull!=Cull::none||d.depth!=Depth::always||d.stencil_front.test!=Depth::always||d.stencil_back.test!=Depth::always||d.viewport||d.scissor)return false;
     unsigned masks[2]={};
     for(unsigned i=0;i<6;++i){
         auto index=f.indices[d.first+i];
@@ -241,14 +250,15 @@ bool fully_overwrites_target(const Frame& f) noexcept{
     return (masks[0]|masks[1])==15&&(shared==6||shared==9);
 }
 void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32_t h,bool preserve){
-    validate(f);if(!w||!h||w>2048||h>2048)throw std::invalid_argument("invalid reference target");
-    auto& pixels=surface.color.rgba;auto& depth=surface.depth;
+    validate(f);if(!bounded_surface(w,h))throw std::invalid_argument("invalid reference target");
+    auto& pixels=surface.color.rgba;auto& depth=surface.depth;auto& stencil=surface.stencil;
     if(preserve){
-        if(surface.color.width!=w||surface.color.height!=h||pixels.size()!=size_t(w)*h||depth.size()!=pixels.size())
+        if(surface.color.width!=w||surface.color.height!=h||pixels.size()!=size_t(w)*h||depth.size()!=pixels.size()||stencil.size()!=pixels.size())
             throw std::invalid_argument("reference target preservation");
     }else{
         surface.color={w,h,std::vector<uint32_t>(size_t(w)*h,0xff000000)};
         depth.assign(pixels.size(),1.f);
+        stencil.assign(pixels.size(),0);
     }
     struct P {float x,y,z,iw,u,v;Pixel c;};
     auto convert=[&](const Clip& v,const std::optional<Viewport>& vp){float iw=1/v.w;
@@ -259,6 +269,7 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
         float area=edge(a,b,c.x,c.y);if(std::abs(area)<1e-6f)return;
         // Screen-space clockwise gives a negative edge area (Y down).
         if((d.cull==Cull::clockwise&&area<0)||(d.cull==Cull::counterclockwise&&area>0))return;
+        const auto& st=area<0?d.stencil_back:d.stencil_front;
         if(area<0){std::swap(b,c);area=-area;}
         auto top_left=[](const P& p,const P& q){return p.y<q.y||(p.y==q.y&&p.x>q.x);};
         auto inside=[&](float e,const P& p,const P& q){return e>0||(e==0&&top_left(p,q));};
@@ -272,7 +283,21 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
             if(!inside(aa,b,c)||!inside(bb,c,a)||!inside(cc,a,b))continue;
             aa/=area;bb/=area;cc/=area;
             float z=aa*a.z+bb*b.z+cc*c.z;size_t at=size_t(y)*w+x;
-            if(!passes(d.depth,z,depth[at]))continue;
+            auto update_stencil=[&](StencilOp op){
+                uint8_t old=stencil[at],next=old;
+                switch(op){case StencilOp::keep:break;case StencilOp::zero:next=0;break;
+                    case StencilOp::replace:next=st.reference;break;
+                    case StencilOp::incr:next=uint8_t(std::min(255,int(old)+1));break;
+                    case StencilOp::decr:next=uint8_t(std::max(0,int(old)-1));break;
+                    case StencilOp::invert:next=uint8_t(~old);break;
+                    case StencilOp::incr_wrap:next=uint8_t(old+1);break;
+                    case StencilOp::decr_wrap:next=uint8_t(old-1);break;
+                }
+                stencil[at]=uint8_t((old&~st.write_mask)|(next&st.write_mask));
+            };
+            if(!passes(st.test,float(st.reference&st.compare_mask),float(stencil[at]&st.compare_mask))){update_stencil(st.fail);continue;}
+            if(!passes(d.depth,z,depth[at])){update_stencil(st.depth_fail);continue;}
+            update_stencil(st.pass);
             // Attributes are perspective-correct; depth is post-divide linear.
             float wa=aa*a.iw,wb=bb*b.iw,wc=cc*c.iw,sum=wa+wb+wc;
             wa/=sum;wb/=sum;wc/=sum;

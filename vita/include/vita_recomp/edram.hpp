@@ -6,7 +6,7 @@ class ReferenceTargetRenderer final:public TargetRenderer {
 public:
     void submit(const TargetSpec&,const Frame&,bool preserve) override;
     Texture snapshot(const TargetSpec&) override;
-    void clear_depth(const TargetSpec&,float) override;
+    void clear_depth(const TargetSpec&,float,uint8_t stencil=0) override;
     bool present(std::shared_ptr<const Texture> image) override{
         last_presented_=std::move(image);++presents_;return true;
     }

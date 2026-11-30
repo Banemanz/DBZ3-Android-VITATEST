@@ -59,7 +59,7 @@ namespace {
 struct ImageLayout {uint32_t rows,unit,row,pitch;size_t span;bool compressed;};
 ImageLayout image_layout(uint32_t w,uint32_t h,TextureFormat format,uint32_t pitch){
     (void)texture_pitch(w);
-    if(!h||h>1024||format>TextureFormat::bc3)throw std::invalid_argument("invalid texture upload");
+    if(!bounded_surface(w,h)||format>TextureFormat::bc3)throw std::invalid_argument("invalid texture upload");
     bool compressed=format>=TextureFormat::bc1;
     uint32_t rows=compressed?(h+3)/4:h;
     uint32_t unit=texture_unit(format);
@@ -145,7 +145,7 @@ void GraphicsDevice::upload_buffer(uint32_t h,uint32_t offset,uint32_t src,uint3
     ++i->second.revision;
 }
 uint32_t GraphicsDevice::create_texture(uint32_t w,uint32_t h,TextureFormat format,uint32_t src,uint32_t pitch){
-    auto id=handle();(void)texture_pitch(w);if(!h||h>1024)throw std::invalid_argument("invalid texture height");
+    auto id=handle();(void)texture_pitch(w);if(!bounded_surface(w,h))throw std::invalid_argument("invalid texture height");
     size_t bytes=size_t(w)*h*4;require_budget(bytes);
     auto tex=std::make_shared<const Texture>(decode_texture(memory_,src,w,h,format,pitch));
     textures_.emplace(id,std::move(tex));used_+=bytes;++next_;return id;

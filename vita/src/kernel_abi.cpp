@@ -852,7 +852,7 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
             // Identity scanout scaler. No generated hardware scaling
             // microcode; reject nonidentity geometry or nonzero origins.
             if(a[0]||a[2]||!a[1]||a[1]!=a[3]||a[1]!=a[4]||
-               (a[1]&0xffff)>1024||(a[1]>>16)>1024||!(a[1]&0xffff)||!(a[1]>>16)||
+               !render::bounded_surface(a[1]&0xffff,a[1]>>16)||
                !a[10]||a[10]>4096){r.value=0;break;}
             memory_.check_write(a[9],4*a[10],4);
             for(uint32_t n=0;n<a[10];++n)memory_.store<uint32_t>(a[9]+4*n,0x80000000);

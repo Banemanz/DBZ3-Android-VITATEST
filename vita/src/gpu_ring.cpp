@@ -1,4 +1,5 @@
 #include "vita_recomp/gpu_ring.hpp"
+#include "vita_recomp/render_core.hpp"
 #include <algorithm>
 #include <stdexcept>
 #include <cstdio>
@@ -26,7 +27,7 @@ uint32_t GpuRing::mapped(uint32_t p,uint32_t bytes,bool writable)const{
 }
 std::array<uint32_t,64> GpuRing::swap_commands(std::array<uint32_t,6> f,uint32_t guest_base,
                                                        uint32_t format,uint32_t colorspace,uint32_t w,uint32_t h)const{
-    if(!active()||format!=6||colorspace||!w||!h||w>1024||h>1024||
+    if(!active()||format!=6||colorspace||!render::bounded_surface(w,h)||
        (f[0]&3)!=2||(f[1]&63)!=format||(f[1]&0xfffff000u)!=guest_base||
        (f[2]&8191)+1!=w||((f[2]>>13)&8191)+1!=h||((f[5]>>9)&3)!=1)
         throw std::invalid_argument("unsupported swap frontbuffer descriptor");
@@ -221,8 +222,8 @@ std::string GpuRing::pending_packet()const{
         if(sink_&&*sink_->failure_detail()){info+=" ";info+=sink_->failure_detail();}
         info+="\nGPU STATE";
         constexpr uint32_t regs[]={0x2000,0x2001,0x2002,0x200e,0x200f,0x2080,0x2081,0x2082,
-            0x2100,0x2101,0x2102,0x2104,0x210f,0x2110,0x2111,0x2112,0x2113,0x2114,
-            0x2200,0x2201,0x2202,0x2205,0x2206,0x2208,0x2293,0x2302,0x2318,0x2319,
+            0x2100,0x2101,0x2102,0x2104,0x210c,0x210d,0x210f,0x2110,0x2111,0x2112,0x2113,0x2114,
+            0x2180,0x2200,0x2201,0x2202,0x2204,0x2205,0x2206,0x2208,0x2293,0x2302,0x2318,0x2319,
             0x231a,0x231b,0x231d,0x231e,0x231f,0x4800,0x4801};
         for(auto reg:regs){
             uint32_t value;
@@ -230,6 +231,13 @@ std::string GpuRing::pending_packet()const{
         }
         std::snprintf(buf,sizeof(buf)," vs=%u ps=%u",unsigned(shaders_[0]?shaders_[0]->size():0),unsigned(shaders_[1]?shaders_[1]->size():0));
         info+=buf;
+        // Compact live microcode needed to distinguish unsupported
+        // instruction forms. Large shaders are represented by lengths.
+        if(sink_&&std::string(sink_->failure_detail())=="shader specialization")
+            for(unsigned stage=0;stage<2;++stage)if(shaders_[stage]&&shaders_[stage]->size()<=64){
+                info+=stage?"\nGPU PS":"\nGPU VS";
+                for(auto w:*shaders_[stage]){std::snprintf(buf,sizeof(buf)," %08x",unsigned(w));info+=buf;}
+            }
     }
     return info;
 }
@@ -371,7 +379,7 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
                 if(!sink_->synchronize()||!irq_(word(1))){writeback(false);return {State::blocked,consumed,header};}
             }else if(op==0x64){ // ordered guest frontbuffer presentation (XE_SWAP)
                 if(count!=4||word(1)!=swap_signature||!sink_||!word(2)||(word(2)&4095)||
-                   !word(3)||!word(4)||word(3)>1024||word(4)>1024)return unsupported();
+                   !render::bounded_surface(word(3),word(4)))return unsupported();
                 if(!sink_->synchronize()){writeback(false);return {State::blocked,consumed,header};}
                 if(!sink_->present(*this,word(2),word(3),word(4)))return unsupported();
                 ++presented_frames_;

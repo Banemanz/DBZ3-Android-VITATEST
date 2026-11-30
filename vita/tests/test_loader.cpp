@@ -715,6 +715,111 @@ int main(int argc,char** argv){
         check(valid_blend_word(0x0b0a0b0a)&&!valid_blend_word(0x0001000c),
               "supported native factors vs separate unsupported constant-factor contract");
     }
+    // M25: owner starter state, with independently authored shaders
+    // and backing rather than copied title microcode or vertex data.
+    {
+        using namespace render;
+        check(target_tiles({0,0x710,320,320,240,2})==240&&
+              target_max_nonaliased_height(320,2,0,0x710)==240,
+              "4x 320x240 EDRAM tile layout exactly fits before 0x710 depth ends");
+        check(target_tiles({0,0x500,320,320,240,1})==120,"2x vertical sample tile extent");
+        check(bounded_surface(1280,720)&&bounded_surface(1920,544)&&!bounded_surface(1920,1080)&&!bounded_surface(2049,1),
+              "guest 720p intermediates bounded by 4 MiB decoded budget not a 1024 axis cap");
+        validate_target({0,1024,1280,1280,720,0});
+        rejects([]{validate_target({0,0x710,320,320,248,2});},"multisample tile overlap/wrap still rejected");
+        auto mem=std::make_unique<GuestMemory>(1024*1024);
+        PhysicalArena physical(*mem);GpuRing ring(*mem,physical);
+        ReferenceTargetRenderer backend;EdramBridge bridge(backend);
+        auto v=physical.allocate(0x80000,4,0,0xffffffff,4096),p=physical.physical_address(v);
+        ring.initialize(p,9);ring.set_draw_sink(&bridge);uint32_t at=0;
+        auto emit=[&](uint32_t word){mem->store<uint32_t>(v+4*(at++%1024),word);};
+        auto packet=[&](uint32_t op,std::initializer_list<uint32_t> args){
+            emit(0xc0000000u|((uint32_t(args.size())-1)<<16)|(op<<8));
+            for(auto n:args)emit(n);
+        };
+        auto run=[&]{ring.submit(at%1024);auto r=ring.pump();
+            if(r.state!=GpuRing::State::idle){std::cerr<<"M25 fixture rejected "<<ring.pending_packet()<<"\n";}
+            return r.state==GpuRing::State::idle;};
+        auto set=[&](uint32_t r,uint32_t val){if(!ring.write_register(r,val))throw std::runtime_error("fixture register");};
+        auto bits=[](float f){uint32_t b;std::memcpy(&b,&f,4);return b;};
+        // 27 dwords. Full pos fetch, mini color fetch with inherited
+        // slot/stride, arithmetic position with explicit literal W,
+        // multiple exports and an unused arithmetic temporary.
+        const uint32_t vs[]={
+            2u|(6u<<12)|(5u<<16), (1u<<12)|((8u|(1u<<12))<<16), (2u<<28),
+            0,0,0,
+            (1u<<12)|(1u<<19),0xa88u|(57u<<16)|(1u<<13),7,
+            (2u<<12)|(1u<<19),0x688u|(38u<<16)|(1u<<30),(3u<<8),
+            3u|(7u<<16)|(50u<<26),0,(1u<<16)|(1u<<31),
+            62u|(1u<<15)|(15u<<16)|(8u<<20)|(50u<<26),0,(3u<<16)|(3u<<8)|(2u<<24)|(3u<<30),
+            4u|(15u<<16)|(50u<<26),0,(2u<<16)|(2u<<8)|(2u<<24)|(3u<<30),
+            5u|(15u<<16)|(50u<<26),0,(2u<<16)|(2u<<8)|(2u<<24)|(3u<<30),
+            (1u<<15)|(15u<<16)|(50u<<26),0,(4u<<16)|(4u<<8)|(2u<<24)|(3u<<30)
+        };
+        const uint32_t ps[]={
+            1u|(2u<<12),2u<<12,0,
+            1u|(15u<<16)|(50u<<26),0,(2u<<24)|(3u<<30),
+            (1u<<15)|(15u<<16)|(50u<<26),0,(1u<<16)|(1u<<8)|(2u<<24)|(3u<<30)
+        };
+        auto upload=[&](uint32_t stage,const uint32_t* code,size_t n){
+            emit(0xc0002b00u|(uint32_t(n+1)<<16));emit(stage);emit(uint32_t(n));
+            for(size_t i=0;i<n;++i)emit(code[i]);
+        };
+        upload(0,vs,sizeof(vs)/4);upload(1,ps,sizeof(ps)/4);
+        // Shader and vertices are synthetic. Register values reproduce
+        // the live state (except explicit stencil mask + mapped address).
+        set(0x2000,0x05020140);set(0x2001,0);set(0x2002,0x710);set(0x200e,0);set(0x200f,0x20002000);
+        set(0x2080,0);set(0x2081,0);set(0x2082,0x20002000);set(0x2104,0xffff);
+        set(0x210f,0x43a00000);set(0x2110,0x43a00000);set(0x2111,0xc3700000);set(0x2112,0x43700000);
+        set(0x2113,0x3f800000);set(0x2114,0);set(0x2200,0x8777);set(0x2201,0x10001);set(0x2202,0);
+        set(0x2205,0x10000);set(0x2206,0x300);set(0x2208,4);set(0x2293,0);set(0x2302,4);
+        set(0x210d,0x00ffff3a);
+        for(unsigned i=0;i<4;++i)set(0x4000+i,0);
+        auto rect=[&](float r,float g,float b,float z){
+            const float xyz[]={-.5f,-.5f,z,319.5f,-.5f,z,-.5f,239.5f,z};
+            for(unsigned j=0;j<3;++j){
+                const float a[]={xyz[3*j],xyz[3*j+1],xyz[3*j+2],r,g,b,1};
+                for(unsigned i=0;i<7;++i)mem->store<uint32_t>(v+0x2000+j*28+i*4,bits(a[i]));
+            }
+            set(0x4800,(p+0x2000)|3);set(0x4801,0x10000056);
+            emit(0xc0003601);emit(0x00030088);packet(0x26,{0});
+        };
+        constexpr TargetSpec spec{0,0x710,320,320,240,2};
+        rect(1,0,0,.25f);
+        check(run()&&bridge.submissions()==1&&backend.snapshot(spec).rgba[0]==0xff0000ff&&
+              backend.snapshot(spec).rgba[319+239*320]==0xff0000ff&&bridge.presents()==0,
+              "owner-state predicated screen-space 4x rectangle with mini fetch and stencil replace");
+        set(0x2200,0x277);set(0x210d,0x00ffff3b);
+        rect(0,1,0,.1f);
+        check(run()&&backend.snapshot(spec).rgba[100+120*320]==0xff0000ff,
+              "persistent native stencil compare rejects mismatched reference");
+        set(0x210d,0x00ffff3a);rect(0,1,0,.1f);
+        check(run()&&backend.snapshot(spec).rgba[100+120*320]==0xff00ff00,
+              "persistent stencil permits matching reference");
+        // Surface clear preserves color, updates both depth and stencil.
+        backend.clear_depth(spec,.9f,0x75);set(0x210d,0x00ffff75);rect(0,0,1,.2f);
+        check(run()&&backend.snapshot(spec).rgba[100+120*320]==0xffff0000,
+              "depth-stencil clear initializes nonzero stencil and preserves color");
+        // Multisample logical EDRAM resolves to one native pixel (AA quality
+        // fallback). Existing target is reused under reset scissor.
+        set(0x2208,6);set(0x2318,0x00100060);set(0x2319,p+0x10000);
+        set(0x231a,320|(240u<<16));set(0x231b,6u<<7|2u);
+        const float xy[]={-.5f,-.5f,319.5f,-.5f,-.5f,239.5f};
+        for(unsigned i=0;i<6;++i)mem->store<uint32_t>(v+0x2100+i*4,bits(xy[i]));
+        set(0x4800,(p+0x2100)|3);set(0x4801,24|2);
+        emit(0xc0003601);emit(0x00030088);
+        TextureFetch dst{};dst.physical=p+0x10000;dst.width=320;dst.height=240;dst.pitch=320;
+        dst.endian=2;dst.tiled=true;dst.swizzle=0x688;
+        check(run()&&bridge.resolves()==1&&read_texture(ring,dst).rgba[239*320+319]==0xffff0000,
+              "4x guest all-sample resolve reads single-sample native color at correct extent");
+        // Produce optional screenshot of the real host reference fixture.
+        if(argc>1){
+            auto img=backend.snapshot(spec);
+            std::ofstream ppm(std::string(argv[1])+".m25-stencil.ppm",std::ios::binary);
+            ppm<<"P6\n"<<img.width<<" "<<img.height<<"\n255\n";
+            for(auto c:img.rgba){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}
+        }
+    }
     // Persistent EDRAM targets plus actual rectangle resolve packets.
     {
         using namespace render;

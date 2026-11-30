@@ -46,7 +46,7 @@ VertexFetch vertex_fetch(const GpuRing& ring,unsigned slot){
     if(slot>=96)throw std::invalid_argument("vertex fetch slot");
     auto a=reg(ring,0x4800+slot*2),b=reg(ring,0x4801+slot*2);
     auto bytes=((b>>2)&0xffffff)*4;
-    if((a&3)!=3||!bytes||(b>>26)||(a&~3u)>=0x20000000u||uint64_t(a&~3u)+bytes>0x20000000)
+    if((a&3)!=3||!bytes||(a&~3u)>=0x20000000u||uint64_t(a&~3u)+bytes>0x20000000)
         throw std::invalid_argument("vertex fetch descriptor");
     return {a&~3u,bytes,b&3};
 }
@@ -121,7 +121,7 @@ TextureFetch texture_fetch(const GpuRing& ring,unsigned slot){
         case 20:f.format=TextureFormat::bc3;break;
         default:throw std::invalid_argument("unsupported Xenos texture format");
     }
-    if(!f.physical||f.width>1024||f.height>1024||f.pitch<f.width||f.physical>=0x20000000)
+    if(!f.physical||!bounded_surface(f.width,f.height)||f.pitch<f.width||f.physical>=0x20000000)
         throw std::invalid_argument("texture fetch dimensions/range");
     for(unsigned i=0;i<4;++i)if(((f.swizzle>>(3*i))&7)>5)throw std::invalid_argument("texture fetch swizzle");
     return f;
@@ -158,7 +158,7 @@ uint32_t xenos_tiled_offset(uint32_t x,uint32_t y,uint32_t pitch,uint32_t bytes)
 namespace {
 struct TextureLayout {uint32_t cols,rows,unit,pitch_blocks,row_bytes,span;};
 TextureLayout layout(const TextureFetch& f){
-    if(!f.width||!f.height||f.width>1024||f.height>1024||f.pitch<f.width||f.pitch>16352||f.endian>3)
+    if(!bounded_surface(f.width,f.height)||f.pitch<f.width||f.pitch>16352||f.endian>3)
         throw std::invalid_argument("texture decode descriptor");
     if(f.format>TextureFormat::bc3)throw std::invalid_argument("texture format");
     bool bc=f.format>=TextureFormat::bc1;

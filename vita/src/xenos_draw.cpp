@@ -30,22 +30,25 @@ Draw state(const GpuRing& ring,uint32_t w,uint32_t h){
     // extent is independent of per-draw window/scissor changes.
     const auto edram=mandatory(ring,0x2208);
     // Alpha-test function and dither parameters are inert when disabled.
+    const auto vte=mandatory(ring,0x2206);
+    const bool screen=(vte==0x300||vte==0x700);
     if((edram!=4&&edram!=5)||(edram==4&&(mandatory(ring,0x2202)&0x18u))||
-       mandatory(ring,0x2206)!=0x3f)
+       (!screen&&vte!=0x3f&&vte!=0x43f))
         throw std::invalid_argument("unsupported target state/alpha test/viewport");
     d.color_mask=edram==5?0:mandatory(ring,0x2104)&15;
     uint32_t mode=mandatory(ring,0x2205),z=mandatory(ring,0x2200);
     // Single-sample MSAA-enable, provoking-vertex selection (smooth
     // interpolation only), quad order and scan clock are inert here.
-    if((mode&~0x01898007u)||(mode&3)==3||(z&1u))throw std::invalid_argument("unsupported raster/stencil state");
-    Viewport vp{as_float(mandatory(ring,0x210f)),as_float(mandatory(ring,0x2110)),
+    if((mode&~0x01898007u)||(mode&3)==3)throw std::invalid_argument("unsupported raster state");
+    Viewport vp=default_viewport(w,h);
+    if(!screen)vp={as_float(mandatory(ring,0x210f)),as_float(mandatory(ring,0x2110)),
         as_float(mandatory(ring,0x2111)),as_float(mandatory(ring,0x2112)),
         as_float(mandatory(ring,0x2113)),as_float(mandatory(ring,0x2114))};
     uint32_t offset=0;
     if(mode&0x10000)offset=mandatory(ring,0x2080);
     auto signed15=[](uint32_t v){v&=0x7fff;return int32_t(v)-(v&0x4000?0x8000:0);};
     if(offset&0x80008000u)throw std::invalid_argument("invalid window offset");
-    if(mode&0x10000){vp.xo+=signed15(offset);vp.yo+=signed15(offset>>16);}
+    if(!screen&&(mode&0x10000)){vp.xo+=signed15(offset);vp.yo+=signed15(offset>>16);}
     if(!(vp==default_viewport(w,h)))d.viewport=vp;
     auto sc=xenos_scissor(ring,w,h);
     if(sc.left||sc.top||sc.right!=w||sc.bottom!=h)d.scissor=sc;
@@ -56,6 +59,23 @@ Draw state(const GpuRing& ring,uint32_t w,uint32_t h){
     }
     d.depth=z&2?Depth((z>>4)&7):Depth::always;
     d.depth_write=(z&6)==6;
+    if(z&1u){
+        auto face=[&](unsigned offset,uint32_t refmask){
+            StencilFace st{};
+            st.test=Depth((z>>(8+offset))&7);st.fail=StencilOp((z>>(11+offset))&7);
+            st.pass=StencilOp((z>>(14+offset))&7);st.depth_fail=StencilOp((z>>(17+offset))&7);
+            st.reference=uint8_t(refmask);st.compare_mask=uint8_t(refmask>>8);st.write_mask=uint8_t(refmask>>16);
+            return st;
+        };
+        uint32_t front=0;
+        // The guest register file is zero-initialized; unprogrammed
+        // stencil masks/reference therefore have their reset value.
+        (void)ring.read_register(0x210d,front);
+        uint32_t back=0;(void)ring.read_register(0x210c,back);
+        auto f=face(0,front),b=(z&0x80)?face(12,back):f;
+        // Map guest face selection to fixed native winding.
+        d.stencil_front=(mode&4)?b:f;d.stencil_back=(mode&4)?f:b;
+    }
     if(d.color_mask){
         auto blend=mandatory(ring,0x2201);
         if(!valid_blend_word(blend))throw std::invalid_argument("unsupported blend factor/operation");
@@ -88,7 +108,7 @@ Scissor xenos_scissor(const GpuRing& ring,uint32_t w,uint32_t h){
 }
 void XenosDrawBridge::begin(uint32_t clear,uint32_t w,uint32_t h,bool seed){
     if((recording_&&!frame_.draws.empty())||in_flight_)throw std::logic_error("GPU frame still active");
-    if(!w||!h||w>1024||h>1024)throw std::invalid_argument("draw target dimensions");
+    if(!bounded_surface(w,h))throw std::invalid_argument("draw target dimensions");
     frame_=seed?clear_frame(clear):Frame{};frame_bytes_=0;recording_=true;width_=w;height_=h;
 }
 std::shared_ptr<const Texture> XenosDrawBridge::cached_texture(const GpuRing& r,const TextureFetch& desc){
@@ -161,8 +181,21 @@ bool XenosDrawBridge::draw(const GpuRing& ring,const GpuRing::DrawPacket& packet
         Draw d=state(ring,width_,height_);
         if(p.matrix)for(unsigned i=0;i<4;++i)for(unsigned j=0;j<4;++j)
             d.transform[j*4+i]=as_float(mandatory(ring,0x4000+4*p.matrix_constants[i]+p.matrix_components[i][j]));
-        auto pos=vertex_fetch(ring,p.position.slot);
-        auto pos_bytes=ring.physical_read(pos.physical,pos.bytes);
+        const auto vte=mandatory(ring,0x2206);
+        const bool screen=vte==0x300||vte==0x700;
+        auto pixel_transform=d.transform;
+        float pixel_x=0,pixel_y=0;
+        if(screen){
+            uint32_t center=0;if(ring.read_register(0x2302,center)&&!(center&1))pixel_x=pixel_y=.5f;
+            if(mandatory(ring,0x2205)&0x10000){
+                uint32_t offset=mandatory(ring,0x2080);
+                auto signed15=[](uint32_t v){v&=0x7fff;return int32_t(v)-(v&0x4000?0x8000:0);};
+                pixel_x+=signed15(offset);pixel_y+=signed15(offset>>16);
+            }
+            d.transform=identity;
+        }
+        VertexFetch pos{};const uint8_t* pos_bytes=nullptr;
+        if(!p.position_expression){pos=vertex_fetch(ring,p.position.slot);pos_bytes=ring.physical_read(pos.physical,pos.bytes);}
         struct Stream{VertexFetch fetch;const uint8_t* bytes;};
         std::vector<Stream> streams;streams.reserve(p.attribute_fetches.size());
         for(const auto& f:p.attribute_fetches){
@@ -176,10 +209,12 @@ bool XenosDrawBridge::draw(const GpuRing& ring,const GpuRing::DrawPacket& packet
         for(size_t i=0;i<p.attributes.size();++i){
             const auto& a=p.attributes[i];
             if(a.kind==AttributeOp::constant)values[i]=as_float(mandatory(ring,0x4000+4*a.index+a.lane));
+            else if(a.kind==AttributeOp::literal)values[i]=float(a.index);
         }
         if(depth_only)uniform.fill(1.f);
         else if(p.pixel_constant)for(unsigned c=0;c<4;++c)
-            uniform[c]=as_float(mandatory(ring,0x4400+4*p.tint_constant+p.tint_components[c]));
+            uniform[c]=p.tint_components[c]>=4?float(p.tint_components[c]-4):
+                as_float(mandatory(ring,0x4400+4*p.tint_constant+p.tint_components[c]));
         auto indices=ring.indices(packet);
         auto limits=std::minmax_element(indices.begin(),indices.end());
         uint32_t lo=*limits.first,hi=*limits.second;
@@ -189,9 +224,8 @@ bool XenosDrawBridge::draw(const GpuRing& ring,const GpuRing::DrawPacket& packet
         for(auto& index:indices){
             auto& id=remap[index-lo];
             if(id==-1){
-                auto xyz=read_vertex_fetch_bytes(pos_bytes,pos,index,p.position.stride,p.position.offset,p.position.format,p.position.swizzle);
-                auto a=uniform;
-                if(!p.pixel_constant){
+                std::array<float,4> xyz{},a=uniform;
+                if(!p.attributes.empty()){
                     for(size_t i=0;i<streams.size();++i){
                         const auto& f=p.attribute_fetches[i];const auto& stream=streams[i];
                         fetched[i]=read_vertex_fetch_bytes(stream.bytes,stream.fetch,index,f.stride,f.offset,f.format,f.swizzle);
@@ -200,14 +234,32 @@ bool XenosDrawBridge::draw(const GpuRing& ring,const GpuRing::DrawPacket& packet
                         const auto& n=p.attributes[i];
                         switch(n.kind){
                             case AttributeOp::fetch:values[i]=fetched[n.index][n.lane];break;
-                            case AttributeOp::constant:break;
+                            case AttributeOp::constant:case AttributeOp::literal:break;
                             case AttributeOp::add:values[i]=values[n.a]+values[n.b];break;
                             case AttributeOp::mul:values[i]=values[n.a]*values[n.b];break;
                             case AttributeOp::mad:values[i]=values[n.a]*values[n.b]+values[n.c];break;
+                            case AttributeOp::min:values[i]=std::min(values[n.a],values[n.b]);break;
+                            case AttributeOp::max:values[i]=std::max(values[n.a],values[n.b]);break;
                         }
                     }
-                    for(unsigned c=0;c<(p.textured?2u:4u);++c)a[c]=values[p.attribute_outputs[c]];
                 }
+                if(p.position_expression){for(unsigned c=0;c<4;++c)xyz[c]=values[p.position_outputs[c]];}
+                else xyz=read_vertex_fetch_bytes(pos_bytes,pos,index,p.position.stride,p.position.offset,p.position.format,p.position.swizzle);
+                if(!p.matrix&&xyz[3]!=1.f)throw std::invalid_argument("unsupported non-unit vertex W");
+                if(screen){
+                    // XY/Z are already divided by W. Unit W preserves
+                    // interpolation exactly in the pixel-space path.
+                    if(p.matrix){
+                        std::array<float,4> result{};
+                        for(unsigned c=0;c<4;++c)
+                            for(unsigned j=0;j<4;++j)result[c]+=xyz[j]*pixel_transform[j*4+c];
+                        if(result[3]!=1.f)throw std::invalid_argument("unsupported screen-space matrix W");
+                        xyz=result;
+                    }
+                    xyz[0]=(xyz[0]+pixel_x)*2.f/width_-1.f;
+                    xyz[1]=1.f-(xyz[1]+pixel_y)*2.f/height_;
+                }
+                if(!p.pixel_constant)for(unsigned c=0;c<(p.textured?2u:4u);++c)a[c]=values[p.attribute_outputs[c]];
                 for(float n:{xyz[0],xyz[1],xyz[2],a[0],a[1]})if(!std::isfinite(n)||std::abs(n)>1e6f)return false;
                 Vertex v{xyz[0],xyz[1],xyz[2],0xffffffff,0,0};
                 if(p.textured){v.u=a[0];v.v=a[1];}

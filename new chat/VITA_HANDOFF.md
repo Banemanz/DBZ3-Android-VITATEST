@@ -1325,3 +1325,58 @@ frames or validated native GXM runtime behavior.
 **Private M24 VPK:** 5,368,812 bytes, SHA256
 `5809bb15ea09bfa71cdb955ec65dd6094bd5e1ac74ce0efcb8131de7e02a844a`.
 Install over VRTP00001 preserving verified original media.
+
+## M25 — observed 4x surface and screen-space rectangle
+
+M24 tester's GPU STATE confirms draw mode 4, not copy:
+`2000=05020140 2001=00000000 2002=00000710 200e=00000000 200f=20002000
+2080=00000000 2081=00000000 2082=20002000 2104=0000ffff
+210f=43a00000 2110=43a00000 2111=c3700000 2112=43700000
+2200=00008777 2201=00010001 2202=00000000 2205=00010000
+2206=00000300 2208=00000004 2293=00000000 2302=00000004
+4800=1fe000cb 4801=10000056 vs=27 ps=9`.
+The original exception was unsupported EDRAM MSAA/pitch. The
+allocation heartbeat continues to report zero VM failures, backing
+87,011,328 and free CDRAM 114,294,784 bytes. No new memory failure
+observed. Source fixes, no generated code patches.
+
+Reference contracts: pinned ReXGlue registers.h, xenos.h,
+draw.cpp, draw_extent_estimator.cpp, shader interpreter/ucode.h,
+and VitaSDK gxm.h. Guest 4x pitch 320 is 8 tiles/sample row,
+depth base 1808 leaves 240 tiles, thus max 240 pixel rows.
+Native single-sample mode preserves guest tile accounting and uses
+one representative pixel for sample resolves. It intentionally trades
+MSAA accuracy for Vita VRAM/fill bandwidth. No true per-sample
+storage or EDRAM wrapping/alias support. Screen space VTE 0x300
+uses actual target dimensions, not stale 640x480 viewport; half-pixel
+center and signed window offset accounted for; unit W required.
+Stencil compare/ref/read/write masks, update ops including replace,
+persistent depth/stencil and nonzero clear gained native GXM mappings
+plus CPU reference. No fake draw/present. Vfetch reserved bit28
+ignored per upstream descriptor; full/mini fetch, keep swizzle,
+float flags, constant export lanes, arithmetic vertex position fallback,
+MIN/MAX and proven unused scalar arithmetic supported. Original matrix
+fast path retained. Preserve strict rejection for unsupported scalar
+results/kill/address/predication/complex shader flow. Some small
+failing shader words emitted only in local test rejection log.
+
+2048 axis cap with aligned <=1 Mi-pixel/4 MiB decoded budget, for
+720p guest intermediates independently of 544p output. GXM storage
+policy and guest allocator unchanged. Next focus: EDRAM alias/rebind
+lifetime, true shader coverage, alpha/stencil corner cases, fast
+GPU-local resolve/D3D-level path. Actual draw state is proven by
+user's log, but actual shader words were not available. Offline scan
+did not identify reliable matching shader pair. Regression shaders
+and data are original synthetic 27/9-word programs, not title data.
+
+Validation: Linux 281/281 runtime, 307/307 graphics/loader (nine new),
+11/11 tooling, 124,584 nearest-even cases plus rounding mode, native
+backing shim all checks. Native ARM EABI hard-float build, ZIP tested;
+45 existing private AOT objects, 17 fail-closed unresolved import
+traps. Real Vita3K/hardware game boot unverified because ISO is not
+local. Original ISO verification unchanged; source-only PR, no private
+AOT or title data in Git.
+
+**Private M25 VPK:** 5,373,273 bytes, SHA256
+`b2858c583e12b929f7030468f5cff53684042fd0c7320af858219ce1ea9510ad`.
+Install over VRTP00001 preserving verified media.

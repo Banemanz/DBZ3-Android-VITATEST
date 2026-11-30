@@ -9,7 +9,7 @@ struct FetchOp {
     int32_t offset=0;
 };
 struct AttributeOp {
-    enum Kind:uint8_t {fetch,constant,add,mul,mad} kind=fetch;
+    enum Kind:uint8_t {fetch,constant,add,mul,mad,literal,min,max} kind=fetch;
     uint16_t a=0,b=0,c=0; // prior nodes for arithmetic
     uint8_t index=0,lane=0; // fetch or constant index
 };
@@ -18,6 +18,8 @@ struct NativeShaderPlan {
     std::vector<FetchOp> attribute_fetches;
     std::vector<AttributeOp> attributes;
     std::array<uint16_t,4> attribute_outputs{};
+    std::array<uint16_t,4> position_outputs{};
+    bool position_expression=false;
     bool pixel_constant=false;
     bool textured=false,matrix=false,tinted=false;
     uint8_t tint_constant=0;

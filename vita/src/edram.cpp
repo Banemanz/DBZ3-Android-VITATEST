@@ -12,8 +12,10 @@ struct Rect {uint32_t x0,y0,x1,y1;};
 uint32_t surface_pitch(const GpuRing& r){
     auto surface=need(r,0x2000);
     // HiZ pitch is an optimization hint, not the color/depth row pitch.
-    // Single-sample RGBA8/D24S8 remains the supported storage layout.
-    if(surface&0x0003c000u||!(surface&0x3fffu))throw std::invalid_argument("unsupported EDRAM MSAA/pitch");
+    // Guest 2x/4x layout is retained for tile accounting, but native
+    // rasterization is single-sample to reduce Vita memory and fill cost.
+    if((surface&0xc000u)||((surface>>16)&3)==3||!(surface&0x3fffu)||
+       (surface&0x3fffu)>max_surface_dimension)throw std::invalid_argument("unsupported EDRAM MSAA/pitch");
     return surface&0x3fff;
 }
 TargetSpec target(const GpuRing& r,uint32_t resolve_bottom=0){
@@ -21,22 +23,37 @@ TargetSpec target(const GpuRing& r,uint32_t resolve_bottom=0){
     // Bit 11 wraps the physical 2048-tile EDRAM address.
     if((color&~0xfffu)||(depth&~0xfffu)||(br&0x80008000u))
         throw std::invalid_argument("unsupported EDRAM target format");
+    uint8_t aa=(need(r,0x2000)>>16)&3;
     uint32_t rw=br&0x7fff,rh=(br>>16)&0x7fff;
     if((rw&0x4000)||(rh&0x4000))throw std::invalid_argument("negative screen extent");
     // D3D9 resets screen scissor to 8192x8192. Use real surface pitch,
     // the window bounds and viewport, not that reset value as allocation.
     auto sc=xenos_scissor(r,pitch,8192);
     uint32_t w=std::min(pitch,rw),h=rh;
-    if(rh>1024){
+    if(!w)throw std::invalid_argument("zero EDRAM width");
+    if(rh>max_surface_dimension){
         h=resolve_bottom?resolve_bottom:sc.bottom;
-        uint32_t sy=0,oy=0;
-        if(!resolve_bottom&&r.read_register(0x2111,sy)&&r.read_register(0x2112,oy)){
-            float scale,offset;std::memcpy(&scale,&sy,4);std::memcpy(&offset,&oy,4);
-            const float bottom=std::abs(scale)+offset;
-            if(std::isfinite(bottom)&&bottom>0&&bottom<=1024)h=std::max(h<=1024?h:0u,uint32_t(std::ceil(bottom)));
+        if(!resolve_bottom){
+            uint32_t vte=0;bool known=r.read_register(0x2206,vte);
+            // No Y viewport scale/offset: the old viewport is stale.
+            // Derive a conservative surface from real EDRAM capacity,
+            // not the reset scissor or stale viewport. Finite scissors
+            // remain authoritative; no clipping of actual out-of-range RTs.
+            if(known&&!(vte&0xcu)&&sc.bottom>max_surface_dimension){
+                h=std::min({max_surface_dimension,max_surface_pixels/((w+7)&~7u),
+                    target_max_nonaliased_height(pitch,aa,color&0x7ff,depth&0x7ff)});
+            }else if(!known||(vte&0xcu)==0xcu){
+                uint32_t sy=0,oy=0;
+                if(r.read_register(0x2111,sy)&&r.read_register(0x2112,oy)){
+                    float scale,offset;std::memcpy(&scale,&sy,4);std::memcpy(&offset,&oy,4);
+                    const float bottom=std::abs(scale)+offset;
+                    if(std::isfinite(bottom)&&bottom>0&&bottom<=max_surface_dimension)
+                        h=std::min(sc.bottom,uint32_t(std::ceil(bottom)));
+                }
+            }
         }
     }
-    TargetSpec t{color&0x7ffu,depth&0x7ffu,pitch,w,h};
+    TargetSpec t{color&0x7ffu,depth&0x7ffu,pitch,w,h,aa};
     validate_target(t);return t;
 }
 Rect resolve_rect(const GpuRing& r,const GpuRing::DrawPacket& packet,uint32_t pitch){
@@ -98,9 +115,10 @@ void ReferenceTargetRenderer::submit(const TargetSpec& t,const Frame& f,bool pre
     }
     reference_submit(f,it->surface,t.width,t.height,preserve);++submissions_;
 }
-void ReferenceTargetRenderer::clear_depth(const TargetSpec& t,float depth){
+void ReferenceTargetRenderer::clear_depth(const TargetSpec& t,float depth,uint8_t stencil){
     for(auto& entry:targets_)if(entry.spec==t){
-        std::fill(entry.surface.depth.begin(),entry.surface.depth.end(),depth);++submissions_;return;
+        std::fill(entry.surface.depth.begin(),entry.surface.depth.end(),depth);
+        std::fill(entry.surface.stencil.begin(),entry.surface.stencil.end(),stencil);++submissions_;return;
     }
     throw std::invalid_argument("unknown reference depth target");
 }
@@ -156,7 +174,7 @@ bool EdramBridge::draw(const GpuRing& r,const GpuRing::DrawPacket& packet){
             return true;
         auto spec=target(r);
         for(const auto& existing:targets_)if(existing.spec.color_base==spec.color_base&&
-            existing.spec.depth_base==spec.depth_base&&existing.spec.pitch==spec.pitch&&
+            existing.spec.depth_base==spec.depth_base&&existing.spec.pitch==spec.pitch&&existing.spec.samples_log2==spec.samples_log2&&
             spec.width<=existing.spec.width&&spec.height<=existing.spec.height){
             spec=existing.spec;break;
         }
@@ -182,7 +200,7 @@ bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
     if(control==0x00300000u&&base==0&&packet.primitive==8&&packet.count==3&&packet.source==2){
         synchronize();return true;
     }
-    if((control&~0x100370u)||(control&7u))return false;
+    if((control&~0x100370u)||(control&7u)||((control>>4)&7)==7)return false;
     uint32_t dimensions=need(r,0x231a),info=need(r,0x231b);
     if((info&~0x01001f87u)||((info>>7)&63)!=6||(info&7)>3||
        (base&4095)||(dimensions&0xc000c000u))return false;
@@ -191,7 +209,7 @@ bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
     auto spec=target(r,rect.y1);
     // Reuse the established surface when screen clipping changes.
     for(const auto& existing:targets_)if(existing.spec.color_base==spec.color_base&&
-        existing.spec.depth_base==spec.depth_base&&existing.spec.pitch==spec.pitch&&
+        existing.spec.depth_base==spec.depth_base&&existing.spec.pitch==spec.pitch&&existing.spec.samples_log2==spec.samples_log2&&
         rect.x1<=existing.spec.width&&rect.y1<=existing.spec.height){
         spec=existing.spec;break;
     }
@@ -202,15 +220,15 @@ bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
             throw std::invalid_argument("resolve aliases existing EDRAM");
     }
     const auto flags=control&0x300u;
-    uint32_t clear=0;float clear_depth=1.f;
+    uint32_t clear=0;float clear_depth=1.f;uint8_t clear_stencil=0;
     if(flags){
         if(!entry&&targets_.size()>=max_targets)return false;
         // Full-surface independent color/depth clears preserve the other
-        // plane. Nonzero stencil and partial clears remain unsupported.
+        // plane. Partial clears remain unsupported.
         if(rect.x0||rect.y0||rect.x1!=spec.width||rect.y1!=spec.height)return false;
         if(flags&0x200){
             auto value=need(r,0x231d);
-            if(value&255)return false;
+            clear_stencil=uint8_t(value);
             clear_depth=float(value>>8)/16777215.f;
         }
         if(flags&0x100){
@@ -219,7 +237,7 @@ bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
         }
     }
     uint32_t pitch=dimensions&0x3fff,h=dimensions>>16;
-    if(!pitch||pitch<rect.x1||h<rect.y1||pitch>1024||h>1024)return false;
+    if(!pitch||pitch<rect.x1||h<rect.y1||!bounded_surface(pitch,h))return false;
     const auto tiled_pitch=(pitch+31u)&~31u;
     TextureFetch dest{};dest.physical=base;dest.width=pitch;dest.height=h;dest.pitch=pitch;
     dest.tiled=true;dest.swizzle=0x688;dest.endian=info&7;
@@ -283,12 +301,12 @@ bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
         try{
             if(!entry){
                 backend_.submit(spec,clear_frame((flags&0x100)?clear:0xff000000u),false);++submissions_;
-                if((flags&0x200)&&clear_depth!=1.f){backend_.clear_depth(spec,clear_depth);++submissions_;}
+                if((flags&0x200)&&(clear_depth!=1.f||clear_stencil)){backend_.clear_depth(spec,clear_depth,clear_stencil);++submissions_;}
                 targets_.push_back({spec,true});
-            }else if(flags==0x300&&clear_depth==1.f){backend_.submit(spec,clear_frame(clear),false);++submissions_;}
+            }else if(flags==0x300&&clear_depth==1.f&&!clear_stencil){backend_.submit(spec,clear_frame(clear),false);++submissions_;}
             else{
                 if(flags&0x100){backend_.submit(spec,clear_frame(clear),true);++submissions_;}
-                if(flags&0x200){backend_.clear_depth(spec,clear_depth);++submissions_;}
+                if(flags&0x200){backend_.clear_depth(spec,clear_depth,clear_stencil);++submissions_;}
             }
         }
         catch(const std::exception& e){throw std::runtime_error(std::string("target clear: ")+e.what());}

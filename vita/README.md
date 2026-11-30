@@ -913,3 +913,77 @@ built with the existing 45 local AOT objects and unchanged 17 unresolved
 import traps; ZIP verified. New native GXM variants were cross-compiled,
 not executed in Vita3K here. No original ISO is available in this
 workspace, so the owner's next run is required to validate game boot.
+
+### M25 — multisample guest layout, pre-transformed vertices, stencil
+
+The M24 owner's rejected `c0003601 00030088` is a color/depth
+rectangle (RB_MODECONTROL=4), not an EDRAM resolve (6). The live
+register state is more informative than the earlier offline templates:
+RB_SURFACE_INFO=0x05020140 (320-pixel pitch, 4x samples, HiZ hint),
+RB_DEPTH_INFO=0x710, PA_CL_VTE_CNTL=0x300 (already divided XY/Z,
+viewport transform disabled), RB_DEPTHCONTROL=0x8777 (always depth
+and stencil test, depth write, stencil replace on pass), PA_SU_VTX_CNTL=4
+(D3D zero pixel center), vfetch word1=0x10000056 (21 dwords, endian2,
+reserved bit28). The stale 640x480 viewport must not set the target
+size. Reference: pinned ReXGlue registers.h, xenos.h,
+graphics/util/{draw.cpp,draw_extent_estimator.cpp}, shader interpreter
+and ucode.h, and VitaSDK GXM public header.
+
+- Preserve actual guest 2x/4x tile accounting: 2x doubles sample rows;
+  4x doubles rows and columns. The observed layout can hold 240 rows
+  at 320 pitch before the depth allocation reaches EDRAM's end.
+  For a reset scissor with disabled Y viewport, infer a bounded,
+  non-aliased extent from that capacity; finite scissors are not
+  treated as the reset. Native rasterization remains single-sample
+  intentionally, both for GPU fill and memory budget. Sample resolves
+  use the single representative color; AA edges and individual
+  sample values are approximate, not exact MSAA emulation. Overlap,
+  wrap and actual sample-dependent EDRAM still fail closed.
+- 0x300/0x700 screen-space vertex exports with unit W lower through
+  the default native viewport, signed window offset and D3D half pixel
+  correction. Preserve the existing homogeneous matrix fast path.
+  Arbitrary W and mixed viewport enable combinations remain unsupported.
+- Stencil compare, all eight update operations, bit masks, reference,
+  depth-fail and pass handling in GXM and independent CPU reference.
+  Initialize and preserve D24S8 storage across scenes; nonzero stencil
+  clear supported with depth clear. Native two-sided state follows
+  winding mapping, not verified on physical Vita. Alpha test still
+  unsupported.
+- Ignore reserved vfetch descriptor high bits, using 24-bit dword
+  count and checked physical bounds. Support compiler mini fetch with
+  inherited validated slot/stride, keep swizzle, float fetch flags,
+  literal 0/1 exports and per-vertex expression positions using
+  existing bounded DAG; MIN/MAX added alongside ADD/MUL/MAD.
+  Scalar result/predicate/address/kill operations and non-unit
+  W in CPU position path still fail closed. Preserve fast matrix path.
+- Guest intermediate render targets, fetches, resolves and scanout
+  descriptors allow axes to 2048 provided aligned RGBA storage is
+  no more than 4 MiB. Thus 1280x720 fits, 1920x1080 does not. Vita
+  display remains 960x544; no increase to decoded allocation budget.
+- Small rejected shaders can include their live words locally in the
+  owner's stop log. No title shader blobs are committed.
+
+Regression: a synthetic 27-dword VS and 9-dword PS, 84-byte
+pre-transformed rectangle with mini fetch, literal W and arithmetic
+position, the owner's observed register values (explicit synthetic
+stencil ref/mask and mapped test address), clipped native-resolution
+presentation contract, stencil replacement and compare after scene
+retirement, nonzero stencil clear, all-sample guest resolve; 2x/4x
+tile extents and 720p budget. These are independently authored
+fixtures, not the actual title's shaders. Offline PE scan did not
+reliably identify the live shader pair. Native GXM functions compile
+but their runtime behavior needs Vita3K confirmation.
+
+Validation: 281/281 Linux runtime, 307/307 loader/graphics, 11/11
+tooling, 124,584 arithmetic cases plus nondefault rounding, native
+backing shim all checks. Cortex-A9 hard-float ELF and VPK archive
+verified; 45 existing owner-local AOT objects linked, 17 unresolved
+import traps unchanged. Original-disc gate unchanged. No game ISO
+local, no in-game frame claimed.
+
+Next structural issue: render-target reuse/overlap; allow replacing
+aliasing regions only when overwritten and track stale tile contents
+rather than returning fake black for previously used EDRAM. Shader
+translation remains a subset. D3D-level interception and native shader
+pipeline remain the intended broader performance direction, and
+60 FPS is still unmeasured.

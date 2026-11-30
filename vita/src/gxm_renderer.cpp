@@ -232,6 +232,17 @@ class Renderer {
          SCE_GXM_DEPTH_FUNC_LESS_EQUAL,SCE_GXM_DEPTH_FUNC_GREATER,SCE_GXM_DEPTH_FUNC_NOT_EQUAL,SCE_GXM_DEPTH_FUNC_GREATER_EQUAL,SCE_GXM_DEPTH_FUNC_ALWAYS};
         return modes[unsigned(d)];
     }
+    void set_stencil(const StencilFace& front,const StencilFace& back){
+        // GXM stencil comparison fields encode the same 0..7 order.
+        // Enable separate state only when the two faces differ.
+        sceGxmSetTwoSidedEnable(ctx,front==back?SCE_GXM_TWO_SIDED_DISABLED:SCE_GXM_TWO_SIDED_ENABLED);
+        auto func=[](Depth d){return SceGxmStencilFunc(uint32_t(d)<<25);};
+        auto op=[](StencilOp o){return SceGxmStencilOp(uint32_t(o));};
+        sceGxmSetFrontStencilFunc(ctx,func(front.test),op(front.fail),op(front.depth_fail),op(front.pass),front.compare_mask,front.write_mask);
+        sceGxmSetFrontStencilRef(ctx,front.reference);
+        sceGxmSetBackStencilFunc(ctx,func(back.test),op(back.fail),op(back.depth_fail),op(back.pass),back.compare_mask,back.write_mask);
+        sceGxmSetBackStencilRef(ctx,back.reference);
+    }
     std::vector<uint8_t> host_context;
     bool initialized=false,in_scene=false;unsigned back=0,front=1;
     std::atomic<int> display_status{0};
@@ -415,6 +426,7 @@ public:
         }
         check(sceGxmBeginScene(ctx,0,rt,nullptr,nullptr,object,output,ds),"begin scene");in_scene=true;
         sceGxmSetViewport(ctx,w*.5f,w*.5f,h*.5f,-h*.5f,0.f,1.f);
+        set_stencil({},{});
         if(seed){
             auto& p=previous?tex:color;
             sceGxmSetVertexProgram(ctx,p.vertex);sceGxmSetFragmentProgram(ctx,p.opaque);
@@ -429,6 +441,7 @@ public:
         }
         SceGxmVertexProgram* last_vertex=nullptr;SceGxmFragmentProgram* last_fragment=nullptr;
         int last_depth=-1,last_write=-1,last_cull=-1;
+        StencilFace last_front{},last_back{};
         auto last_viewport=default_viewport(w,h);
         size_t draw_index=0;
         if(frame)for(const auto& call:frame->draws){
@@ -450,6 +463,10 @@ public:
             if(last_write!=int(call.depth_write)){
                 auto value=call.depth_write?SCE_GXM_DEPTH_WRITE_ENABLED:SCE_GXM_DEPTH_WRITE_DISABLED;
                 sceGxmSetFrontDepthWriteEnable(ctx,value);sceGxmSetBackDepthWriteEnable(ctx,value);last_write=int(call.depth_write);
+            }
+            if(!(last_front==call.stencil_front)||!(last_back==call.stencil_back)){
+                set_stencil(call.stencil_front,call.stencil_back);
+                last_front=call.stencil_front;last_back=call.stencil_back;
             }
             if(last_cull!=int(call.cull)){
                 sceGxmSetCullMode(ctx,call.cull==Cull::none?SCE_GXM_CULL_NONE:call.cull==Cull::clockwise?SCE_GXM_CULL_CW:SCE_GXM_CULL_CCW);
@@ -513,12 +530,12 @@ public:
             slots[i]=!t.storage[i]?ColorSlot::vacant:t.storage[i].use_count()==1?ColorSlot::reusable:ColorSlot::pinned;
         unsigned next=choose_color_slot(slots,t.current,restore);
         if(slots[next]!=ColorSlot::reusable)t.allocate_color(next);
-        if(!preserve)sceGxmDepthStencilSurfaceSetBackgroundDepth(&t.depth,1.f);
+        if(!preserve){sceGxmDepthStencilSurfaceSetBackgroundDepth(&t.depth,1.f);sceGxmDepthStencilSurfaceSetBackgroundStencil(&t.depth,0);}
         sceGxmDepthStencilSurfaceSetForceLoadMode(&t.depth,preserve?SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED:SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
         scene(&f,t.rt,&t.color[next],&t.depth,nullptr,spec.width,spec.height,seed,seed&&preserve?&t.image[t.current]:nullptr);
         t.current=next;t.valid=true;
     }
-    void clear_depth(const TargetSpec& spec,float depth_value){
+    void clear_depth(const TargetSpec& spec,float depth_value,uint8_t stencil){
         prune_aliases();
         auto& t=ensure(spec,true);
         if(!t.valid||!std::isfinite(depth_value)||depth_value<0||depth_value>1)throw std::invalid_argument("invalid depth clear");
@@ -528,6 +545,7 @@ public:
         auto next=choose_color_slot(slots,t.current,true);
         if(slots[next]!=ColorSlot::reusable)t.allocate_color(next);
         sceGxmDepthStencilSurfaceSetBackgroundDepth(&t.depth,depth_value);
+        sceGxmDepthStencilSurfaceSetBackgroundStencil(&t.depth,stencil);
         sceGxmDepthStencilSurfaceSetForceLoadMode(&t.depth,SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
         scene(nullptr,t.rt,&t.color[next],&t.depth,nullptr,spec.width,spec.height,true,&t.image[t.current]);
         t.current=next;
@@ -575,7 +593,7 @@ GxmBackend::Impl& GxmBackend::ensure(){
 GxmBackend::~GxmBackend()=default;
 void GxmBackend::draw(const Frame& frame){ensure().renderer.draw(frame);}
 void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve){ensure().renderer.submit(spec,frame,preserve);}
-void GxmBackend::clear_depth(const TargetSpec& spec,float value){ensure().renderer.clear_depth(spec,value);}
+void GxmBackend::clear_depth(const TargetSpec& spec,float value,uint8_t stencil){ensure().renderer.clear_depth(spec,value,stencil);}
 Texture GxmBackend::snapshot(const TargetSpec& spec){return ensure().renderer.snapshot(spec);}
 std::shared_ptr<const Texture> GxmBackend::capture(const TargetSpec& spec){return ensure().renderer.capture(spec);}
 bool GxmBackend::present(std::shared_ptr<const Texture> image){

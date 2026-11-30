@@ -10,6 +10,13 @@ namespace vita_recomp::render {
 constexpr uint32_t width=960,height=544,display_pitch=1024;
 constexpr uint32_t max_vertices=65535,max_indices=196608,max_draws=1024;
 constexpr uint32_t max_frame_textures=64,max_texture_bytes=8*1024*1024;
+// Guest intermediates (including 1280x720) are independent of 544p output.
+// Retain the previous maximum decoded 4 MiB surface allocation.
+constexpr uint32_t max_surface_dimension=2048,max_surface_pixels=1024*1024;
+constexpr bool bounded_surface(uint32_t w,uint32_t h) noexcept {
+    return w&&h&&w<=max_surface_dimension&&h<=max_surface_dimension&&
+           uint64_t((w+7u)&~7u)*h<=max_surface_pixels;
+}
 struct Vertex {float x,y,z;uint32_t rgba;float u,v;};
 static_assert(sizeof(Vertex)==24);
 using Matrix=std::array<float,16>;
@@ -27,6 +34,16 @@ struct Viewport {
     }
 };
 struct Scissor {uint32_t left,top,right,bottom;};
+enum class StencilOp:uint8_t {keep,zero,replace,incr,decr,invert,incr_wrap,decr_wrap};
+struct StencilFace {
+    Depth test=Depth::always;
+    StencilOp fail=StencilOp::keep,depth_fail=StencilOp::keep,pass=StencilOp::keep;
+    uint8_t reference=0,compare_mask=255,write_mask=0;
+    bool operator==(const StencilFace& b)const noexcept {
+        return test==b.test&&fail==b.fail&&depth_fail==b.depth_fail&&pass==b.pass&&
+               reference==b.reference&&compare_mask==b.compare_mask&&write_mask==b.write_mask;
+    }
+};
 struct Draw {
     uint32_t first,count;
     Material material;Blend blend;bool depth_write;
@@ -41,6 +58,7 @@ struct Draw {
     // Xenos RB_BLENDCONTROL (separate RGB/alpha operations). Existing
     // synthetic fixtures may continue using the three legacy Blend modes.
     std::optional<uint32_t> blend_word{};
+    StencilFace stencil_front{},stencil_back{}; // screen-space CCW and CW
     uint8_t color_mask=15; // Xenos R,G,B,A bits (GXM uses A,R,G,B).
 };
 uint32_t effective_blend_word(const Draw&) noexcept;
@@ -53,11 +71,13 @@ struct Frame {
     Texture texture;
     std::vector<std::shared_ptr<const Texture>> textures;
 };
-// Restricted EDRAM mappings: 32-bit single-sample color and D24S8.
+// Guest EDRAM mappings: 32-bit RGBA and D24S8; samples_log2 governs tile accounting.
+// Native rasterization is deliberately single-sample.
 struct TargetSpec {
     uint32_t color_base=0,depth_base=0,pitch=0,width=0,height=0;
+    uint8_t samples_log2=0;
     bool operator==(const TargetSpec& b)const noexcept{
-        return color_base==b.color_base&&depth_base==b.depth_base&&pitch==b.pitch&&width==b.width&&height==b.height;
+        return color_base==b.color_base&&depth_base==b.depth_base&&pitch==b.pitch&&width==b.width&&height==b.height&&samples_log2==b.samples_log2;
     }
 };
 constexpr size_t max_targets=4;
@@ -66,6 +86,7 @@ enum class ColorSlot:uint8_t {vacant,reusable,pinned};
 // current source; pinned destinations require new storage (copy-on-write).
 unsigned choose_color_slot(const std::array<ColorSlot,3>& slots,unsigned current,bool restore);
 uint32_t target_tiles(const TargetSpec&);
+uint32_t target_max_nonaliased_height(uint32_t pitch,uint8_t samples_log2,uint32_t color,uint32_t depth);
 bool targets_overlap(const TargetSpec&,const TargetSpec&);
 void validate_target(const TargetSpec&);
 // Storage-preserving scene submission; a successful return means retired.
@@ -74,7 +95,7 @@ public:
     virtual ~TargetRenderer()=default;
     virtual void submit(const TargetSpec&,const Frame&,bool preserve)=0;
     virtual Texture snapshot(const TargetSpec&)=0;
-    virtual void clear_depth(const TargetSpec&,float){throw std::logic_error("backend depth clear unavailable");}
+    virtual void clear_depth(const TargetSpec&,float,uint8_t=0){throw std::logic_error("backend depth clear unavailable");}
     virtual bool present(std::shared_ptr<const Texture>){return false;}
     // Optional backend association with the immutable captured CPU image.
     // Guest-visible bytes remain authoritative; backends may discard the
@@ -86,6 +107,7 @@ public:
 struct ReferenceSurface {
     Texture color;
     std::vector<float> depth;
+    std::vector<uint8_t> stencil;
 };
 void reference_submit(const Frame&,ReferenceSurface&,uint32_t w,uint32_t h,bool preserve);
 Frame clear_frame(uint32_t rgba);
@@ -117,7 +139,7 @@ public:
     void draw(const Frame&);
     void submit(const TargetSpec&,const Frame&,bool preserve) override;
     Texture snapshot(const TargetSpec&) override;
-    void clear_depth(const TargetSpec&,float) override;
+    void clear_depth(const TargetSpec&,float,uint8_t stencil=0) override;
     std::shared_ptr<const Texture> capture(const TargetSpec&) override;
     bool present(std::shared_ptr<const Texture>) override;
     void present_target(const TargetSpec&);

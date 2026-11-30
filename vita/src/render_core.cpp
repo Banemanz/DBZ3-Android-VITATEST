@@ -257,9 +257,21 @@ Pixel sample(const Texture& t,float u,float v,Filter filter,Address address_u,Ad
     u=prep(u,address_u);v=prep(v,address_v);
     float x=std::clamp(u,-1e6f,1e6f)*t.width,y=std::clamp(v,-1e6f,1e6f)*t.height;
     auto border_axis=[](int p,int extent,Address mode){return mode>=Address::halfway&&(p<0||p>=extent);};
+    auto depth_pixel=[&](uint32_t word,bool is_border){
+        if(!t.depth24)return unpack(word);
+        // Xenos depth sampling presents normalized depth in every
+        // component before descriptor swizzle. Keep full D24 precision.
+        float z=is_border?float(word&255):float(word>>8)*(255.f/16777215.f);
+        float out[4];
+        for(unsigned i=0;i<4;++i){
+            unsigned c=(t.depth_swizzle>>(3*i))&7;
+            out[i]=c<4?z:c==5?255.f:0.f;
+        }
+        return Pixel{out[0],out[1],out[2],out[3]};
+    };
     auto tex=[&](int a,int b){
-        if(border_axis(a,t.width,address_u)||border_axis(b,t.height,address_v))return unpack(border);
-        return unpack(t.rgba[size_t(wrapped(b,int(t.height),address_v))*t.width+wrapped(a,int(t.width),address_u)]);
+        if(border_axis(a,t.width,address_u)||border_axis(b,t.height,address_v))return depth_pixel(border,true);
+        return depth_pixel(t.rgba[size_t(wrapped(b,int(t.height),address_v))*t.width+wrapped(a,int(t.width),address_u)],false);
     };
     if(filter==Filter::point){
         // At exactly the upper halfway boundary, nearest selects the
@@ -359,7 +371,7 @@ std::optional<PlaneClear> uniform_plane_clear(const Frame& f,std::optional<Plane
     if(known!=7u)return {};
     return value;
 }
-void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32_t h,bool preserve){
+void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32_t h,bool preserve,bool track_writes){
     validate(f);if(!bounded_surface(w,h))throw std::invalid_argument("invalid reference target");
     auto& pixels=surface.color.rgba;auto& depth=surface.depth;auto& stencil=surface.stencil;
     if(preserve){
@@ -370,6 +382,11 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
         depth.assign(pixels.size(),1.f);
         stencil.assign(pixels.size(),0);
     }
+    auto& writes=surface.writes;
+    if(track_writes){
+        if(!preserve)writes.assign(pixels.size(),0xff1fu); // explicit reset of all planes
+        else if(writes.size()!=pixels.size())writes.assign(pixels.size(),0);
+    }else writes.clear();
     struct P {float x,y,z,iw,u,v;Pixel c;ShaderVaryings varying;};
     auto convert=[&](const Clip& v,const std::optional<Viewport>& vp){float iw=1/v.w;
         if(!vp)return P{(v.x*iw+1)*.5f*w,(1-v.y*iw)*.5f*h,v.z*iw,iw,v.u,v.v,v.c,v.varying};
@@ -410,6 +427,7 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                     case StencilOp::decr_wrap:next=uint8_t(old-1);break;
                 }
                 stencil[at]=uint8_t((old&~st.write_mask)|(next&st.write_mask));
+                if(track_writes&&op!=StencilOp::keep)writes[at]|=uint16_t(st.write_mask)<<8;
             };
             auto tests=[&](){
                 if(!passes(st.test,float(st.reference&st.compare_mask),float(stencil[at]&st.compare_mask))){update_stencil(st.fail);return false;}
@@ -461,6 +479,7 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
             }
             uint32_t mask=0;for(unsigned c=0;c<4;++c)if(d.color_mask&(1u<<c))mask|=255u<<(8*c);
             pixels[at]=(pixels[at]&~mask)|(color&mask);if(d.depth_write)depth[at]=z;
+            if(track_writes)writes[at]|=d.color_mask|(d.depth_write?16u:0u);
         }
     };
     for(const auto& d:f.draws){

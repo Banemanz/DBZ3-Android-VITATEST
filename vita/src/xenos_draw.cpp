@@ -489,7 +489,7 @@ bool XenosDrawBridge::draw(const GpuRing& ring,const GpuRing::DrawPacket& packet
         std::shared_ptr<const Texture> tex;bool add_texture=false;size_t bytes=0;
         if(p.textured){
             auto desc=texture_fetch(ring,p.texture_slot);
-            if(desc.min_filter||desc.address_u>Address::mirror_once||desc.address_v>Address::mirror_once)
+            if(desc.format==TextureFormat::d24s8||desc.min_filter||desc.address_u>Address::mirror_once||desc.address_v>Address::mirror_once)
                 throw std::invalid_argument("programmable sampler required");
             tex=cached_texture(ring,desc);
             auto it=std::find(frame_.textures.begin(),frame_.textures.end(),tex);

@@ -145,6 +145,7 @@ TextureFetch texture_fetch(const GpuRing& ring,unsigned slot){
         case 18:f.format=TextureFormat::bc1;break;
         case 19:f.format=TextureFormat::bc2;break;
         case 20:f.format=TextureFormat::bc3;break;
+        case 22:f.format=TextureFormat::d24s8;break;
         default:throw std::invalid_argument("unsupported Xenos texture format");
     }
     if(!f.physical||!bounded_surface(f.width,f.height)||f.pitch<f.width||f.physical>=0x20000000)
@@ -186,8 +187,8 @@ struct TextureLayout {uint32_t cols,rows,unit,pitch_blocks,row_bytes,span;};
 TextureLayout layout(const TextureFetch& f){
     if(!bounded_surface(f.width,f.height)||f.pitch<f.width||f.pitch>16352||f.endian>3)
         throw std::invalid_argument("texture decode descriptor");
-    if(f.format>TextureFormat::bc3)throw std::invalid_argument("texture format");
-    bool bc=f.format>=TextureFormat::bc1;
+    if(f.format>TextureFormat::d24s8)throw std::invalid_argument("texture format");
+    bool bc=f.format>=TextureFormat::bc1&&f.format<=TextureFormat::bc3;
     uint32_t bw=bc?4:1,unit=texture_unit(f.format);
     uint32_t cols=(f.width+bw-1)/bw,rows=(f.height+bw-1)/bw;
     uint32_t pitch_blocks=(f.pitch+bw-1)/bw;
@@ -206,7 +207,7 @@ Texture read_texture(const GpuRing& ring,const TextureFetch& f){
     auto [cols,rows,unit,pitch_blocks,row_bytes,span]=layout(f);
     auto raw=ring.physical_read(f.physical,span);
     Texture tex;
-    if(f.format==TextureFormat::rgba8){
+    if(f.format==TextureFormat::rgba8||f.format==TextureFormat::d24s8){
         // RGBA8 has four adjacent pixels per 16-byte microtile segment.
         // Bypass the intermediate linear byte image and its second copy.
         tex={f.width,f.height,std::vector<uint32_t>(size_t(cols)*rows)};
@@ -236,6 +237,10 @@ Texture read_texture(const GpuRing& ring,const TextureFetch& f){
             }
         }
         tex=decode_texture_linear(linear.data(),linear.size(),f.width,f.height,f.format);
+    }
+    if(f.format==TextureFormat::d24s8){
+        tex.depth24=true;tex.depth_swizzle=uint16_t(f.swizzle);
+        return tex;
     }
     // R5G6B5 Xenos stores R in the low bits and replicates B in W
     // before the descriptor swizzle; the linear decoder uses RGB565.

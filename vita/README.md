@@ -1189,3 +1189,54 @@ EDRAM ownership transfers and real render-to-texture/resource residency.
 The user trace has about 250 MiB of backed guest memory already, and still
 zero swaps. Keep scene/texture/guest backing budgets bounded and avoid
 claiming speed or gameplay from host tests.
+
+### M29: shared physical EDRAM ownership
+
+The reported 320x240 4x -> 640x480 1x bind (RB_SURFACE_INFO
+0x0a000280, RB_COLOR_INFO 0, RB_DEPTH_INFO 0x710) was not a new
+opcode or shader signature. Logical host surfaces with different pitches
+refer to the same physical Xenos tiles. The prior backend rejected that
+transition when the old contents were not uniform.
+
+The AOT reference backend now uses a sparse, persistent 2048-tile
+archive, with 80x16 32-bit sample words per tile. Color and packed
+D24S8 depth use the Xenos tile order, including the depth half-tile
+swap. Logical surfaces are materialized from physical tiles, and
+retired on overlap or LRU pressure (maximum four live surfaces).
+Per-pixel color channel, depth, and stencil write masks preserve
+untouched sample words and bit lanes across rebinding and eviction.
+This handles altered pitch, color/depth reinterpretation, and changed
+1x/2x/4x sample grids without adding render-target signatures.
+
+The resolve path supports stale aliases, sample selection / color
+averaging, raw D24S8 copies, independent partial color/depth clears
+after the copy, and D24 texture decode/sampling without first reducing
+depth precision to eight bits. The GXM backend switches to the
+reference renderer for required transfers and retains GXM scanout.
+Full archive payload including validity masks is bounded at 10.32 MiB
+(2048 * 5280 bytes, excluding pointer table and allocator overhead).
+The ordinary native-only fixture retains its previous strict behavior.
+
+Reference comparison: ReXGlue/Xenia graphics/xenos.h and registers.h,
+graphics/util/draw.cpp, pipeline/shader/spirv_translator_rb.cpp,
+and D3D12 texture cache depth swizzles. VitaSDK GXM and vitaGL are
+host raster APIs, not Xenon EDRAM implementations. XenosRecomp's
+HLSL/DXIL/SPIR-V output is not Vita GXP; open-shacccg and psp2spvc
+are potential compiler components, not a complete Xbox 360 to Vita
+translation runtime. Prefer these subsystem contracts to a lookup table
+of title-specific register combinations.
+
+Limitations: geometry still rasterizes one representative sample per
+pixel and replicates written lanes in multisample targets; preserved
+physical sample words are accurate but this is not true per-sample
+MSAA rasterization. 64bpp/float-depth layouts, wraparound, simultaneous
+overlap within one draw, advanced formats and native programmable GXP
+lowering remain explicit boundaries. No claim of hardware speed or
+actual game-frame rendering. The source regression replays the reported
+target layout with independently generated geometry and shaders.
+
+Validation: runtime 281/281; loader/graphics 367/367 (17 new checks);
+tooling 11/11 and math/native backing regression checks from the initial
+M29 pass. Final ARMv7 hard-float link with 45 owner-local AOT objects and
+17 fail-closed runtime imports, VPK verified. Original ISO installation
+and verification unchanged.

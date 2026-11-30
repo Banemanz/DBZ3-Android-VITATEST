@@ -1527,3 +1527,38 @@ verified, same linked 45 local AOT objects / 17 fail-closed import traps.
 Final outputs out/vita/m28-verified-host and out/vita/m28-final-release.
 Private package VitaRecomp-M28-Local-AOT.vpk: 5403130 bytes,
 SHA256 0b55fa8a6cde7e4430db3f5996987134c789c2b5386dd0e6e34d9d1c8e041311. Install over VRTP00001 and preserve verified media.
+
+## M29 — physical EDRAM storage / target ownership
+
+User M28 test reached programmable CPU fallback and stopped at
+`c0012201 00000000 00060084`, draw reject “EDRAM alias requires
+preserved planes”, registers 2000=0a000280 2001=00000000
+2002=00000710 2082=01e00280, VS/PS lengths 60/33. This is a
+physical EDRAM ownership issue rather than an unsupported CP opcode.
+
+New shared lazy archive preserves 2048 physical 80x16 32-bit sample
+tiles, Xenos depth half-tile swap, lane/bit masks and sample-grid
+interpretation. Old mappings retire before alias or LRU eviction,
+and restore on demand. Maximum four resident logical targets.
+Independent partial clear, stale alias resolve, sample selection,
+color averaging and raw D24S8 resolve/texture fetch included.
+See Vita README M29 for precise scope, references and remaining gaps.
+Synthetic replay tests exact target state family with nonuniform
+depth and verifies pixel results, plus different pitch and sample
+grids, read-only aliasing and LRU scenarios. Not an actual live title
+shader replay or gameplay test. Single representative sample raster
+remains an approximation; uniform written bits replicate into samples.
+
+Reference direction: ReXGlue/Xenia GPU register/resolve and EDRAM
+contracts, XenosRecomp shader lowering, VitaSDK GXM / vitaGL,
+open-shacccg / psp2spvc for eventual native GXP, not a mature
+all-in-one 360->Vita recomp runtime. Retain strict ISO gate.
+
+Final validation: runtime 281/281, loader 367/367, initial M29
+tooling 11/11 plus ARM math/native allocation tests. Final host output
+out/vita/m29-final-host; loader log out/vita/m29-loader-retest.log;
+release out/vita/m29-release (45 local AOT objects, 17 fail-closed
+imports). Private VPK VitaRecomp-M29-Local-AOT.vpk, 5409809 bytes,
+SHA256 ae674c50b5f1d5ccc96f1384ab8b21c18da7e4fc70b65ee69e92cf45f91887f7.
+Install over VRTP00001 and keep verified media. Source-only Git changes;
+do not include local AOT binaries, title assets or private guest dumps.

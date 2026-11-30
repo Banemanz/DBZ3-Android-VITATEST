@@ -589,7 +589,7 @@ public:
 struct GxmBackend::Impl {
     Renderer renderer;
     void* restore=nullptr;
-    ReferenceTargetRenderer shadow;
+    ReferenceTargetRenderer shadow{true};
     std::vector<TargetSpec> native_targets;
     bool software=false;
     explicit Impl(void* p):restore(p){if(!p)throw std::invalid_argument("restore framebuffer required");renderer.init();}
@@ -602,15 +602,35 @@ GxmBackend::Impl& GxmBackend::ensure(){
 }
 GxmBackend::~GxmBackend()=default;
 void GxmBackend::draw(const Frame& frame){ensure().renderer.draw(frame);}
+void GxmBackend::switch_software(Impl& b){
+    if(b.software)return;
+    // Shadow target contents (including depth/stencil) already exist;
+    // all native surfaces are retired before raw physical ownership changes.
+    for(const auto& t:b.native_targets)b.renderer.discard(t);
+    b.native_targets.clear();b.software=true;
+    if(log_){std::fprintf(log_,"AOT GRAPHICS PROGRAMMABLE CPU FALLBACK (GXM SCANOUT)\n");std::fflush(log_);}
+}
+void GxmBackend::restore_edram_target(const TargetSpec& spec){
+    if(!programmable_)throw std::logic_error("EDRAM transfer unavailable");
+    auto& b=ensure();switch_software(b);b.shadow.restore_edram_target(spec);
+}
+void GxmBackend::clear_region(const TargetSpec& spec,Scissor rect,std::optional<uint32_t> color,
+                              std::optional<std::pair<float,uint8_t>> depth){
+    if(!programmable_)throw std::logic_error("partial clear unavailable");
+    auto& b=ensure();switch_software(b);b.shadow.clear_region(spec,rect,color,depth);
+}
+std::shared_ptr<const Texture> GxmBackend::resolve_samples(const TargetSpec& spec,uint8_t sample,bool depth){
+    auto& b=ensure();
+    if(depth&&programmable_)switch_software(b);
+    if(b.software)return b.shadow.resolve_samples(spec,sample,depth);
+    if(depth)throw std::logic_error("depth resolve unavailable");
+    return b.renderer.capture(spec);
+}
 void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve){
     auto& b=ensure();
     if(programmable_){
         bool generic=std::any_of(frame.draws.begin(),frame.draws.end(),[](const Draw& d){return bool(d.programmable);});
-        if(generic&&!b.software){
-            for(const auto& t:b.native_targets)b.renderer.discard(t);
-            b.native_targets.clear();b.software=true;
-            if(log_){std::fprintf(log_,"AOT GRAPHICS PROGRAMMABLE CPU FALLBACK (GXM SCANOUT)\n");std::fflush(log_);}
-        }
+        if(generic&&!b.software)switch_software(b);
         b.shadow.submit(spec,frame,preserve);
         if(b.software)return;
     }

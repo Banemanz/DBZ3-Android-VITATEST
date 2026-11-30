@@ -885,6 +885,166 @@ int main(int argc,char** argv){
         set(0x2000,0x05020140);set(0x2082,0x20002000);
         check(!bridge.draw(ring,direct)&&bridge.complete()&&bridge.target_replacements()==3,
               "sample-grid reinterpretation with nonuniform/unknown planes fails closed");
+
+        // AOT physical tile backend: same ring and independently authored
+        // shader/vertex layout, but nonuniform content rebinds rather than
+        // throwing. This includes the exact M28 target and draw registers.
+        ReferenceTargetRenderer backed(true);EdramBridge transfer(backed,true);
+        ring.set_draw_sink(&transfer);
+        set(0x2000,0x05020140);set(0x2001,0);set(0x2002,0x710);
+        set(0x2204,0x90000);set(0x2206,0x300);set(0x2205,0x10000);
+        set(0x2200,0x8777);set(0x210d,0x00ffff3a);set(0x2302,4);set(0x2082,0x20002000);
+        rect(1,0,0,.3f);check(run(),"tile-backed PM4 first 4x draw");
+        set(0x2082,160|(120u<<16));rect(0,1,0,.2f);
+        check(run()&&backed.snapshot(spec).rgba[0]==0xff00ff00&&backed.snapshot(spec).rgba[319+239*320]==0xff0000ff,
+              "tile-backed 4x target holds nonuniform color/depth");
+        set(0x2000,0x0a000280);set(0x2082,640|(480u<<16));set(0x2204,0x80000);
+        set(0x2206,0x43f);set(0x2205,0x18000);set(0x2302,5);
+        set(0x2200,0x00708737);set(0x2201,0x01010706);set(0x2202,0x87000007);set(0x210d,0x00ffff01);
+        const float clip_xyz[]={-1,1,.9f,1,1,.9f,-1,-1,.9f};
+        for(unsigned j=0;j<3;++j){
+            float a[]={clip_xyz[3*j],clip_xyz[3*j+1],clip_xyz[3*j+2],0,0,1,1};
+            for(unsigned i=0;i<7;++i)mem->store<uint32_t>(v+0x2000+j*28+i*4,bits(a[i]));
+        }
+        set(0x4800,(p+0x2000)|3);set(0x4801,0x10000056);
+        emit(0xc0003601);emit(0x00030088);packet(0x26,{0});
+        check(run()&&transfer.target_replacements()==1&&backed.snapshot(expanded).rgba[0]==0xff00ff00&&
+              backed.snapshot(expanded).rgba[639+479*640]==0xff0000ff,
+              "M28 target alias draw retires and depth-tests against nonuniform archived planes");
+        // Stale resolve of the discarded 4x mapping, including a clear
+        // of a small region. Copy must see previous data before clearing.
+        set(0x2000,0x05020140);set(0x2082,320|(240u<<16));set(0x2208,6);set(0x2205,0);set(0x2302,4);
+        set(0x4800,(p+0x2100)|3);set(0x4801,24|2);
+        const float small_rect[]={-.5f,-.5f,15.5f,-.5f,-.5f,15.5f};
+        for(unsigned i=0;i<6;++i)mem->store<uint32_t>(v+0x2100+i*4,bits(small_rect[i]));
+        set(0x2318,0x100364);set(0x2319,p+0x10000);set(0x231a,320|(240u<<16));set(0x231b,(6u<<7)|(2u<<13)|2);
+        set(0x231d,0x80000071);set(0x231e,0xffeeddcc);set(0x231f,0xffeeddcc);
+        emit(0xc0003601);emit(0x00030088);
+        constexpr TargetSpec part{0,0x710,320,320,16,2};
+        check(run()&&transfer.target_replacements()==2&&transfer.resolves()==1&&
+              read_texture(ring,dst).rgba[0]==0x3333333au&&
+              backed.snapshot(part).rgba[0]==0xffeeddcc&&backed.snapshot(part).rgba[16]==0xff00ff00,
+              "aliased D24S8 resolve copies before independent partial color/depth clear");
+        auto depth_after=backed.resolve_samples(part,0,true);
+        check(depth_after->rgba[0]==0x80000071u&&depth_after->rgba[16]==0x3333333au,
+              "partial depth-stencil clear preserves pixels beyond rectangle");
+        // More than four distinct, nonoverlapping logical targets: LRU
+        // eviction must not lose content or stop future draws.
+        set(0x2208,4);set(0x2204,0x90000);set(0x2206,0x300);set(0x2205,0);
+        set(0x2000,32);set(0x2082,32|(32u<<16));set(0x2200,0);set(0x2201,0x10001);
+        bool many=true;
+        for(unsigned j=0;j<6;++j){
+            set(0x2001,400+j*8);set(0x2002,800+j*8);
+            rect(j?0:1,j?1:0,0,.2f);many&=run();
+        }
+        check(many&&transfer.target_count()==max_targets,"more than four render targets retire through bounded LRU");
+        set(0x2001,400);set(0x2002,800);set(0x2208,6);set(0x2318,0x100000);
+        set(0x231a,32|(32u<<16));set(0x231b,(6u<<7)|2);
+        const float full32[]={-.5f,-.5f,31.5f,-.5f,-.5f,31.5f};
+        for(unsigned i=0;i<6;++i)mem->store<uint32_t>(v+0x2100+i*4,bits(full32[i]));
+        set(0x4800,(p+0x2100)|3);set(0x4801,24|2);
+        emit(0xc0003601);emit(0x00030088);
+        TextureFetch dest32=dst;dest32.width=dest32.height=dest32.pitch=32;
+        check(run()&&read_texture(ring,dest32).rgba[0]==0xff0000ff&&transfer.target_count()==max_targets,
+              "evicted nonoverlapping target resolves from persistent tile archive");
+
+    }
+    // Canonical EDRAM family independent tests: arbitrary pitch, raw
+    // color/depth reinterpretation and nonuniform 1x/2x/4x transitions.
+    {
+        using namespace render;
+        constexpr TargetSpec ms{0,512,160,160,128,2},flat{0,512,320,320,256,0};
+        bool mapping=true;
+        for(unsigned y=0;y<ms.height;y+=7)for(unsigned x=0;x<ms.width;x+=11)
+            for(unsigned k=0;k<4;++k)for(bool depth:{false,true})
+                mapping&=edram_sample_address(ms,depth,x,y,k)==
+                    edram_sample_address(flat,depth,x*2+(k>>1),y*2+(k&1));
+        check(mapping&&edram_sample_address(flat,false,79,15)==1279&&
+            edram_sample_address(flat,false,80,0)==1280&&
+            edram_sample_address(flat,true,0,0)==512u*1280+40,
+            "physical tiled color/depth sample address and 40-column half swap");
+
+        ReferenceTargetRenderer b(true);
+        // Independent per-pixel color/depth words, including all four
+        // distinct sample-grid positions.
+        Texture pattern{flat.width,flat.height,std::vector<uint32_t>(size_t(flat.width)*flat.height)};
+        for(unsigned y=0;y<flat.height;++y)for(unsigned x=0;x<flat.width;++x)
+            pattern.rgba[size_t(y)*flat.width+x]=0xff000000u|(x&255u)|((y&255u)<<8)|(((x*3+y*5)&255u)<<16);
+        auto saved=pattern.rgba;
+        b.submit(flat,texture_frame(pattern),false);
+        b.clear_region(flat,{0,0,flat.width,flat.height},{},std::make_pair(.25f,uint8_t(0x37)));
+        b.clear_region(flat,{0,0,flat.width/2,flat.height/2},{},std::make_pair(.75f,uint8_t(0x5a)));
+        b.discard(flat);b.restore_edram_target(ms);
+        auto sample_zero=b.resolve_samples(ms,0,false),sample_three=b.resolve_samples(ms,3,false),avg=b.resolve_samples(ms,6,false);
+        bool exact=true;
+        for(unsigned y=0;y<ms.height;++y)for(unsigned x=0;x<ms.width;++x){
+            auto i=size_t(y)*ms.width+x;auto p=size_t(y*2)*flat.width+x*2;
+            exact&=sample_zero->rgba[i]==saved[p]&&sample_three->rgba[i]==saved[p+flat.width+1];
+            uint32_t expected=0;for(unsigned ch=0;ch<4;++ch){
+                unsigned a=0;for(unsigned j=0;j<2;++j)for(unsigned k=0;k<2;++k)a+=(saved[p+j*flat.width+k]>>(ch*8))&255;
+                expected|=((a+2)/4)<<(ch*8);
+            }
+            exact&=avg->rgba[i]==expected;
+        }
+        check(exact,"nonuniform raw 1x to 4x transfer preserves individual sample resolves and average");
+        // Narrow masked write in 4x. Its raster approximation updates
+        // only red, not the other three channels or untouched samples.
+        auto partial=clear_frame(0xff0000cc);partial.draws[0].color_mask=1;
+        partial.draws[0].scissor=Scissor{10,15,22,25};
+        b.submit(ms,partial,true);b.discard(ms);b.restore_edram_target(flat);
+        auto roundtrip=b.snapshot(flat);
+        exact=true;
+        for(unsigned y=0;y<flat.height;++y)for(unsigned x=0;x<flat.width;++x){
+            auto i=size_t(y)*flat.width+x;auto expected=saved[i];
+            if(x>=20&&x<44&&y>=30&&y<50)expected=(expected&~255u)|0xccu;
+            exact&=roundtrip.rgba[i]==expected;
+        }
+        check(exact,"1x to 4x to 1x round trip keeps untouched samples and masked channels");
+        auto raw=b.resolve_samples(flat,0,true);
+        check(raw->rgba[0]==0xbfffff5au&&raw->rgba.back()==0x40000037u,
+              "depth and stencil survive sample-grid roundtrip at full D24 precision");
+        b.discard(flat);
+        // Rebind same physical tiles as other planes. The depth half-tile
+        // swap is invertible, including the raw color bytes becoming D24S8.
+        constexpr TargetSpec reversed{512,0,320,320,256,0};
+        b.restore_edram_target(reversed);
+        auto depth_as_color=b.snapshot(reversed);auto color_as_depth=b.resolve_samples(reversed,0,true);
+        bool cross=true;
+        for(unsigned y=0;y<flat.height;++y)for(unsigned x=0;x<flat.width;++x){
+            unsigned flip=(x/80)*80+(x%80+40)%80;
+            auto i=size_t(y)*flat.width+x,source=size_t(y)*flat.width+flip;
+            cross&=depth_as_color.rgba[i]==raw->rgba[source]&&color_as_depth->rgba[i]==roundtrip.rgba[source];
+        }
+        check(cross,"raw depth/color alias handles swapped 40-sample tile halves");
+        b.discard(reversed);b.restore_edram_target(flat);
+        check(b.snapshot(flat).rgba==roundtrip.rgba&&b.resolve_samples(flat,0,true)->rgba==raw->rgba,
+              "read-only aliases do not overwrite archived physical words");
+        b.discard(flat);
+        constexpr TargetSpec two{0,512,320,320,128,1};
+        b.restore_edram_target(two);
+        auto s1=b.resolve_samples(two,1,false);bool two_exact=true;
+        for(unsigned y=0;y<two.height;++y)for(unsigned x=0;x<two.width;++x)
+            two_exact&=s1->rgba[size_t(y)*two.width+x]==roundtrip.rgba[size_t(2*y+1)*flat.width+x];
+        check(two_exact,"1x to vertical 2x transfer selects guest sample one");
+        b.discard(two);
+        constexpr TargetSpec repitch{0,512,160,160,512,0};
+        b.restore_edram_target(repitch);auto moved=b.snapshot(repitch);bool pitch_exact=true;
+        for(unsigned y=0;y<repitch.height;++y)for(unsigned x=0;x<repitch.width;++x){
+            unsigned tile=(y/16)*2+x/80;
+            unsigned sx=(tile%4)*80+x%80,sy=(tile/4)*16+y%16;
+            pitch_exact&=moved.rgba[size_t(y)*repitch.width+x]==roundtrip.rgba[size_t(sy)*flat.width+sx];
+        }
+        check(pitch_exact,"changed pitch reinterprets physical tile row ordering");
+        b.discard(repitch);b.restore_edram_target(flat);
+
+        check(b.backing_bytes()<=2048u*(5120u+160u)&&b.backing_bytes()>0,
+              "sparse physical EDRAM archive has bounded storage");
+        if(argc==2){
+            std::ofstream ppm(std::string(argv[1])+".m29-transfer.ppm",std::ios::binary);
+            ppm<<"P6\n"<<roundtrip.width<<" "<<roundtrip.height<<"\n255\n";
+            for(auto c:roundtrip.rgba){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}
+            check(bool(ppm),"physical EDRAM roundtrip reference image");
+        }
     }
     // Persistent EDRAM targets plus actual rectangle resolve packets.
     {

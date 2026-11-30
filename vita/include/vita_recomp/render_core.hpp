@@ -6,6 +6,7 @@
 #include <memory>
 #include <cstddef>
 #include <optional>
+#include <utility>
 #include <cstdio>
 #include "xenos_program.hpp"
 namespace vita_recomp::render {
@@ -80,7 +81,12 @@ struct Draw {
 };
 uint32_t effective_blend_word(const Draw&) noexcept;
 bool valid_blend_word(uint32_t) noexcept;
-struct Texture {uint32_t width=0,height=0;std::vector<uint32_t> rgba;};
+struct Texture {
+    uint32_t width=0,height=0;std::vector<uint32_t> rgba;
+    // D24 sampling retains original 24-bit words and applies descriptor
+    // swizzle in the programmable sampler, not via an 8-bit conversion.
+    bool depth24=false;uint16_t depth_swizzle=0x688;
+};
 struct Frame {
     std::vector<Vertex> vertices;
     std::vector<uint16_t> indices;
@@ -115,19 +121,30 @@ public:
     virtual void clear_depth(const TargetSpec&,float,uint8_t=0){throw std::logic_error("backend depth clear unavailable");}
     virtual bool present(std::shared_ptr<const Texture>){return false;}
     virtual void discard(const TargetSpec&){throw std::logic_error("backend target discard unavailable");}
+    // Capability is opt-in: the native-only fixture retains fail-closed
+    // target ownership semantics. AOT can restore a full raw tile image.
+    virtual bool edram_transfers() const noexcept{return false;}
+    virtual void restore_edram_target(const TargetSpec&){throw std::logic_error("EDRAM transfer unavailable");}
+    virtual void clear_region(const TargetSpec&,Scissor,std::optional<uint32_t>,std::optional<std::pair<float,uint8_t>>){throw std::logic_error("partial target clear unavailable");}
     // Optional backend association with the immutable captured CPU image.
     // Guest-visible bytes remain authoritative; backends may discard the
     // association and fall back to uploading the CPU image at any time.
     virtual std::shared_ptr<const Texture> capture(const TargetSpec& spec){
         return std::make_shared<const Texture>(snapshot(spec));
     }
+    virtual std::shared_ptr<const Texture> resolve_samples(const TargetSpec& spec,uint8_t sample,bool depth){
+        (void)sample;if(depth)throw std::logic_error("depth resolve unavailable");return capture(spec);
+    }
 };
 struct ReferenceSurface {
     Texture color;
     std::vector<float> depth;
     std::vector<uint8_t> stencil;
+    // Optional per-pixel write masks. Low nibble RGBA, bit4 depth,
+    // bits8..15 stencil write bits. Used by physical EDRAM backing.
+    std::vector<uint16_t> writes;
 };
-void reference_submit(const Frame&,ReferenceSurface&,uint32_t w,uint32_t h,bool preserve);
+void reference_submit(const Frame&,ReferenceSurface&,uint32_t w,uint32_t h,bool preserve,bool track_writes=false);
 Frame clear_frame(uint32_t rgba);
 // Proof for the leading two triangles: can skip preservation of prior color.
 bool fully_overwrites_target(const Frame&) noexcept;
@@ -163,6 +180,10 @@ public:
     void draw(const Frame&);
     void submit(const TargetSpec&,const Frame&,bool preserve) override;
     void discard(const TargetSpec&) override;
+    bool edram_transfers()const noexcept override{return programmable_;}
+    void restore_edram_target(const TargetSpec&) override;
+    void clear_region(const TargetSpec&,Scissor,std::optional<uint32_t>,std::optional<std::pair<float,uint8_t>>) override;
+    std::shared_ptr<const Texture> resolve_samples(const TargetSpec&,uint8_t,bool) override;
     Texture snapshot(const TargetSpec&) override;
     void clear_depth(const TargetSpec&,float,uint8_t stencil=0) override;
     std::shared_ptr<const Texture> capture(const TargetSpec&) override;
@@ -177,6 +198,7 @@ private:
     bool programmable_;
     FILE* log_;
     Impl& ensure();
+    void switch_software(Impl&);
 };
 struct GxmSceneStats {size_t frames,submits,resolves,resolve_hits,native_samples,presents;};
 GxmSceneStats show_gxm_scene(GxmBackend&);

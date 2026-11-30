@@ -2,9 +2,30 @@
 #include "xenos_draw.hpp"
 #include <bitset>
 namespace vita_recomp::render {
+// Canonical 32bpp physical EDRAM words, independent of host surfaces.
+// Sample order: 0=(0,0),1=(0,1),2=(1,0),3=(1,1).
+size_t edram_sample_address(const TargetSpec&,bool depth,uint32_t x,uint32_t y,unsigned sample=0);
+class EdramBacking {
+public:
+    static constexpr size_t tile_words=80*16,tile_count=2048;
+    uint32_t read(size_t address,uint32_t initial)const noexcept;
+    void write(size_t address,uint32_t value,uint32_t mask,uint32_t initial);
+    size_t bytes()const noexcept{return allocated_*sizeof(Tile);}
+private:
+    struct Tile {std::array<uint32_t,tile_words> words{};std::bitset<tile_words> valid;};
+    std::array<std::unique_ptr<Tile>,tile_count> tiles_{};
+    size_t allocated_=0;
+};
+
 // CPU reference renderer and optional programmable compatibility backend.
 class ReferenceTargetRenderer final:public TargetRenderer {
 public:
+    explicit ReferenceTargetRenderer(bool tile_backing=false):backing_(tile_backing?std::make_unique<EdramBacking>():nullptr){}
+    bool edram_transfers()const noexcept override{return bool(backing_);}
+    void restore_edram_target(const TargetSpec&) override;
+    void clear_region(const TargetSpec&,Scissor,std::optional<uint32_t>,std::optional<std::pair<float,uint8_t>>) override;
+    std::shared_ptr<const Texture> resolve_samples(const TargetSpec&,uint8_t,bool) override;
+    size_t backing_bytes()const noexcept{return backing_?backing_->bytes():0;}
     void submit(const TargetSpec&,const Frame&,bool preserve) override;
     Texture snapshot(const TargetSpec&) override;
     void discard(const TargetSpec&) override;
@@ -18,6 +39,9 @@ public:
 private:
     struct Entry {TargetSpec spec;ReferenceSurface surface;};
     std::vector<Entry> targets_;
+    std::unique_ptr<EdramBacking> backing_;
+    Entry& open_target(const TargetSpec&);
+    void archive(Entry&);
     size_t submissions_=0,presents_=0;
     std::shared_ptr<const Texture> last_presented_;
 };
@@ -40,7 +64,7 @@ public:
     size_t texture_decodes()const noexcept{return pending_.texture_decodes();}
     size_t resolved_texture_hits()const noexcept{return pending_.resolved_texture_hits();}
 private:
-    struct Entry {TargetSpec spec;bool initialized=false;std::optional<PlaneClear> clear{};};
+    struct Entry {TargetSpec spec;bool initialized=false;std::optional<PlaneClear> clear{};uint64_t age=0;};
     TargetRenderer& backend_;
     XenosDrawBridge pending_;
     std::vector<Entry> targets_;
@@ -51,6 +75,8 @@ private:
     // tiles are not treated as never-written EDRAM on future binds.
     std::bitset<2048> used_tiles_;
     size_t replacements_=0;
+    uint64_t age_=0;
+    Entry* bind_transfer(const TargetSpec&,bool restore);
     bool tiles_used(const TargetSpec&) const;
     void mark_tiles(const TargetSpec&);
     Entry* find(const TargetSpec&);

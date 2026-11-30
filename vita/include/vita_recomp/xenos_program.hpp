@@ -3,6 +3,7 @@
 #include <array>
 #include <bitset>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -49,4 +50,28 @@ struct ShaderBindings {
 };
 ShaderResult execute_program(const ShaderProgram&,const ShaderBindings&,uint32_t vertex_index=0,
                             const ShaderVaryings* interpolators=nullptr);
+// Per-draw compiled scalar expression graph. Only values contributing to
+// a color export (plus executed texture reads) are evaluated. Uniforms,
+// source swizzles, constant/boolean control flow and overwritten ALU
+// results are resolved once. No executable memory or JIT required.
+struct FragmentPlan {
+    enum class Op:uint8_t {literal,input,sample,sample_lane,abs,neg,flush,add,mul,max,min,eq,gt,ge,ne,
+                          fract,trunc,floor,select_eq,select_ge,select_gt,sat,sub,exp2,log2,log_clamp,
+                          reciprocal,reciprocal_clamp,reciprocal_zero,rsqrt,rsqrt_clamp,rsqrt_zero,sqrt,sin,cos};
+    struct Node {
+        Op op;uint16_t a=0,b=0,c=0;float value=0;
+    };
+    struct Fetch {
+        uint8_t slot,mag,min;bool unnormalized;float ox,oy;
+    };
+    std::vector<Node> nodes;
+    std::vector<Fetch> fetches;
+    std::array<uint16_t,4> color{};
+    uint16_t inputs=0;
+    uint8_t color_mask=0;
+    // Scratch is allocated once per draw, and only live slots are written.
+    ShaderVec evaluate(const ShaderBindings&,const ShaderVaryings&,std::vector<float>& scratch)const;
+};
+std::optional<FragmentPlan> prepare_fragment(const ShaderProgram&,const ShaderUniforms&);
+
 }

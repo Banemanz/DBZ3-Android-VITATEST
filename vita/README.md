@@ -1617,3 +1617,55 @@ ZIP integrity and linked AOT mappings, new GXP programs, depth-overwrite
 helper and ARM NEON swizzle instructions verified. Build log:
 out/vita/m35-final-relink.log. Private package includes the 45 supplied
 local AOT objects and 17 explicit fail-closed runtime imports.
+
+## M36 — compile the general fragment fallback and expand native texture lowering
+
+* Decode validated straight-line fragment programs into a compact, immutable
+  scalar expression graph once per draw. Uniform/swizzle folding and dead ALU
+  removal preserve actual texture fetches; the evaluator uses reusable scratch
+  instead of resetting the full shader register file per pixel. Multi-sampler
+  expressions are supported on this CPU path. Dynamic predicates, address
+  writes, unsupported texture operations and kill remain on the exact
+  interpreter. The interpreter remains selectable as a regression oracle.
+* Proven nonlinear opaque, point-filtered, single-texture expressions whose
+  result depends only on the sampled texel and uniforms can instead be baked
+  into a small immutable RGBA view. The existing native GXM texture profiles
+  can then draw that view; no per-fragment guest microcode interpretation is
+  required. Cache identity includes the source texture and complete graph;
+  limit 65,536 texels, 16 entries and 2 MiB. Linear filtering, blending,
+  alpha-test and depth-texture cases retain their reference paths.
+* Large programmable reference draws use two persistent raster workers plus
+  the calling thread. Three disjoint row bands retain serial draw order,
+  depth/stencil/color and write-mask semantics. Each has independent shader
+  scratch; small draws and worker startup failures are serial. A single
+  bounded pool avoids proliferating workers across guest dispatch threads.
+* Optimize common RGBA point/bilinear sampling, clamp/wrap addressing,
+  and reuse row/column offsets. Interpolate only the shader's read inputs.
+  Unsupported sampler modes continue through the existing generic path.
+* GPU HYBRID adds baked_views and bake_hits. A successful bake does not prove
+  that a device's GXM registration/probe or subsequent native draw succeeded;
+  compare native_draws, cpu_draws and GPU FRAME timings on Vita3K.
+
+Initial full Linux tests: 291/291 runtime (host FFmpeg not configured),
+449/449 loader/graphics, tooling, 124584 ARM math cases and native backing
+shim passed. Synthetic nonlinear 640x480 draw: 94,654 us interpreter,
+59,046 us compiled, 22,267 us three-worker compiled, 21,287 us baked
+reference. Baked timing is still CPU rasterization of the lowered fixture,
+not a native GXM measurement. All four paths produced identical fixture pixels;
+depth/stencil/write planes were checked. This is not a measured title FPS.
+The synthetic image contains no commercial game content.
+
+Remaining: general native nonlinear and multi-sampler shader execution,
+linear-filtered nonlinear shaders, GPU-side guest-visible resolves, and
+actual emulator/device throughput. Preserve the original ISO validation
+and private local AOT packaging; do not publish any generated game code.
+
+Final worker-pool retest: 449/449 graphics; 55,476 us interpreter,
+36,417 us compiled, 21,947 us three-worker compiled, 18,162 us baked
+reference in the repeat run. Measurements vary with host load.
+
+M36 private ARM hard-float package: 5,469,013 bytes,
+SHA-256 2864a966c095557de2b7b3d832d9facf85027444cb20906c48af467e62b9d934.
+Linked 45 local AOT objects with 17 explicit fail-closed imports.
+Verified ZIP integrity, ELF32 ARM hard-float, AOT mappings, fragment
+compiler and texture bake symbols. No emulator run performed.

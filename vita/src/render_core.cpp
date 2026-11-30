@@ -3,9 +3,81 @@
 #include <array>
 #include <cmath>
 #include <stdexcept>
+#include <thread>
+#include <condition_variable>
+#include <mutex>
+#include <functional>
+#include <exception>
+#include <cfenv>
+#ifdef __vita__
+#include <psp2/kernel/cpu.h>
+#include <psp2/kernel/threadmgr.h>
+#endif
 
 namespace vita_recomp::render {
 namespace {
+// Persistent, bounded row workers for expensive reference fragments.
+// The jobs never touch GXM, guest memory, kernel state or mutable shader
+// resources. Draw order is serial; pixels owned by different bands are
+// disjoint. A failed worker startup leaves the ordinary serial renderer.
+class RasterWorkers {
+    std::mutex mutex_,run_mutex_;
+    std::condition_variable work_,done_;
+    std::array<std::thread,2> threads_;
+    std::function<void(unsigned)> job_;
+    std::exception_ptr error_;
+    bool stopping_=false;
+    int rounding_=FE_TONEAREST;
+    unsigned generation_=0,pending_=0;
+    void stop(){
+        {std::lock_guard<std::mutex> lock(mutex_);stopping_=true;}
+        work_.notify_all();
+        for(auto& worker:threads_)if(worker.joinable())worker.join();
+    }
+    void loop(unsigned band){
+#ifdef __vita__
+        sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(),SCE_KERNEL_CPU_MASK_USER_ALL);
+#endif
+        unsigned seen=0;
+        std::unique_lock<std::mutex> lock(mutex_);
+        for(;;){
+            work_.wait(lock,[&]{return stopping_||generation_!=seen;});
+            if(stopping_)return;
+            seen=generation_;
+            lock.unlock();
+            std::exception_ptr error;
+            try{std::fesetround(rounding_);job_(band);}catch(...){error=std::current_exception();}
+            lock.lock();
+            if(error&&!error_)error_=error;
+            if(!--pending_)done_.notify_one();
+        }
+    }
+public:
+    RasterWorkers(){
+        try{for(unsigned i=0;i<threads_.size();++i)threads_[i]=std::thread([this,i]{loop(i+1);});}
+        catch(...){stop();throw;}
+    }
+    ~RasterWorkers(){stop();}
+    void run(const std::function<void(unsigned)>& job){
+        std::lock_guard<std::mutex> serialize(run_mutex_);
+        {std::lock_guard<std::mutex> lock(mutex_);job_=job;error_=nullptr;rounding_=std::fegetround();pending_=2;++generation_;}
+        work_.notify_all();
+        std::exception_ptr error;
+        try{job(0);}catch(...){error=std::current_exception();}
+        std::unique_lock<std::mutex> lock(mutex_);
+        done_.wait(lock,[&]{return !pending_;});
+        if(!error)error=error_;
+        job_={};
+        lock.unlock();
+        if(error)std::rethrow_exception(error);
+    }
+};
+RasterWorkers* raster_pool(){
+    static const auto pool=[]()->std::unique_ptr<RasterWorkers>{
+        try{return std::make_unique<RasterWorkers>();}catch(...){return nullptr;}
+    }();
+    return pool.get();
+}
 uint32_t rgba(unsigned r,unsigned g,unsigned b,unsigned a=255){return r|(g<<8)|(b<<16)|(a<<24);}
 struct Pixel {float r,g,b,a;};
 Pixel unpack(uint32_t c){return {float(c&255),float((c>>8)&255),float((c>>16)&255),float(c>>24)};}
@@ -258,8 +330,9 @@ bool alpha_passes(Depth f,float a,float b){
 }
 int wrapped(int x,int n,Address mode){
     if(mode==Address::clamp)return std::clamp(x,0,n-1);
-    if(mode==Address::mirror){int period=2*n;int q=(x%period+period)%period;return q<n?q:period-1-q;}
-    return (x%n+n)%n;
+    if(mode==Address::mirror){int period=2*n;int q=(period&(period-1))==0?int(unsigned(x)&unsigned(period-1)):x%period;if(q<0)q+=period;return q<n?q:period-1-q;}
+    if((n&(n-1))==0)return int(unsigned(x)&unsigned(n-1));
+    int q=x%n;return q<0?q+n:q;
 }
 Pixel sample(const Texture& t,float u,float v,Filter filter,Address address_u,Address address_v,uint32_t border=0){
     // Xenos mirror-once modes reflect about zero, then apply the
@@ -276,6 +349,25 @@ Pixel sample(const Texture& t,float u,float v,Filter filter,Address address_u,Ad
     };
     u=prep(u,address_u);v=prep(v,address_v);
     float x=std::clamp(u,-1e6f,1e6f)*t.width,y=std::clamp(v,-1e6f,1e6f)*t.height;
+    // Typical RGBA point/linear hardware texture states. Decode the
+    // addressing once per axis rather than modulo/clamp for all four
+    // taps. Extents and coordinates are bounded below INT32_MAX.
+    auto floor_i=[](float q){auto n=int(q);return n-(q<float(n));};
+    if(!t.depth24&&address_u<=Address::mirror&&address_v<=Address::mirror){
+        if(filter==Filter::point){
+            return unpack(t.rgba[size_t(wrapped(floor_i(y),int(t.height),address_v))*t.width+
+                                  wrapped(floor_i(x),int(t.width),address_u)]);
+        }
+        x-=.5f;y-=.5f;const int a=floor_i(x),b=floor_i(y);
+        float fx=x-a,fy=y-b;
+        const size_t row0=size_t(wrapped(b,int(t.height),address_v))*t.width,
+                     row1=size_t(wrapped(b+1,int(t.height),address_v))*t.width;
+        const int col0=wrapped(a,int(t.width),address_u),col1=wrapped(a+1,int(t.width),address_u);
+        auto p=unpack(t.rgba[row0+col0]),q=unpack(t.rgba[row0+col1]),
+             r=unpack(t.rgba[row1+col0]),s=unpack(t.rgba[row1+col1]);
+        auto mix=[&](float i,float j,float k,float l){return (i+(j-i)*fx)*(1-fy)+(k+(l-k)*fx)*fy;};
+        return {mix(p.r,q.r,r.r,s.r),mix(p.g,q.g,r.g,s.g),mix(p.b,q.b,r.b,s.b),mix(p.a,q.a,r.a,s.a)};
+    }
     auto border_axis=[](int p,int extent,Address mode){return mode>=Address::halfway&&(p<0||p>=extent);};
     auto depth_pixel=[&](uint32_t word,bool is_border){
         if(!t.depth24)return unpack(word);
@@ -394,7 +486,7 @@ std::optional<PlaneClear> uniform_plane_clear(const Frame& f,std::optional<Plane
     if(known!=7u)return {};
     return value;
 }
-void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32_t h,bool preserve,bool track_writes,bool metadata_only,bool track_color){
+void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32_t h,bool preserve,bool track_writes,bool metadata_only,bool track_color,bool compile_fragments,unsigned raster_workers){
     validate(f);if(!bounded_surface(w,h))throw std::invalid_argument("invalid reference target");
     auto& pixels=surface.color.rgba;auto& depth=surface.depth;auto& stencil=surface.stencil;
     if(preserve){
@@ -417,8 +509,8 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
     auto edge=[](const P& a,const P& b,float x,float y){return (x-a.x)*(b.y-a.y)-(y-a.y)*(b.x-a.x);};
     // Constant fragment output depends only on immutable per-draw bindings,
     // not screen position. It can be evaluated once, including discard.
-    struct ConstantFragment {bool eligible=false,ready=false,discarded=false;Pixel color{};ShaderVaryings input{};};
-    auto triangle=[&](P a,P b,P c,const Draw& d,const Texture* tex,ConstantFragment& constant){
+    struct ConstantFragment {bool eligible=false,ready=false,discarded=false;Pixel color{};ShaderVaryings input{};std::shared_ptr<const FragmentPlan> plan;std::vector<float> scratch;};
+    auto triangle=[&](P a,P b,P c,const Draw& d,const Texture* tex,ConstantFragment& constant,int top,int bottom){
         float area=edge(a,b,c.x,c.y);if(std::abs(area)<1e-6f)return;
         // Screen-space clockwise gives a negative edge area (Y down).
         if((d.cull==Cull::clockwise&&area<0)||(d.cull==Cull::counterclockwise&&area>0))return;
@@ -436,8 +528,8 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
         const bool early=!d.alpha_test&&(!d.programmable||!d.programmable->pixel||!d.programmable->pixel->may_discard);
         int minx=std::max(int(sc.left),int(std::floor(std::min({a.x,b.x,c.x})))),
             maxx=std::min(int(sc.right)-1,int(std::ceil(std::max({a.x,b.x,c.x}))));
-        int miny=std::max(int(sc.top),int(std::floor(std::min({a.y,b.y,c.y})))),
-            maxy=std::min(int(sc.bottom)-1,int(std::ceil(std::max({a.y,b.y,c.y}))));
+        int miny=std::max(top,int(std::floor(std::min({a.y,b.y,c.y})))),
+            maxy=std::min(bottom-1,int(std::ceil(std::max({a.y,b.y,c.y}))));
         for(int y=miny;y<=maxy;++y)for(int x=minx;x<=maxx;++x){
             float aa=edge(b,c,x+.5f,y+.5f),bb=edge(c,a,x+.5f,y+.5f),cc=edge(a,b,x+.5f,y+.5f);
             if(!inside(aa,b,c)||!inside(bb,c,a)||!inside(cc,a,b))continue;
@@ -486,19 +578,30 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                         if(constant.discarded)continue;
                         src=constant.color;
                     }else{
-                        ShaderVaryings varying{};
-                        const auto inputs=p.varying_mask&p.pixel->input_read_mask;
-                        for(unsigned j=0;j<16;++j)if(inputs&(1u<<j))for(unsigned k=0;k<4;++k)
-                            varying[j][k]=wa*a.varying[j][k]+wb*b.varying[j][k]+wc*c.varying[j][k];
-                        ShaderBindings bindings{&p.uniforms,&p,nullptr,program_sample};
-                        auto r=execute_program(*p.pixel,bindings,0,constant.eligible?&constant.input:&varying);
-                        if(r.discarded){
-                            if(constant.eligible){constant.ready=true;constant.discarded=true;}
-                            continue;
+                        ShaderVaryings varying;
+                        const auto reads=constant.plan?constant.plan->inputs:p.pixel->input_read_mask;
+                        if(!constant.eligible)for(unsigned j=0;j<16;++j)if(reads&(1u<<j)){
+                            if(p.varying_mask&(1u<<j))for(unsigned k=0;k<4;++k)
+                                varying[j][k]=wa*a.varying[j][k]+wb*b.varying[j][k]+wc*c.varying[j][k];
+                            else varying[j]={};
                         }
-                        if((r.color_mask&d.color_mask)!=d.color_mask)throw std::invalid_argument("fragment color export missing");
+                        ShaderBindings bindings{&p.uniforms,&p,nullptr,program_sample};
+                        const auto& input=constant.eligible?constant.input:varying;
+                        ShaderVec color;uint8_t color_mask;
+                        if(constant.plan){
+                            color=constant.plan->evaluate(bindings,input,constant.scratch);
+                            color_mask=constant.plan->color_mask;
+                        }else{
+                            auto r=execute_program(*p.pixel,bindings,0,&input);
+                            if(r.discarded){
+                                if(constant.eligible){constant.ready=true;constant.discarded=true;}
+                                continue;
+                            }
+                            color=r.color;color_mask=r.color_mask;
+                        }
+                        if((color_mask&d.color_mask)!=d.color_mask)throw std::invalid_argument("fragment color export missing");
                         auto channel=[](float f){return std::isnan(f)?0.f:std::clamp(f,0.f,1.f)*255;};
-                        src={channel(r.color[0]),channel(r.color[1]),channel(r.color[2]),channel(r.color[3])};
+                        src={channel(color[0]),channel(color[1]),channel(color[2]),channel(color[3])};
                         if(constant.eligible){constant.ready=true;constant.color=src;}
                     }
                 }
@@ -584,7 +687,8 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
         if(d.programmable){
             const auto& p=*d.programmable;
             constant.eligible=true;
-            const auto mask=p.pixel?(p.varying_mask&p.pixel->input_read_mask):0;
+            if(compile_fragments&&p.pixel){auto plan=prepare_fragment(*p.pixel,p.uniforms);if(plan)constant.plan=std::make_shared<const FragmentPlan>(std::move(*plan));}
+            const auto mask=p.pixel?(p.varying_mask&(constant.plan?constant.plan->inputs:p.pixel->input_read_mask)):0;
             for(unsigned j=0;j<16;++j)if(mask&(1u<<j)){
                 constant.input[j]=p.vertices.front().varying[j];
                 for(const auto& v:p.vertices)if(v.varying[j]!=constant.input[j]){constant.eligible=false;break;}
@@ -592,6 +696,7 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
         }
         const auto& vp=d.viewport;
         const Texture* tex=d.material==Material::texture?&texture_for(f,d.texture_slot):nullptr;
+        auto raster_band=[&](int top,int bottom,ConstantFragment& local){
         for(uint32_t i=d.first;i<d.first+d.count;i+=3){
             std::array<Clip,16> a{},b{};size_t n=3;
             uint16_t mask=d.programmable?d.programmable->varying_mask:0;
@@ -616,8 +721,37 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
             }
             if(n<3)continue;
             auto p=convert(a[0],vp);
-            for(size_t j=1;j+1<n;++j)triangle(p,convert(a[j],vp),convert(a[j+1],vp),d,tex,constant);
+            for(size_t j=1;j+1<n;++j)triangle(p,convert(a[j],vp),convert(a[j+1],vp),d,tex,local,top,bottom);
         }
+        };
+        const auto sc=effective_scissor(d,w,h);
+        bool dispatched=false;
+        if(raster_workers>=3&&compile_fragments&&!metadata_only&&d.programmable&&d.programmable->pixel&&!constant.eligible){
+            // Avoid waking workers for a small sprite in a large viewport.
+            // Vertices behind the eye conservatively use the full scissor.
+            const auto viewport=vp.value_or(default_viewport(w,h));
+            float minx=float(sc.right),miny=float(sc.bottom),maxx=float(sc.left),maxy=float(sc.top);
+            for(const auto& v:d.programmable->vertices){
+                if(v.position[3]<=1e-5f){minx=float(sc.left);miny=float(sc.top);maxx=float(sc.right);maxy=float(sc.bottom);break;}
+                float x=v.position[0]/v.position[3]*viewport.xs+viewport.xo;
+                float y=v.position[1]/v.position[3]*viewport.ys+viewport.yo;
+                minx=std::min(minx,x);miny=std::min(miny,y);maxx=std::max(maxx,x);maxy=std::max(maxy,y);
+            }
+            minx=std::clamp(minx,float(sc.left),float(sc.right));maxx=std::clamp(maxx,float(sc.left),float(sc.right));
+            miny=std::clamp(miny,float(sc.top),float(sc.bottom));maxy=std::clamp(maxy,float(sc.top),float(sc.bottom));
+            if((maxx-minx)*(maxy-miny)>=65536.f&&maxy-miny>=48.f){
+                if(auto* pool=raster_pool()){
+                    const int split1=int(miny+(maxy-miny)/3),split2=int(miny+(maxy-miny)*2/3);
+                    const int rows[]={int(sc.top),split1,split2,int(sc.bottom)};
+                    pool->run([&](unsigned band){
+                        auto local=constant; // scratch is private, program and resources immutable
+                        raster_band(rows[band],rows[band+1],local);
+                    });
+                    dispatched=true;
+                }
+            }
+        }
+        if(!dispatched)raster_band(int(sc.top),int(sc.bottom),constant);
     }
 }
 Frame clip_scissors(const Frame& frame,uint32_t w,uint32_t h){

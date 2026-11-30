@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <cstring>
 
 namespace vita_recomp::render {
 namespace {
@@ -71,6 +72,7 @@ struct PixelPlan {
     int sampler=-1;
     Lane u,v;
     Filter filter=Filter::point;
+    std::shared_ptr<const Texture> baked;
 };
 // Symbolic execution follows the same paired ALU / fetch semantics as
 // execute_program, but represents only provably affine channels. An
@@ -229,6 +231,77 @@ std::optional<PixelPlan> pixel_plan(const ProgrammableDraw& p){
     }
     return out;
 }
+// Transfer a wider class of shaders to ordinary GXM point sampling without
+// inventing an approximate program: prove output depends on one texel
+// only, and bake that exact pixel expression into an immutable view.
+// Linear filtering would not commute with nonlinear arithmetic, and
+// pre-quantization would not commute with blending or alpha testing.
+std::optional<PixelPlan> point_bake_plan(const ProgrammableDraw& p,const Draw& d,NativeTextureViews* views){
+    if(!views||!p.pixel||d.alpha_test||effective_blend_word(d)!=0x00010001)return {};
+    auto compiled=prepare_fragment(*p.pixel,p.uniforms);
+    if(!compiled||compiled->fetches.size()!=1)return {};
+    const auto& f=compiled->fetches[0];const auto& s=p.samplers[f.slot];
+    if(!s.texture||s.texture->depth24||s.u>Address::mirror_once||s.v>Address::mirror_once||
+       uint64_t(s.texture->width)*s.texture->height>65536)return {};
+    const auto mag=f.mag==3?s.filter:Filter(f.mag),min=f.min==3?s.min_filter.value_or(s.filter):Filter(f.min);
+    if(mag!=Filter::point||min!=Filter::point)return {};
+    using Op=FragmentPlan::Op;
+    std::vector<Lane> coords(compiled->nodes.size());
+    std::vector<bool> raw_input(compiled->nodes.size());
+    PixelPlan out;out.sampler=f.slot;out.filter=Filter::point;out.mask=compiled->color_mask;
+    for(size_t j=0;j<compiled->nodes.size();++j){
+        const auto& n=compiled->nodes[j];auto& x=coords[j];
+        switch(n.op){
+            case Op::literal:x=number(n.value);break;
+            case Op::input:{
+                unsigned reg=n.a/4,k=n.a%4;
+                if(!(p.varying_mask&(1u<<reg))){x=number(0);break;}
+                const float v=p.vertices.front().varying[reg][k];
+                if(std::all_of(p.vertices.begin(),p.vertices.end(),[&](const auto& a){return a.varying[reg][k]==v;}))x=number(v);
+                else{x={Kind::varying,uint8_t(reg),uint8_t(k),1,0};raw_input[j]=true;}
+                // Even uniform raw interpolators must not enter the baked
+                // expression: the evaluator below receives no draw inputs.
+                raw_input[j]=true;
+                break;
+            }
+            case Op::sample:
+                out.u=coords[n.a];out.v=coords[n.b];
+                // Coordinates may use only affine expressions over vertex inputs.
+                if(out.u.kind==Kind::invalid||out.v.kind==Kind::invalid)return {};
+                out.u=affine(out.u,f.unnormalized?1.f/s.texture->width:1.f,f.ox/s.texture->width);
+                out.v=affine(out.v,f.unnormalized?1.f/s.texture->height:1.f,f.oy/s.texture->height);
+                break;
+            case Op::sample_lane:break;
+            default:{
+                // All non-input values live in a topologically sorted DAG.
+                raw_input[j]=raw_input[n.a];
+                switch(n.op){
+                    case Op::abs:case Op::neg:case Op::flush:case Op::fract:case Op::trunc:case Op::floor:case Op::sat:case Op::exp2:case Op::log2:case Op::log_clamp:
+                    case Op::reciprocal:case Op::reciprocal_clamp:case Op::reciprocal_zero:case Op::rsqrt:case Op::rsqrt_clamp:case Op::rsqrt_zero:case Op::sqrt:case Op::sin:case Op::cos:break;
+                    case Op::select_eq:case Op::select_ge:case Op::select_gt:raw_input[j]=raw_input[j]||raw_input[n.c];[[fallthrough]];
+                    default:raw_input[j]=raw_input[j]||raw_input[n.b];break;
+                }
+                switch(n.op){
+                    case Op::flush:x=coords[n.a];break;
+                    case Op::neg:x=affine(coords[n.a],-1,0);break;
+                    case Op::add:x=add(coords[n.a],coords[n.b]);break;
+                    case Op::sub:x=add(coords[n.a],affine(coords[n.b],-1,0));break;
+                    case Op::mul:x=mul(coords[n.a],coords[n.b]);break;
+                    default:break;
+                }
+                break;
+            }
+        }
+    }
+    for(unsigned j=0;j<4;++j){
+        if(raw_input[compiled->color[j]])return {};
+        out.color[j]={Kind::sample,0,uint8_t(j),1,0};
+    }
+    out.baked=views->bake_point(s.texture,*compiled);
+    if(!out.baked)return {};
+    return out;
+}
+
 }
 bool native_writes_depth(const Draw& d) noexcept{
     auto writes=[](const StencilFace& s){return s.write_mask&&
@@ -264,12 +337,48 @@ std::shared_ptr<const Texture> NativeTextureViews::get(const std::shared_ptr<con
     }
     entries_.push_back({src,channels,image});bytes_+=bytes;return image;
 }
-NativeLower lower_native_draw(const Frame& source,const Draw& d,Frame& destination,Draw& lowered,
-                             NativeCapabilities caps,NativeTextureViews* views){
+std::shared_ptr<const Texture> NativeTextureViews::bake_point(const std::shared_ptr<const Texture>& src,const FragmentPlan& plan){
+    if(!src||src->depth24||src->rgba.size()>65536||plan.fetches.size()!=1)return {};
+    auto same_plan=[](const FragmentPlan& a,const FragmentPlan& b){
+        if(a.color!=b.color||a.color_mask!=b.color_mask||a.nodes.size()!=b.nodes.size())return false;
+        // Fetch coordinates are not used by the baked evaluation; matching
+        // the complete node graph is conservative, with exact float bits.
+        for(size_t i=0;i<a.nodes.size();++i){const auto& x=a.nodes[i];const auto& y=b.nodes[i];
+            if(x.op!=y.op||x.a!=y.a||x.b!=y.b||x.c!=y.c||std::memcmp(&x.value,&y.value,4))return false;
+        }return true;
+    };
+    auto bytes=[](const Baked& e){return texture_storage(*e.view)+e.plan.nodes.size()*sizeof(FragmentPlan::Node);};
+    for(auto it=baked_.begin();it!=baked_.end();){
+        if(it->source.expired()){baked_bytes_-=bytes(*it);it=baked_.erase(it);}
+        else if(it->source.lock()==src&&same_plan(it->plan,plan)){
+            auto hit=std::move(*it);baked_.erase(it);baked_.push_back(std::move(hit));++bake_hits_;return baked_.back().view;
+        }else ++it;
+    }
+    auto image=std::make_shared<Texture>();image->width=src->width;image->height=src->height;image->rgba.resize(src->rgba.size());
+    ShaderVaryings input{};std::vector<float> scratch;
+    uint32_t word=0;
+    ShaderBindings b{nullptr,&word,nullptr,[](const void* ctx,unsigned,float,float,int,int,bool,float,float){
+        const uint32_t c=*static_cast<const uint32_t*>(ctx);
+        return ShaderVec{float(c&255)/255,float((c>>8)&255)/255,float((c>>16)&255)/255,float(c>>24)/255};
+    }};
+    for(size_t i=0;i<src->rgba.size();++i){
+        word=src->rgba[i];auto c=plan.evaluate(b,input,scratch);
+        for(auto& x:c)if(std::isnan(x))x=0;
+        image->rgba[i]=color_word(c);
+    }
+    const size_t add=texture_storage(*image)+plan.nodes.size()*sizeof(FragmentPlan::Node);
+    while(!baked_.empty()&&(baked_bytes_+add>2*1024*1024||baked_.size()>=16)){
+        baked_bytes_-=bytes(baked_.front());baked_.erase(baked_.begin());
+    }
+    if(add>2*1024*1024)return {};
+    baked_.push_back({src,plan,image});baked_bytes_+=add;return image;
+}
+static NativeLower lower_native_draw_impl(const Frame& source,const Draw& d,Frame& destination,Draw& lowered,
+                             NativeCapabilities caps,NativeTextureViews* views,bool baked){
     lowered=d;
     if(!d.programmable)return NativeLower::supported;
     const auto& p=*d.programmable;
-    auto plan=pixel_plan(p);
+    auto plan=baked?point_bake_plan(p,d,views):pixel_plan(p);
     if(!plan)return NativeLower::unsupported;
     if(plan->always_discard)return NativeLower::invisible;
     if((plan->mask&d.color_mask)!=d.color_mask||((d.alpha_test||plan->kill)&&!(plan->mask&8)))return NativeLower::unsupported;
@@ -341,7 +450,7 @@ NativeLower lower_native_draw(const Frame& source,const Draw& d,Frame& destinati
     if(textured){
         if(plan->sampler<0)return NativeLower::unsupported;
         const auto& s=p.samplers[plan->sampler];
-        texture=s.texture;
+        texture=plan->baked?plan->baked:s.texture;
         for(unsigned j=0;j<4;++j){
             auto a=plan->color[j];unsigned component=j;
             if(needed&(1u<<j)){
@@ -417,4 +526,12 @@ NativeLower lower_native_draw(const Frame& source,const Draw& d,Frame& destinati
     lowered.transform=identity;
     return NativeLower::supported;
 }
+NativeLower lower_native_draw(const Frame& source,const Draw& d,Frame& destination,Draw& lowered,
+                             NativeCapabilities caps,NativeTextureViews* views){
+    auto result=lower_native_draw_impl(source,d,destination,lowered,caps,views,false);
+    if(result==NativeLower::unsupported&&d.programmable&&views)
+        return lower_native_draw_impl(source,d,destination,lowered,caps,views,true);
+    return result;
+}
+
 }

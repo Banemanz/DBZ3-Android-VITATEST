@@ -159,7 +159,7 @@ struct ReferenceSurface {
     // bits8..15 stencil write bits. Used by physical EDRAM backing.
     std::vector<uint16_t> writes;
 };
-void reference_submit(const Frame&,ReferenceSurface&,uint32_t w,uint32_t h,bool preserve,bool track_writes=false,bool metadata_only=false,bool track_color=false);
+void reference_submit(const Frame&,ReferenceSurface&,uint32_t w,uint32_t h,bool preserve,bool track_writes=false,bool metadata_only=false,bool track_color=false,bool compile_fragments=true,unsigned raster_workers=3);
 Frame clear_frame(uint32_t rgba);
 // Proof for the leading two triangles: can skip preservation of prior color.
 bool fully_overwrites_target(const Frame&) noexcept;

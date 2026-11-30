@@ -24,10 +24,16 @@ struct HybridValidity {
 class NativeTextureViews {
 public:
     std::shared_ptr<const Texture> get(const std::shared_ptr<const Texture>&,uint16_t channels);
+    std::shared_ptr<const Texture> bake_point(const std::shared_ptr<const Texture>&,const FragmentPlan&);
     size_t count()const noexcept{return entries_.size();}
+    size_t bake_count()const noexcept{return baked_.size();}
+    size_t bake_hits()const noexcept{return bake_hits_;}
 private:
     struct Entry {std::weak_ptr<const Texture> source;uint16_t channels;std::shared_ptr<const Texture> view;};
     std::vector<Entry> entries_;
+    struct Baked {std::weak_ptr<const Texture> source;FragmentPlan plan;std::shared_ptr<const Texture> view;};
+    std::vector<Baked> baked_;
+    size_t baked_bytes_=0,bake_hits_=0;
     size_t bytes_=0;
 };
 NativeLower lower_native_draw(const Frame& source,const Draw&,Frame& destination,Draw& lowered,

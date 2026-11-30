@@ -1791,3 +1791,45 @@ Build log out/vita/m35-final-relink.log. ARM ELF linked all local AOT
 mappings, new GXP profiles, depth replacement helper and NEON code.
 ZIP integrity validated. No local Vita3K/hardware execution available;
 owner should compare GPU NATIVE PROFILES, GPU HYBRID and GPU FRAME logs.
+
+## M36 — compiled CPU fragments, point-texture baking, bounded workers
+
+See vita/README.md M36. The latest reported Vita3K rate was about 0.01 FPS,
+so prioritize eliminating interpreter work rather than additional tiny
+packet fixes. The new per-draw fragment DAG handles general supported
+straight-line ALU and multi-sampler fetches. Dynamic control/address/kill
+remain on the exact interpreter. Safe opaque single point-sampled nonlinear
+expressions can use a cached baked texture with the existing GXM profiles.
+Large fallback draws use one persistent three-way row-band raster pool
+(2 workers + caller), preserving the framebuffer and metadata planes.
+Neither the bake nor the host benchmark establishes real Vita3K FPS.
+
+The restored workspace used pinned VitaSDK, ReXGlue v0.10.0, libvita2d,
+open-shacccg and FFmpeg as in prior milestones. Keep all original title
+inputs/generated code outside source control. Regenerate privately from the
+user's supplied executable and the upstream configuration/manifest if a
+scratch reset occurs; instrument with tools/vita/instrument_codegen.py.
+M36 local object set: out/vita/m36-private-objects (45 objects).
+ARM codec: out/vita/m36-xma-arm/build (src symlink points to pinned FFmpeg
+source). Build command from repository root:
+VITASDK=../sdk-download/vitasdk VITA_REXSDK=../rex-sdk
+VITA_GXM_SHADERS=../libvita2d VITA_XMA_FFMPEG=out/vita/m36-xma-arm/build
+VITA_LOCAL_AOT_OBJECT_DIR=out/vita/m36-private-objects
+VITA_BUILD_OUT=out/vita/m36-release VITA_BUILD_JOBS=4
+bash tools/vita/build-probe.sh (use absolute paths for environment vars).
+
+Full initial Linux runtime 291/291 (without host FFmpeg), graphics 449/449;
+ARM math 124584 and native backing passed. Host synthetic timings:
+94.7 ms interpreter / 59.0 ms compiled / 22.3 ms three-band compiled /
+21.3 ms lowered reference texture. GPU HYBRID adds baked_views/bake_hits.
+Need actual GPU FRAME and GPU HYBRID logs before claiming end-to-end speed.
+The verified disc gate and title ID VRTP00001 remain unchanged.
+
+Final worker-pool retest: 449/449; repeat synthetic draw 55.5 ms oracle,
+36.4 ms compiled, 21.9 ms parallel, 18.2 ms lowered reference.
+
+M36 package: ../VitaRecomp-M36-Local-AOT.vpk (5,469,013 bytes).
+SHA-256 2864a966c095557de2b7b3d832d9facf85027444cb20906c48af467e62b9d934.
+Synthetic reference: ../VitaRecomp-M36-Reference.png.
+ARM link and ZIP verification passed; 45 local AOT objects and 17
+fail-closed imports. Source-only branch; no game assets or AOT committed.

@@ -800,10 +800,10 @@ struct GxmBackend::Impl {
     void report(FILE* log){
         ++frames;
         if(log&&(frames<=3||frames%30==0)){
-            std::fprintf(log,"GPU HYBRID frames=%u native_draws=%u cpu_draws=%u color_handoffs=%u cpu_lowered=%u fast_clears=%u clip=%u alpha=%u msaa=%u metadata_pending=%u replayed=%u dropped=%u\n",
+            std::fprintf(log,"GPU HYBRID frames=%u native_draws=%u cpu_draws=%u color_handoffs=%u cpu_lowered=%u fast_clears=%u clip=%u alpha=%u msaa=%u metadata_pending=%u replayed=%u dropped=%u baked_views=%u bake_hits=%u\n",
                 unsigned(frames),unsigned(native_draws),unsigned(cpu_draws),unsigned(transfers),unsigned(cpu_lowered),
                 unsigned(fast_clears),unsigned(clip_draws),unsigned(alpha_draws),unsigned(msaa_draws),
-                unsigned(shadow.deferred_metadata_count()),unsigned(shadow.metadata_replayed()),unsigned(shadow.metadata_dropped()));
+                unsigned(shadow.deferred_metadata_count()),unsigned(shadow.metadata_replayed()),unsigned(shadow.metadata_dropped()),unsigned(texture_views.bake_count()),unsigned(texture_views.bake_hits()));
             std::fflush(log);
         }
     }

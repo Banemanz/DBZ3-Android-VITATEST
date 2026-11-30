@@ -1910,7 +1910,7 @@ int main(int argc,char** argv){
             auto general=std::make_shared<ShaderProgram>(*constant_program);general->input_read_mask=0xffff;
             p->pixel=general;
             p->vertices.back().varying[0][0]=.8f; // force varying interpreter without changing this constant program
-            begin=std::chrono::steady_clock::now();reference_submit(f,slow,640,480,false,true);
+            begin=std::chrono::steady_clock::now();reference_submit(f,slow,640,480,false,true,false,false,false);
             auto slow_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-begin).count();
             check(fast.color.rgba==slow.color.rgba&&fast.depth==slow.depth&&fast.stencil==slow.stencil&&
                   fast.writes==slow.writes&&fast.color.rgba.front()==0xff996633,"constant PS hoist matches per-fragment execution on all planes");
@@ -2098,12 +2098,17 @@ int main(int argc,char** argv){
                     close&=std::abs(int((want[i]>>(lane*8))&255)-int((got[i]>>(lane*8))&255))<=1;
                 check(close,"M35 texture affine output agrees with guest programmable reference");
             }
-            lowered=f;check(affine&&lower_native_draw(f,d,lowered,native,{true,true,true,true},&views)==NativeLower::unsupported,
-                "M35 unavailable texture affine shader retains safe fallback");
+            lowered=f;auto baked_affine=affine?lower_native_draw(f,d,lowered,native,{true,true,true,true},&views):NativeLower::unsupported;
+            check(baked_affine==NativeLower::supported&&!native.affine_texture,
+                "M36 unavailable affine hardware profile can use exact point-baked texture");
             p->uniforms.values[2][0]=1.f;
             p->uniforms.values[1][0]=1.f;
-            lowered=f;check(affine&&lower_native_draw(f,d,lowered,native,{true,true,true,true,true,true},&views)==NativeLower::unsupported,
-                "M35 out-of-range affine output is not submitted to fixed native blending");
+            lowered=f;auto saturated=affine?lower_native_draw(f,d,lowered,native,{true,true,true,true,true,true},&views):NativeLower::unsupported;
+            check(saturated==NativeLower::supported&&!native.affine_texture,
+                "M36 opaque point-baked output clamps out-of-range affine expression");
+            d.blend=Blend::alpha;lowered=f;
+            check(lower_native_draw(f,d,lowered,native,{true,true,true,true,true,true},&views)==NativeLower::unsupported,
+                "M36 out-of-range affine blending remains fail-closed");
         }else check(false,"M33 single texture shader decodes");
         auto multi=shader({
             1u|(3u<<12)|(5u<<16),0x2000u,0,
@@ -2118,6 +2123,82 @@ int main(int argc,char** argv){
             }};
             auto res=execute_program(*textures,b,0,&input);
             check(res.color_mask==15&&equal(res.color[0],.1f)&&equal(res.color[3],.4f),"two sampler values reach actual shader arithmetic");
+        }
+
+        // Prepared DAG compares exact finite float outputs and callback
+        // ordering with the independent bitfield interpreter.
+        if(textures){
+            auto prepared=prepare_fragment(*textures,u);
+            check(bool(prepared)&&prepared->fetches.size()==2,"M36 compile general two-sample fragment DAG");
+            std::vector<float> scratch;bool parity=bool(prepared);
+            ShaderBindings b{&u,nullptr,nullptr,[](const void*,unsigned slot,float x,float y,int,int,bool,float,float){
+                return ShaderVec{std::abs(x)*.8f,std::abs(y)*.7f,float(slot)*.2f+.3f,.8f};
+            }};
+            auto local_input=input;
+            for(unsigned k=0;k<1024&&prepared;++k){
+                local_input[0]={float(k%127)/127.f,float(k%89)/89.f,0,0};
+                auto want=execute_program(*textures,b,0,&local_input);
+                auto got=prepared->evaluate(b,local_input,scratch);
+                parity&=want.color==got&&want.color_mask==prepared->color_mask;
+            }
+            check(parity,"M36 multi-sampler DAG exactly matches original evaluator");
+            check(program&&!prepare_fragment(*program,u),"M36 predicate control remains on original interpreter");
+            // Nonlinear color expression, samples squared, can use an
+            // immutable texture transformation at point sample time only.
+            auto squared=decode_program(shader({
+                1u|(2u<<12)|(1u<<16),0x2000u,0,
+                1u|(2u<<12)|(1u<<19)|(1u<<28),0x0002f688u,0x4000u,
+                write_export|mask|retain,0,(2u<<16)|(2u<<8)|(1u<<24)|(3u<<30)}),false,error);
+            Frame f=clear_frame(0xff101010);
+            auto t=std::make_shared<const Texture>(Texture{4,4,{0xff204080,0xffc8c080,0xff65aaef,0xfff0c040,
+                0xffdc8a50,0xfff03080,0xff609040,0xffc01080,0xfff0b080,0xff6060e0,0xfffc01ff,0xff0033f0,
+                0xffaabbaa,0xff1010aa,0xff55aa33,0xfff055aa}});
+            f.textures.push_back(t);auto p=std::make_shared<ProgrammableDraw>();p->pixel=squared;
+            p->varying_mask=1;p->first_vertex=f.vertices.size();p->samplers[0].texture=t;
+            for(unsigned k=0;k<4;++k){
+                ShaderVertex v{ShaderVec{(k&1)?1.f:-1.f,(k&2)?-1.f:1.f,.25f,1.f},{}};
+                v.varying[0]={float(k&1),float(k>>1),0,0};p->vertices.push_back(v);
+                f.vertices.push_back({0,0,0,0xffffffff,0,0});
+            }
+            Draw d{uint32_t(f.indices.size()),6,Material::color,Blend::opaque,false};d.programmable=p;d.depth=Depth::always;
+            for(unsigned k:{0,1,2,2,1,3})f.indices.push_back(uint16_t(p->first_vertex+k));
+            f.draws.push_back(d);
+            NativeTextureViews views;Frame native=f;Draw lower;
+            auto result=squared?lower_native_draw(f,d,native,lower,{},&views):NativeLower::unsupported;
+            check(result==NativeLower::supported&&views.bake_count()==1&&lower.material==Material::texture&&!lower.programmable,
+                "M36 nonlinear point shader moves to native texture sampling");
+            if(result==NativeLower::supported){
+                native.draws.back()=lower;ReferenceSurface ref,compiled,parallel,baked;
+                auto begin=std::chrono::steady_clock::now();reference_submit(f,ref,640,480,false,true,false,false,false);
+                auto baseline=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-begin).count();
+                begin=std::chrono::steady_clock::now();reference_submit(f,compiled,640,480,false,true,false,false,true,1);
+                auto fast=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-begin).count();
+                begin=std::chrono::steady_clock::now();reference_submit(f,parallel,640,480,false,true);
+                auto parallel_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-begin).count();
+                check(parallel.color.rgba==ref.color.rgba&&parallel.depth==ref.depth&&parallel.stencil==ref.stencil&&parallel.writes==ref.writes,
+                    "M36 three-worker bands preserve exact image and all metadata planes");
+                begin=std::chrono::steady_clock::now();reference_submit(native,baked,640,480,false,true);
+                auto bake=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-begin).count();
+                check(ref.color.rgba==compiled.color.rgba&&ref.writes==compiled.writes,"M36 compiled nonlinear shader matches interpreter");
+                check(ref.color.rgba==baked.color.rgba&&ref.depth==baked.depth&&ref.stencil==baked.stencil&&ref.writes==baked.writes,
+                    "M36 baked texture preserves all reference planes");
+                std::printf("BENCH M36 640x480 nonlinear shader oracle=%lld us compiled=%lld us parallel=%lld us baked=%lld us\n",
+                    (long long)baseline,(long long)fast,(long long)parallel_us,(long long)bake);
+                Frame second=f;Draw reused;
+                check(lower_native_draw(f,d,second,reused,{},&views)==NativeLower::supported&&views.bake_hits()==1&&
+                    second.textures.back()==native.textures.back(),"M36 exact baked texture identity reused");
+                const auto preview=reference_draw(native,96,64);
+                if(argc>1){
+                    std::ofstream ppm(std::string(argv[1])+".m36-baked.ppm",std::ios::binary);
+                    ppm<<"P6\n96 64\n255\n";
+                    for(auto c:preview){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}
+                    check(bool(ppm),"M36 synthetic baked texture screenshot");
+                }
+            }
+            p->samplers[0].filter=Filter::linear;native=f;
+            check(lower_native_draw(f,d,native,lower,{},&views)==NativeLower::unsupported,"M36 nonlinear linear-filtered shader must not bake");
+            p->samplers[0].filter=Filter::point;d.blend=Blend::alpha;native=f;
+            check(lower_native_draw(f,d,native,lower,{},&views)==NativeLower::unsupported,"M36 nonlinear blending retains unquantized fallback");
         }
         // Same shader family, no title patterns: half-texel offsets and
         // unnormalized coordinate flag travel independently to samplers.

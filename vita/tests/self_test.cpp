@@ -191,6 +191,8 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
         m.store<uint64_t>(0x82001ffc,0xffeeddccbbaa9988ull);
         t.expect("scatter pages scalar fallback",m.load<uint64_t>(0x82001ffc)==0xffeeddccbbaa9988ull);
         t.fault("reject noncontiguous raw span",FaultCode::range,[&]{m.raw_read(0x82001ffc,8);});
+        m.check_read(0x82001ffc,8,4);m.check_write(0x82001ffc,8,4);
+        t.expect("ABI validation supports scattered RAM",m.load<uint64_t>(0x82001ffc)==0xffeeddccbbaa9988ull);
         t.expect("protect page",m.protect(0x82002000,p,false));
         t.fault("read-only cross-page store",FaultCode::protection,[&]{m.store<uint64_t>(0x82001ffc,0);});
         t.expect("failed store leaves prefix intact",m.load<uint32_t>(0x82001ffc)==0xffeeddcc);
@@ -279,7 +281,9 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
             waiting.r3.u64=0;waiting.r4.u64=1;waiting.r5.u64=scratch+40;
             t.expect("alertable delay without APC reports success",k.dispatch(0x5a,waiting)&&waiting.r3.u64==0);
             auto start=GuestScheduler::Clock::now();mem.store<uint64_t>(scratch+40,uint64_t(-20000ll));
+            auto idle_before=k.scheduler().idle_snapshot().polls;
             t.expect("cooperative delay respects deadline",call(0x5a,{0,0,scratch+40})==0&&GuestScheduler::Clock::now()-start>=std::chrono::milliseconds(2));
+            t.expect("scheduler bounded idle wait progressed",k.scheduler().idle_snapshot().polls>idle_before);
             // A pure compiled-code loop with function entries, no waiting import.
             const Exec::Mapping newer[]={{0x82001000,quantum_worker},{0x82002000,dpc_worker_fixture},{0x82003000,audio_worker_fixture},{0x82004000,overlap_apc_fixture},{0x82005000,overlap_issuer_fixture}};
             t.expect("replace independent callback mappings",sched->install(newer,5));
@@ -624,6 +628,21 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
         t.expect("decommit subset",arena.decommit(vm+4096,2*p)&&vm_mem->committed_bytes()==p);
         t.expect("release reserved region and read-only backing",arena.release(vm)&&arena.release(upper)&&vm_mem->committed_bytes()==0);
         {
+            constexpr uint32_t gran=65536;
+            auto backing=std::make_unique<GuestMemory>(3*gran);
+            VirtualArena heap(*backing,0x40000000,0x40100000,gran);
+            auto base=heap.reserve(3*gran);
+            t.expect("large-page commit allocates independently reclaimable backing",base&&heap.commit(base,3*gran)&&backing->committed_bytes()==3*gran);
+            backing->store<uint64_t>(base+gran-4,0x1122334455667788ull);
+            backing->check_write(base+gran-4,8,4);
+            t.expect("multi-block VM accepts crossing guest stores",backing->load<uint64_t>(base+gran-4)==0x1122334455667788ull);
+            t.expect("partial 64 KiB decommit releases real backing",heap.decommit(base+gran,gran)&&backing->committed_bytes()==2*gran&&backing->load<uint32_t>(base+gran-4)==0x11223344);
+            t.expect("recommit fresh backing zeroed",heap.commit(base+gran,gran)&&backing->load<uint32_t>(base+gran)==0);
+            t.expect("recommit changes protection without erasing bytes",heap.commit(base,gran,false)&&backing->load<uint32_t>(base+gran-4)==0x11223344);
+            t.fault("recommitted protection is enforced",FaultCode::protection,[&]{backing->store<uint32_t>(base,1);});
+            t.expect("decommit and release all reclaimable chunks",heap.release(base)&&backing->committed_bytes()==0);
+        }
+        {
             auto km=std::make_unique<GuestMemory>(256*p);
             const uint32_t scratch=0x82000000;
             km->commit(scratch,p);
@@ -751,6 +770,16 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
             km->store<uint32_t>(sp,0);
             t.expect("release CRT heap reservation",call(0xdc,bp,sp,0x8000)==0&&
                 km->load<uint32_t>(sp)==1024*1024&&km->committed_bytes()==before);
+            // Fixed commit on a previously unused virtual address reserves it;
+            // debug-memory is a devkit hint rather than rejection.
+            km->store<uint32_t>(bp,0x40101234);km->store<uint32_t>(sp,p);
+            t.expect("fixed CRT commit-only with debug hint",call(0xcc,bp,sp,0x60801000,4,1)==0&&
+                km->load<uint32_t>(bp)==0x40100000&&km->load<uint32_t>(sp)==65536&&km->committed_bytes()==before+65536);
+            km->store<uint32_t>(sp,0);
+            t.expect("release implicit reservation",call(0xdc,bp,sp,0x8000)==0&&km->committed_bytes()==before);
+            km->store<uint32_t>(bp,0);km->store<uint32_t>(sp,0x70000000);
+            t.expect("oversize CRT request fails without changing in/out words",call(0xcc,bp,sp,0x60801000,4)==0xc0000017&&
+                km->load<uint32_t>(bp)==0&&km->load<uint32_t>(sp)==0x70000000&&km->committed_bytes()==before);
             uint32_t pa=call(0xba,0,p,4,0,0xffffffff,0);
             uint32_t phys=call(0xbe,pa);
             t.expect("MmAllocatePhysicalMemoryEx physical translation",pa>=0xe0000000&&phys==pa-0xe0000000+4096&&call(0xc5,pa)==p);

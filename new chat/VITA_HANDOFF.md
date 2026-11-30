@@ -1107,3 +1107,59 @@ progress after 10–15s, copy recent AOT HEARTBEAT lines and any final
 AOT STOPPED message from `ux0:data/vita-recomp-probe/probe.log`.
 The next pass should prioritize the actual blocked phase/PC over
 remaining unreachable-by-direct-graph APIs.
+
+## M21 — startup drive namespace, VM reclamation and native scheduler
+
+User's M20 Vita3K trace: verified disc and entry; 1,162,717 checkpoints,
+513,823 import calls, 19,089 yields, GPU ring 25/25, zero presented
+frames. Main guest repeatedly sampled at NtAllocateVirtualMemory return
+site 0x82220c8c, then progress stopped following a sampled
+KeDelayExecutionThread. This is a startup failure, not a game FPS result.
+
+**Concrete blocker found:** the real private Linux AOT preflight stops on
+the first media-dependent request, an NtOpenFile for `D:\us\`, with
+access 0x00100001/options 3. The mounted tree was only exposed as game:,
+while the original ReXGlue runtime and the upstream game frontend expose
+both game: and d:. M21 registers D: on mounting the verified game tree.
+It supports file open relative to existing catalog-directory handles,
+with traversal, absolute names, alternate drives, writes, and unregistered
+files still rejected. Regression fixture exactly reproduces those
+directory access/options and reads an actual registered synthetic file.
+
+**Memory:** large-page CRT flag combinations 0x60001000/0x60801000 are
+valid. Correct fixed commit into free VM, independent base/size rounding,
+and non-devkit debug hint handling according to pinned ReXGlue reference.
+Recommit applies protection without re-zeroing committed bytes; preflight
+missing-page budget and roll back on failure. VM runs divided into at
+most 64 KiB backing chunks so a large-page decommit releases actual RAM.
+All validation-only ABI callers switched from contiguous raw pointers to
+checked scatter-page validation; actual physical/device pointers and
+aligned codegen raw spans retain the original contiguous contract.
+Aligned allocation removes manual over-allocation; for >=1 MiB native
+Vita user-RAM blocks may be used when reported headroom permits.
+Bounded adaptive guest budget 160–224 MiB, 32 MiB free-native reserve;
+no claim that hardware can always provide the upper bound.
+
+**Scheduler:** targeted counted native semaphores with finite wait
+fallback on Vita, not a native broadcast per switch. All-blocked timed
+waits re-poll deadlines/services after <=2 ms native sleep. Real guest
+token semantics unchanged; host timed waits tested. VM heartbeat adds
+last allocation args/status, total/failure counts, backing/peak/metadata
+and idle scheduler counts. These fields are sampled, not a consistent
+per-thread trace. Preserve import trace on fault.
+
+**Validation:** host runtime 267/267, final loader/graphics 274/274,
+codegen/audit 11/11, 124,584 arithmetic cases. Real private Linux AOT
+preflight (previous host object set, latest VM/scheduler runtime) reached
+first media request with 100,913,152 bytes actual committed; 4 VM calls,
+0 failed, final request 0x00800030 bytes with flags 0x60801000. No
+original ISO in local environment so actual media-dependent title boot
+and the Vita-specific semaphore path await user Vita3K test. No rendered
+gameplay or 60 FPS claim. All 45 M20 ARMv7 objects remain linked, with
+unchanged generated memory-page/Execution layout and no direct Block
+destructor symbols; source-only generic runtime changes belong in PR,
+private AOT stays out of repository.
+
+**Private M21 VPK:** 5,348,093 bytes, SHA-256
+`90afe89f3452ccddd2d2503fdbb0f4034fd74527844d444b0ff56bb2864a8643`. ARM ELF32/VPK ZIP CRC verified; install over VRTP00001,
+keep verified installed media unchanged, launch as before.

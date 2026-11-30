@@ -2,6 +2,11 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#ifdef __vita__
+#include <psp2/kernel/sysmem.h>
+#include <malloc.h>
+#endif
 #include <limits>
 
 namespace vita_recomp {
@@ -42,16 +47,39 @@ void GuestMemory::prepare_tables(uint32_t a, size_t n) {
     for (unsigned i = a >> 22; i <= last; ++i)
         if (!tables_[i]) tables_[i] = std::make_unique<Table>();
 }
+GuestMemory::Block::~Block(){
+#ifdef __vita__
+    if(native_uid>=0){sceKernelFreeMemBlock(native_uid);return;}
+#endif
+    std::free(data);
+}
 bool GuestMemory::commit(uint32_t a, size_t n, bool writable) {
     if (!page_range(a,n) || n > budget_ - committed_ ||
         n > std::numeric_limits<size_t>::max() - (page_size - 1) || !vacant(a,n)) return false;
     try {
         prepare_tables(a,n);
         auto b = std::make_unique<Block>();
-        b->storage = std::make_unique<uint8_t[]>(n + page_size - 1);
-        auto aligned = (reinterpret_cast<uintptr_t>(b->storage.get()) + page_size - 1)
-                       & ~uintptr_t(page_size - 1);
-        b->data = reinterpret_cast<uint8_t*>(aligned);
+#ifdef __vita__
+        // Offload large contiguous buffers to native main-RAM memblocks
+        // when available, preserving headroom for GXM and runtime allocations.
+        // Small guest commits stay in the heap to avoid excessive kernel IDs.
+        SceKernelFreeMemorySizeInfo info{};info.size=sizeof(info);
+        if(n>=1024*1024&&sceKernelGetFreeMemorySize(&info)>=0&&
+           info.size_user>0&&uint64_t(info.size_user)>=n+32ull*1024*1024){
+            auto uid=sceKernelAllocMemBlock("VitaGuestBacking",SCE_KERNEL_MEMBLOCK_TYPE_USER_RW,n,nullptr);
+            if(uid>=0){
+                void* address=nullptr;
+                if(sceKernelGetMemBlockBase(uid,&address)>=0&&address){
+                    b->native_uid=uid;b->data=static_cast<uint8_t*>(address);
+                }else sceKernelFreeMemBlock(uid);
+            }
+        }
+        if(!b->data)b->data=static_cast<uint8_t*>(memalign(page_size,n));
+#else
+        b->data=static_cast<uint8_t*>(std::aligned_alloc(page_size,n));
+#endif
+        if(!b->data)return false;
+        std::memset(b->data,0,n);
         b->bytes = n;
         b->refs = n / page_size;
         auto owner = b.get();
@@ -101,7 +129,7 @@ bool GuestMemory::protect(uint32_t a, size_t n, bool writable) {
     return true;
 }
 size_t GuestMemory::metadata_bytes() const noexcept {
-    size_t bytes = sizeof(tables_) + blocks_.size() * (sizeof(Block) + page_size - 1)
+    size_t bytes = sizeof(tables_) + blocks_.size() * sizeof(Block)
                  + blocks_.capacity() * sizeof(std::unique_ptr<Block>);
     for (const auto& t : tables_) if (t) bytes += sizeof(Table);
     return bytes;
@@ -142,6 +170,16 @@ const uint8_t* GuestMemory::raw_read(uint32_t a, size_t n, size_t align) const {
 }
 uint8_t* GuestMemory::raw_write(uint32_t a, size_t n, size_t align) {
     return const_cast<uint8_t*>(contiguous(a,n,align,Access::write));
+}
+void GuestMemory::check_read(uint32_t a,size_t n,size_t align)const{
+    if(!n||!valid_range(a,n))throw Fault(FaultCode::range,a,n);
+    if(!align||align>page_size||(align&(align-1))||(a&(align-1)))throw Fault(FaultCode::unaligned,a,n);
+    validate(a,n,Access::read);
+}
+void GuestMemory::check_write(uint32_t a,size_t n,size_t align)const{
+    if(!n||!valid_range(a,n))throw Fault(FaultCode::range,a,n);
+    if(!align||align>page_size||(align&(align-1))||(a&(align-1)))throw Fault(FaultCode::unaligned,a,n);
+    validate(a,n,Access::write);
 }
 void GuestMemory::read(uint32_t a, void* output, size_t n) const {
     validate(a,n,Access::read);

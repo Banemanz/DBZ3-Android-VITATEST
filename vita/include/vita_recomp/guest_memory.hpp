@@ -65,6 +65,9 @@ public:
     // A span can cross a page if all constituent pages share one allocation.
     const uint8_t* raw_read(uint32_t address, size_t size, size_t alignment = 1) const;
     uint8_t* raw_write(uint32_t address, size_t size, size_t alignment = 1);
+    // ABI callers validating a buffer need not require host-contiguous RAM.
+    void check_read(uint32_t address,size_t size,size_t alignment=1) const;
+    void check_write(uint32_t address,size_t size,size_t alignment=1) const;
     void read(uint32_t address, void* destination, size_t size) const;
     void write(uint32_t address, const void* source, size_t size);
     std::string read_string(uint32_t address, size_t size) const;
@@ -119,9 +122,10 @@ public:
 
 private:
     struct Block {
-        std::unique_ptr<uint8_t[]> storage;
-        uint8_t* data;
-        size_t bytes;
+        uint8_t* data=nullptr;
+        size_t bytes=0;
+        int32_t native_uid=-1;
+        ~Block();
         size_t refs = 0;
     };
     struct Page {

@@ -77,6 +77,10 @@ void KernelObjects::mount_read_only(const std::string& prefix,const std::string&
     auto p=normalize(prefix,false);
     if(p.empty()||p.back()!=':'||p.find('/')!=std::string::npos)throw std::invalid_argument("invalid mount prefix");
     if(volumes_.count(p)||save_roots_.count(p)||links_.count(p))throw std::invalid_argument("duplicate mount prefix");
+    // The Xbox runtime exposes the title media through both game: and D:.
+    // Establish the DOS drive at mount time; startup may use it before
+    // any guest ObCreateSymbolicLink call.
+    if(p=="game:"&&!mount_available("d:"))throw std::invalid_argument("duplicate disc drive");
     std::map<std::string,std::string> pending;
     std::map<std::string,std::map<std::string,Entry>> dirs;
     dirs[p];uint64_t total=0;
@@ -110,6 +114,7 @@ void KernelObjects::mount_read_only(const std::string& prefix,const std::string&
         for(auto& entry:dir.second)list.push_back(std::move(entry.second));
     }
     files_.merge(pending);directories_.merge(packed);volumes_[p]=total;
+    if(p=="game:")links_.emplace("d:",p);
 
 }
 void KernelObjects::mount_save(const std::string& prefix,const std::string& root){
@@ -206,9 +211,9 @@ uint32_t KernelObjects::create_listener(uint64_t mask,uint32_t version){
     return handle(o);
 }
 bool KernelObjects::notify_next(uint32_t h,uint32_t match,uint32_t id_out,uint32_t param_out){
-    if(param_out)memory_.raw_write(param_out,4,4);
+    if(param_out)memory_.check_write(param_out,4,4);
     if(!id_out){if(param_out)memory_.store<uint32_t>(param_out,0);return false;}
-    memory_.raw_write(id_out,4,4);
+    memory_.check_write(id_out,4,4);
     auto o=lookup(h);uint32_t id=0,param=0;bool got=false;
     if(o&&o->kind==Kind::listener){
         auto it=match?std::find_if(o->notifications.begin(),o->notifications.end(),
@@ -292,17 +297,28 @@ void KernelObjects::signal(Object& o,uint32_t s){
 }
 std::string KernelObjects::object_name(uint32_t attrs,bool path) const {
     if(!attrs)return {};
-    memory_.raw_read(attrs,12,4);
+    memory_.check_read(attrs,12,4);
     const auto root=memory_.load<uint32_t>(attrs);
-    if(root&&root!=0xfffffffd)throw std::invalid_argument("relative root handle unsupported");
     auto desc=memory_.load<uint32_t>(attrs+4);
     if(!desc)return {};
     auto name=ansi_name(desc);
+    if(root&&root!=0xfffffffd){
+        // Xbox permits an object-attributes root to be an open directory.
+        // Only registered catalog paths are reachable; no absolute path,
+        // drive change or traversal is allowed through this handle.
+        auto dir=lookup(root);
+        if(!path||!dir||dir->kind!=Kind::file||!dir->directory||!directories_.count(dir->path)||
+           name.empty()||name.front()=='/'||name.front()=='\\'||name.find(':')!=std::string::npos)
+            throw std::invalid_argument("invalid relative directory root");
+        auto rel=normalize(std::move(name),true);
+        if(rel.back()=='/')rel.pop_back();
+        return dir->path+"/"+rel;
+    }
     return path?resolve_path(std::move(name)):normalize(name,false);
 }
 std::string KernelObjects::ansi_name(uint32_t desc)const{
     if(!desc)return {};
-    memory_.raw_read(desc,8,4);
+    memory_.check_read(desc,8,4);
     auto len=memory_.load<uint16_t>(desc),max=memory_.load<uint16_t>(desc+2);
     auto ptr=memory_.load<uint32_t>(desc+4);
     if(len>max||len>1024||(!ptr&&len))throw std::invalid_argument("invalid ANSI descriptor");
@@ -343,12 +359,12 @@ uint32_t KernelObjects::wait(const std::vector<Ptr>& objects,bool any,uint32_t t
     sleep_ticks(ticks);return timeout;
 }
 uint32_t KernelObjects::iosb(uint32_t a,uint32_t s,uint32_t bytes){
-    if(a){memory_.raw_write(a,8,4);memory_.store<uint32_t>(a,s);memory_.store<uint32_t>(a+4,bytes);}
+    if(a){memory_.check_write(a,8,4);memory_.store<uint32_t>(a,s);memory_.store<uint32_t>(a+4,bytes);}
     return s;
 }
 uint32_t KernelObjects::open(const KernelArgs& a,bool create){
     if(!a[0]||!a[2])return iosb(a[3],invalid,0);
-    memory_.raw_write(a[0],4,4);if(a[3])memory_.raw_write(a[3],8,4);
+    memory_.check_write(a[0],4,4);if(a[3])memory_.check_write(a[3],8,4);
     memory_.store<uint32_t>(a[0],UINT32_MAX);
     uint32_t disposition=create?a[7]:1,options=create?a[8]:a[4];
     std::string path;
@@ -382,7 +398,7 @@ uint32_t KernelObjects::open(const KernelArgs& a,bool create){
     return iosb(a[3],success,1); // FILE_OPENED
 }
 uint32_t KernelObjects::read_file(const KernelArgs& a,bool scatter,bool write){
-    if(a[4])memory_.raw_write(a[4],8,4);
+    if(a[4])memory_.check_write(a[4],8,4);
     auto f=lookup(a[0]);auto ev=a[1]?lookup(a[1]):nullptr;
     if(!f||f->kind!=Kind::file||(a[1]&&(!ev||ev->kind!=Kind::event)))return iosb(a[4],invalid_handle,0);
     if(f->directory)return iosb(a[4],0xc00000ba,0);
@@ -425,7 +441,7 @@ uint32_t KernelObjects::read_file(const KernelArgs& a,bool scatter,bool write){
     for(auto span:ranges){
         if(uint64_t(span.first)+span.second>GuestMemory::address_limit)return iosb(a[4],invalid,0);
         for(uint64_t p=span.first;p<uint64_t(span.first)+span.second;){
-            if(write)memory_.raw_read(uint32_t(p),1);else memory_.raw_write(uint32_t(p),1);
+            if(write)memory_.check_read(uint32_t(p),1);else memory_.check_write(uint32_t(p),1);
             p=std::min<uint64_t>((p&~4095ull)+4096,uint64_t(span.first)+span.second);
         }
     }
@@ -460,7 +476,7 @@ void KernelObjects::network_info(uint32_t a,uint64_t size){
     memory_.store<uint64_t>(a+40,size);memory_.store<uint32_t>(a+48,1);
 }
 uint32_t KernelObjects::file_info(const KernelArgs& a,bool set){
-    if(a[1])memory_.raw_write(a[1],8,4);
+    if(a[1])memory_.check_write(a[1],8,4);
     auto f=lookup(a[0]);
     if(!f||f->kind!=Kind::file)return iosb(a[1],invalid_handle,0);
     if(a[4]==14){ // FilePositionInformation
@@ -498,7 +514,7 @@ uint32_t KernelObjects::directory_info(const KernelArgs& a){
     if(!obj||obj->kind!=Kind::file||(a[1]&&(!event||event->kind!=Kind::event)))return iosb(a[4],invalid_handle,0);
     if(!obj->directory)return iosb(a[4],0xc0000103,0);
     if(a[2]&~1u)return iosb(a[4],unsupported,0);
-    if(a[4])memory_.raw_write(a[4],8,4);
+    if(a[4])memory_.check_write(a[4],8,4);
     if(a[6]<64)return iosb(a[4],0xc0000004,0);
     if(a[7]){
         try{
@@ -524,7 +540,7 @@ uint32_t KernelObjects::directory_info(const KernelArgs& a){
 uint32_t KernelObjects::volume_info(const KernelArgs& a){
     auto obj=lookup(a[0]);
     if(!obj||obj->kind!=Kind::file)return iosb(a[1],invalid_handle,0);
-    if(a[1])memory_.raw_write(a[1],8,4);
+    if(a[1])memory_.check_write(a[1],8,4);
     unsigned bytes=0;const std::string fs=obj->save?"VITA-SAVE":"VITA-RO";
     switch(a[4]){case 1:bytes=17;break;case 3:bytes=24;break;case 4:bytes=8;break;case 5:bytes=12+fs.size();break;default:return iosb(a[1],0xc0000003,0);}
     if(a[3]<bytes)return iosb(a[1],0xc0000004,0);
@@ -547,7 +563,7 @@ bool KernelObjects::invoke(uint16_t id,const KernelArgs& a,Result& r){
     switch(id){
         case 0xd1:case 0xd5:{
             if(!a[0]||(id==0xd1&&(a[2]>1||a[3]>1))||(id==0xd5&&(!a[3]||a[2]>a[3]||a[3]>INT32_MAX))){r.value=invalid;break;}
-            memory_.raw_write(a[0],4,4);
+            memory_.check_write(a[0],4,4);
             std::string name;
             try{name=object_name(a[1]);}catch(const std::invalid_argument&){r.value=invalid;break;}
             auto kind=id==0xd1?Kind::event:Kind::semaphore;
@@ -563,7 +579,7 @@ bool KernelObjects::invoke(uint16_t id,const KernelArgs& a,Result& r){
         case 0xcf:r.value=handles_.erase(a[0])?success:invalid_handle;break;
         case 0xda:{
             if(a[2]>1){r.value=invalid;break;}
-            if(a[1])memory_.raw_write(a[1],4,4);
+            if(a[1])memory_.check_write(a[1],4,4);
             auto obj=lookup(a[0]);if(!obj){r.value=invalid_handle;break;}
             if(a[1]){auto h=handle(obj);if(!h){r.value=no_memory;break;}memory_.store<uint32_t>(a[1],h);}
             if(a[2]==1)handles_.erase(a[0]);
@@ -574,7 +590,7 @@ bool KernelObjects::invoke(uint16_t id,const KernelArgs& a,Result& r){
             if(!o->guest){r.value=unsupported;break;}
             uint32_t expected=o->kind==Kind::thread?thread_type_:o->kind==Kind::event?event_type_:semaphore_type_;
             if(a[1]&&(!expected||expected!=a[1])){r.value=0xc0000024;break;}
-            if(a[2])memory_.raw_write(a[2],4,4);
+            if(a[2])memory_.check_write(a[2],4,4);
             auto& ref=references_[o->guest];
             if(ref.second==UINT32_MAX){r.value=no_memory;break;}
             ref.first=o;++ref.second;
@@ -596,7 +612,7 @@ bool KernelObjects::invoke(uint16_t id,const KernelArgs& a,Result& r){
             auto o=lookup(a[0]);bool sem=id==0xf3;
             if(!o||o->kind!=(sem?Kind::semaphore:Kind::event)){r.value=invalid_handle;break;}
             auto out=sem?a[2]:id==0xf6?a[1]:0;
-            if(out)memory_.raw_write(out,4,4);
+            if(out)memory_.check_write(out,4,4);
             auto previous=state(*o);
             if(sem&&(!a[1]||uint64_t(previous)+a[1]>o->limit)){r.value=limit_exceeded;break;}
             signal(*o,sem?previous+a[1]:id==0xce?0:1);

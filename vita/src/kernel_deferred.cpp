@@ -5,17 +5,17 @@
 
 namespace vita_recomp {
 void KernelDeferred::validate_timer(uint32_t p)const{
-    memory_.raw_read(p,40,4);
+    memory_.check_read(p,40,4);
     auto t=memory_.load<uint8_t>(p);
     if(t!=8&&t!=9)throw std::runtime_error("invalid dispatcher timer");
 }
 void KernelDeferred::validate_dpc(uint32_t p)const{
-    memory_.raw_read(p,28,4);
+    memory_.check_read(p,28,4);
     if(memory_.load<uint16_t>(p)!=19)throw std::runtime_error("invalid DPC");
 }
 void KernelDeferred::init_timer(uint32_t p,uint32_t type,uint32_t process){
     if(type>1||process>2)throw std::runtime_error("invalid timer initialization");
-    memory_.raw_write(p,40,4);
+    memory_.check_write(p,40,4);
     timers_.erase(p);
     std::array<uint8_t,40> zero{};memory_.write(p,zero.data(),zero.size());
     memory_.store<uint8_t>(p,uint8_t(8+type));
@@ -24,7 +24,7 @@ void KernelDeferred::init_timer(uint32_t p,uint32_t type,uint32_t process){
     memory_.store<uint32_t>(p+24,p+24);memory_.store<uint32_t>(p+28,p+24);
 }
 bool KernelDeferred::set_timer(uint32_t p,uint64_t due,uint32_t period,uint32_t dpc,uint64_t now_filetime){
-    validate_timer(p);memory_.raw_write(p,40,4);
+    validate_timer(p);memory_.check_write(p,40,4);
     if(period>INT32_MAX)throw std::runtime_error("negative timer period");
     if(dpc)validate_dpc(dpc);
     const bool prior=timers_.count(p)!=0;
@@ -39,20 +39,20 @@ bool KernelDeferred::set_timer(uint32_t p,uint64_t due,uint32_t period,uint32_t 
     return prior;
 }
 bool KernelDeferred::cancel_timer(uint32_t p){
-    validate_timer(p);memory_.raw_write(p,40,4);
+    validate_timer(p);memory_.check_write(p,40,4);
     bool prior=timers_.erase(p)!=0;memory_.store<uint8_t>(p+3,0);return prior;
 }
 void KernelDeferred::init_dpc(uint32_t p,uint32_t fn,uint32_t ctx){
     if(!fn)throw std::runtime_error("null DPC routine");
     if(std::find(queue_.begin(),queue_.end(),p)!=queue_.end())throw std::runtime_error("reinitialize queued DPC");
-    std::array<uint8_t,28> zero{};memory_.raw_write(p,28,4);memory_.write(p,zero.data(),zero.size());
+    std::array<uint8_t,28> zero{};memory_.check_write(p,28,4);memory_.write(p,zero.data(),zero.size());
     memory_.store<uint16_t>(p,19);memory_.store<uint32_t>(p+12,fn);memory_.store<uint32_t>(p+16,ctx);
     // The native queue owns ordering, not a guest global dispatcher list.
     memory_.store<uint32_t>(p+4,p+4);memory_.store<uint32_t>(p+8,p+4);
 }
 uint32_t KernelDeferred::routine(uint32_t p)const{validate_dpc(p);return memory_.load<uint32_t>(p+12);}
 bool KernelDeferred::insert_dpc(uint32_t p,uint32_t a,uint32_t b){
-    validate_dpc(p);memory_.raw_write(p,28,4);
+    validate_dpc(p);memory_.check_write(p,28,4);
     if(std::find(queue_.begin(),queue_.end(),p)!=queue_.end())return false;
     if(queue_.size()>=128)throw std::runtime_error("DPC queue capacity");
     queue_.push_back(p);
@@ -77,7 +77,7 @@ GuestScheduler::Deadline KernelDeferred::pump(){
     for(auto i=timers_.begin();i!=timers_.end();){
         auto p=i->first;auto& t=i->second;
         if(t.at<=now){
-            validate_timer(p);memory_.raw_write(p,40,4);
+            validate_timer(p);memory_.check_write(p,40,4);
             memory_.store<uint32_t>(p+4,1);
             // Timer DPC system arguments are not interpreted by this runtime.
             if(t.dpc)insert_dpc(t.dpc,0,0);

@@ -63,6 +63,9 @@ public:
         uint32_t sequence=0,site=0,thread=0,lr=0,phase=0,mmio=0;
         uint32_t gpu_read=0,gpu_write=0,frames=0,yields=0,imports=0;
         const char* import=nullptr;
+        uint32_t alloc_calls=0,alloc_fail=0,alloc_status=0,alloc_base=0,alloc_size=0,alloc_flags=0,alloc_debug=0;
+        uint32_t alloc_peak=0,backing=0,metadata=0;
+        uint32_t idle_polls=0,waiting=0,suspended=0;
     };
     ProgressSnapshot progress_snapshot() const noexcept;
     // Bounded pre-failure import history. Enabled only during private AOT
@@ -172,6 +175,8 @@ private:
         std::atomic<uint32_t> sequence{0},site{0},thread{0},lr{0},phase{0},mmio{0};
         std::atomic<uint32_t> gpu_read{0},gpu_write{0},frames{0},yields{0},imports{0};
         std::atomic<const char*> import{nullptr};
+        std::atomic<uint32_t> alloc_calls{0},alloc_fail{0},alloc_status{0},alloc_base{0},alloc_size{0},alloc_flags{0},alloc_debug{0};
+        std::atomic<uint32_t> alloc_peak{0},backing{0},metadata{0};
     } progress_;
     std::chrono::steady_clock::time_point last_yield_{};
     void publish_progress(uint32_t phase,uint32_t site=0,uint32_t mmio=0);

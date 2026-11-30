@@ -56,13 +56,13 @@ bool KernelRtl::invoke(uint16_t id,const KernelArgs& a,KernelObjects::Result& r)
         case 0x133:{
             const uint32_t n=std::min(a[1]/2,a[4]);
             bounds(a[0],uint64_t(n)*2);bounds(a[3],n);
-            if(a[2])memory_.raw_write(a[2],4,4);
+            if(a[2])memory_.check_write(a[2],4,4);
             for(uint32_t i=0;i<n;++i)memory_.store<uint16_t>(a[0]+2*i,memory_.load<uint8_t>(a[3]+i));
             if(a[2])memory_.store<uint32_t>(a[2],n*2);
             break;}
         case 0x142:{
             if(!a[0]||!a[1]){r.value=invalid;break;}
-            memory_.raw_write(a[0],8,4);
+            memory_.check_write(a[0],8,4);
             uint32_t len=memory_.load<uint16_t>(a[1]),max=memory_.load<uint16_t>(a[1]+2),src=memory_.load<uint32_t>(a[1]+4);
             if((len&1)||len>max){r.value=invalid;break;}
             bounds(src,len);std::string result;
@@ -90,7 +90,7 @@ bool KernelRtl::invoke(uint16_t id,const KernelArgs& a,KernelObjects::Result& r)
             memory_.store<uint16_t>(a[0],uint16_t(n));if(n<result.size())r.value=overflow;
             break;}
         case 0x127:{
-            memory_.raw_write(a[0],8,4);auto pointer=memory_.load<uint32_t>(a[0]+4);
+            memory_.check_write(a[0],8,4);auto pointer=memory_.load<uint32_t>(a[0]+4);
             if(pointer){
                 if(!strings_.erase(pointer)||!pool_.release(pointer))throw std::runtime_error("invalid RTL string free");
             }
@@ -116,7 +116,7 @@ bool KernelRtl::invoke(uint16_t id,const KernelArgs& a,KernelObjects::Result& r)
             if(month>12)throw std::runtime_error("FILETIME year out of range");
             uint16_t fields[]={uint16_t(lo),uint16_t(month),uint16_t(day+1),uint16_t(ms/3600000),
                 uint16_t(ms/60000%60),uint16_t(ms/1000%60),uint16_t(ms%1000),uint16_t((d+1)%7)};
-            memory_.raw_write(a[1],16,2);
+            memory_.check_write(a[1],16,2);
             for(unsigned i=0;i<8;++i)memory_.store<uint16_t>(a[1]+2*i,fields[i]);
             r.writes_r3=false;break;}
         default:return false;

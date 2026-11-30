@@ -754,3 +754,33 @@ The watchdog reads only atomics from a separate host thread; it does not
 inspect guest RAM or force a timeout. Phase 1 = guest, 2 = import, 3 =
 scheduler/GPU pump, 4 = MMIO; a sample may be taken between updates.
 No game-specific generated code or audit inventory is committed.
+
+### M21 startup compatibility
+
+The verified title mount now establishes the standard Xbox optical-drive
+alias `D:` in addition to `game:`. Opens relative to registered read-only
+directory handles are supported, with no drive changes, absolute paths,
+or parent traversal. The private preflight reached an actual directory
+open before asset access; the Linux fixture exercises the identical
+access/options and reads a real registered fixture file.
+
+Virtual heap commits use reclaimable 64 KiB backing chunks. A large-page
+decommit returns that backing to the allocator; ABI buffer validation accepts
+scattered guest pages without relaxing permissions or alignment. Raw
+contiguous spans remain required for physical GPU buffers and codegen
+vector loads. Fixed commit-only requests into an unreserved range establish
+a reservation; recommits preserve bytes while updating protection.
+Vita allocations of at least 1 MiB may use native user-RAM memory blocks
+if sufficient free memory is reported; other allocations use aligned
+newlib heap backing. The nominal 160 MiB backing ceiling can grow by at
+most 64 MiB while preserving 32 MiB reported native memory headroom.
+Actual allocation failure is still returned honestly.
+
+On Vita, scheduler handoffs signal a counted semaphore for the selected
+task instead of broadcasting condition-variable notifications. A bounded
+native delay handles all-blocked finite deadlines. Linux retains its
+condition-variable handoff path; finite deadline and allocator regressions
+are part of the host runtime test. The `VM` heartbeat reports allocation
+count, failures, last request flags/size/status, backing and peak estimates,
+and scheduler idle polls. No frame is fabricated; all original disc
+verification and fail-closed import checks remain intact.

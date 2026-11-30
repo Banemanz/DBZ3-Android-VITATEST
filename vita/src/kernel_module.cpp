@@ -162,7 +162,7 @@ uint32_t KernelModule::module_handle(uint32_t ptr)const{
 uint32_t KernelModule::load_image(uint32_t ptr,uint32_t flags,uint32_t min_version,uint32_t out){
     constexpr uint32_t invalid=0xc000000d,no_file=0xc000000f,bad_version=0xc000007b,no_memory=0xc0000017;
     if(!out)return invalid;
-    memory_.raw_write(out,4,4);
+    memory_.check_write(out,4,4);
     auto key=lower(read_name(ptr));uint32_t status=no_file,h=0;
     if(!ptr||key.empty()||flags)status=invalid;
     else if(module_&&key==name_){
@@ -198,7 +198,7 @@ uint32_t KernelModule::unload_image(uint32_t h){
 uint32_t KernelModule::procedure(uint32_t h,uint32_t id,uint32_t out,
                                 const std::function<bool(uint32_t)>& mapped)const{
     if(!out)return 0xc000000d;
-    memory_.raw_write(out,4,4);
+    memory_.check_write(out,4,4);
     const std::vector<Export>* exports=nullptr;
     if((!h||h==module_)&&module_)exports=&main_exports_;
     else if(auto m=find_handle(h))exports=&m->image.exports;

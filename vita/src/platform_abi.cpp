@@ -39,8 +39,8 @@ uint32_t PlatformAbi::xconfig(const KernelArgs& a){
         if(!a[2]&&capacity)status=invalid3;
         else if(a[2]&&capacity<4)status=small;
     }
-    if(a[4])memory_.raw_write(a[4],2,2);
-    if(!status&&a[2])memory_.raw_write(a[2],4,4);
+    if(a[4])memory_.check_write(a[4],2,2);
+    if(!status&&a[2])memory_.check_write(a[2],4,4);
     if(!status&&a[2])memory_.store<uint32_t>(a[2],value);
     // SDK reports the required byte count only on successful queries.
     if(a[4])memory_.store<uint16_t>(a[4],status?0:4);
@@ -55,7 +55,7 @@ bool PlatformAbi::supports(uint16_t id) noexcept{
     }
 }
 void PlatformAbi::write_gamepad(uint32_t p,const GamepadState& g){
-    memory_.raw_write(p,12,2);
+    memory_.check_write(p,12,2);
     memory_.store<uint16_t>(p,g.buttons);
     memory_.store<uint8_t>(p+2,g.left_trigger);memory_.store<uint8_t>(p+3,g.right_trigger);
     memory_.store<uint16_t>(p+4,uint16_t(g.lx));memory_.store<uint16_t>(p+6,uint16_t(g.ly));
@@ -72,7 +72,7 @@ bool PlatformAbi::invoke(uint16_t id,const KernelArgs& a,KernelObjects::Result& 
         if((version&255)!=2||(version>>8)>2){r.value=10092;return true;}
         if(!a[2]){r.value=10014;return true;}
         if(winsock_refs_==UINT32_MAX){r.value=10091;return true;}
-        memory_.raw_write(a[2],0x194,4);
+        memory_.check_write(a[2],0x194,4);
         // Leave vendor_info_ptr untouched, as in the Xbox ABI.
         std::array<uint8_t,0x190> bytes{};
         memory_.write(a[2],bytes.data(),bytes.size());
@@ -103,7 +103,7 @@ bool PlatformAbi::invoke(uint16_t id,const KernelArgs& a,KernelObjects::Result& 
                 // This message's fourth argument is a descriptor POINTER,
                 // unlike the length used by the logon-ID query.
                 if(!a[2]||!a[3]){r.value=0x80070057;break;}
-                memory_.raw_read(a[2],4,4);memory_.raw_read(a[3],4,4);
+                memory_.check_read(a[2],4,4);memory_.check_read(a[3],4,4);
                 break;
             case 0x58007:r.value=0x80151802;break; // no connection
             default:r.value=0x80004005;break;
@@ -150,7 +150,7 @@ bool PlatformAbi::invoke(uint16_t id,const KernelArgs& a,KernelObjects::Result& 
         };
         if(!connected_||!same(current,previous_)){++packet_;previous_=current;}
         connected_=true;
-        if(a[2]){memory_.raw_write(a[2],16,4);memory_.store<uint32_t>(a[2],packet_);write_gamepad(a[2]+4,current);}
+        if(a[2]){memory_.check_write(a[2],16,4);memory_.store<uint32_t>(a[2],packet_);write_gamepad(a[2]+4,current);}
     }else{
         if(!a[2])r.value=bad_args;
         else if(memory_.load<uint32_t>(a[2]))r.value=not_supported; // no rumble motors

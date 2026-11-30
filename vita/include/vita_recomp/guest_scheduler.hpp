@@ -1,5 +1,6 @@
 #pragma once
 #include <chrono>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <exception>
@@ -37,6 +38,8 @@ public:
     uint32_t wait(Ready ready,Deadline deadline,uint32_t expired=timeout);
     void stop() noexcept;
     static Deadline after_ticks(uint64_t ticks);
+    struct IdleSnapshot { uint32_t polls,waiting,suspended; };
+    IdleSnapshot idle_snapshot()const noexcept {return {idle_polls_.load(),waiting_.load(),suspended_.load()};}
 private:
     struct Task {
         uint32_t id=0,suspensions=0,result=0,expired=timeout;
@@ -44,6 +47,11 @@ private:
         Ready ready;
         Deadline deadline;
         std::thread worker;
+#ifdef __vita__
+        // A counted native wakeup, retained even if signalled before await().
+        int wake=-1;
+        ~Task();
+#endif
     };
     struct Stopping {};
     std::map<uint32_t,std::unique_ptr<Task>> tasks_;
@@ -51,6 +59,7 @@ private:
     std::condition_variable cv_;
     uint32_t active_=0,main_=0;
     bool stopped_=false;
+    std::atomic<uint32_t> idle_polls_{0},waiting_{0},suspended_{0};
     std::exception_ptr failure_;
     std::function<Deadline()> pump_;
     // All scheduler methods except current() are called under the guest
@@ -58,6 +67,7 @@ private:
     using Lock=std::unique_lock<std::mutex>;
     bool choose(Lock&,uint32_t from);
     void await(Lock&,uint32_t id);
+    void notify(uint32_t id) noexcept;
     void fail(std::exception_ptr);
     void worker(uint32_t,Job) noexcept;
 };

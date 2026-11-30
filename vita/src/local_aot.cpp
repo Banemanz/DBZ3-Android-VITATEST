@@ -10,6 +10,10 @@
 #include <atomic>
 #include <thread>
 #include <chrono>
+#include <algorithm>
+#ifdef __vita__
+#include <psp2/kernel/sysmem.h>
+#endif
 extern const rex::PPCImageInfo PPCImageConfig;
 namespace vita_recomp {
 namespace {
@@ -38,6 +42,10 @@ public:
                     "AOT HEARTBEAT seq=%u stalled=%us phase=%u T%08x pc=%08x lr=%08x import=%s imports=%u mmio=%08x gpu=%u/%u frames=%u yields=%u\n",
                     s.sequence,unchanged*2,s.phase,s.thread,s.site,s.lr,s.import?s.import:"-",
                     s.imports,s.mmio,s.gpu_read,s.gpu_write,s.frames,s.yields);
+                std::fprintf(log_,
+                    "VM calls=%u failures=%u last=%08x base=%08x size=%08x flags=%08x debug=%u backing=%u peak=%u metadata=%u idle=%u wait=%u suspended=%u\n",
+                    s.alloc_calls,s.alloc_fail,s.alloc_status,s.alloc_base,s.alloc_size,s.alloc_flags,s.alloc_debug,
+                    s.backing,s.alloc_peak,s.metadata,s.idle_polls,s.waiting,s.suspended);
                 std::fflush(log_);
             }
         });}catch(...){std::fprintf(log_,"AOT WATCHDOG unavailable\n");std::fflush(log_);}
@@ -51,7 +59,14 @@ void run_local_aot(const std::string& root,const std::string& destination,render
     std::string detail;
     if(!installed_media_ready(destination,detail))throw std::runtime_error("ORIGINAL DISC INSTALL REQUIRED");
     using Exec=Execution<PPCContext>;
-    auto exec=std::make_unique<Exec>(160*1024*1024);
+    size_t budget=160u*1024u*1024u;
+#ifdef __vita__
+    SceKernelFreeMemorySizeInfo info{};info.size=sizeof(info);
+    if(sceKernelGetFreeMemorySize(&info)>=0&&info.size_user>32*1024*1024)
+        budget+=std::min<size_t>(64u*1024u*1024u,size_t(info.size_user)-32u*1024u*1024u);
+#endif
+    auto exec=std::make_unique<Exec>(budget);
+    if(log)std::fprintf(log,"GUEST BACKING BUDGET %u bytes\n",unsigned(budget));
     auto layout=load_verified_owned_image(destination+"/yae3_xenon.xex",exec->memory);
     if(layout.image.base!=PPCImageConfig.image_base||layout.image.size!=PPCImageConfig.image_size)
         throw std::runtime_error("LINKED AOT IMAGE MISMATCH");

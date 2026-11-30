@@ -176,8 +176,8 @@ KernelContent::Outcome KernelContent::create(const KernelArgs& a,uint64_t bytes)
     if(!profile(a[0],xuid)||!read_package(a[2],xuid,requested))return {bad,0};
     auto mount=read_root(a[1]);
     if(mount.empty()||a[3]<1||a[3]>5)return {bad,0};
-    if(a[4])memory_.raw_write(a[4],4,4);
-    if(a[5])memory_.raw_write(a[5],4,4);
+    if(a[4])memory_.check_write(a[4],4,4);
+    if(a[5])memory_.check_write(a[5],4,4);
     if(a[4])memory_.store<uint32_t>(a[4],0);
     if(a[5])memory_.store<uint32_t>(a[5],0); // no licensed content
     if(!capacity(total,free))return {not_connected,0};
@@ -222,7 +222,7 @@ KernelContent::Outcome KernelContent::close(const KernelArgs& a){
 KernelContent::Outcome KernelContent::creator(const KernelArgs& a){
     uint64_t xuid=0;Package p;
     if(!a[2]||!profile(a[0],xuid)||!read_package(a[1],xuid,p))return {bad,0};
-    memory_.raw_write(a[2],4,4);if(a[3])memory_.raw_write(a[3],8,4);
+    memory_.check_write(a[2],4,4);if(a[3])memory_.check_write(a[3],8,4);
     Package stored;bool found=load_package(p.key,xuid,stored);
     memory_.store<uint32_t>(a[2],found?1:0);
     if(a[3])memory_.store<uint64_t>(a[3],found?xuid:0);
@@ -231,7 +231,7 @@ KernelContent::Outcome KernelContent::creator(const KernelArgs& a){
 KernelContent::Outcome KernelContent::create_enum(const KernelArgs& a){
     uint64_t xuid=0;
     if(!a[6]||!a[4]||a[4]>64||!profile(a[0],xuid)||(a[1]!=0&&a[1]!=device_id)||a[3]!=0)return {bad,0};
-    memory_.raw_write(a[6],4,4);if(a[5])memory_.raw_write(a[5],4,4);
+    memory_.check_write(a[6],4,4);if(a[5])memory_.check_write(a[5],4,4);
     memory_.store<uint32_t>(a[6],0);if(a[5])memory_.store<uint32_t>(a[5],0);
     if(a[2]!=1)return {unsupported,0};
     if(root_.empty()||!directory(root_))return {not_connected,0};
@@ -248,7 +248,7 @@ KernelContent::Outcome KernelContent::select_device(uint32_t user,uint32_t type,
     // One actual local save volume, no online/USB/cloud device fabrication.
     // Content type 0 = unspecified, 1 = saved game.
     if(!out||!profile(user,xuid)||(type!=0&&type!=1)||flags)return {bad,0};
-    memory_.raw_write(out,4,4);
+    memory_.check_write(out,4,4);
     if(!capacity(total,free))return {not_connected,0};
     if(bytes>free)return {disk_full,0};
     memory_.store<uint32_t>(out,device_id);return {0,4};
@@ -263,7 +263,7 @@ KernelContent::Outcome KernelContent::invoke(uint16_t id,const KernelArgs& a,uin
     switch(id){
     case 0x250:{
         if(a[1]||(a[4]&&a[5]))return {bad,0};
-        if(a[4])memory_.raw_write(a[4],4,4);
+        if(a[4])memory_.check_write(a[4],4,4);
         uint32_t count=0;auto status=objects_.enumerate(a[0],a[2],a[3],count);
         if(a[4])memory_.store<uint32_t>(a[4],count);
         return {status,count};}

@@ -218,6 +218,28 @@ int main(int argc,char** argv){
             m.store<uint32_t>(attrs,0);m.store<uint32_t>(attrs+4,desc);
         };
         auto call=[&](uint16_t id,KernelArgs args){KernelObjects::Result r;if(!obj.invoke(id,args,r))throw std::runtime_error("missing object handler");return r.value;};
+        // The default optical-drive alias resolves actual registered files,
+        // irrespective of case, slash style and trailing directory slash.
+        path("D:\\data\\");
+        check(call(0xdf,{base+12,0x00100001,attrs,ios,3})==0&&m.load<uint32_t>(ios)==0,"startup D: directory alias with exact access/options");
+        check(call(0xe8,{m.load<uint32_t>(base+12),ios,base+208,24,5})==0,"D: directory handle query");
+        auto optical_dir=m.load<uint32_t>(base+12);
+        path("OTHER.BIN");m.store<uint32_t>(attrs,optical_dir);
+        check(call(0xdf,{base+24,0x80000000,attrs,ios,0x40})==0,"open media relative to D: directory handle");
+        auto relative=m.load<uint32_t>(base+24);
+        check(call(0xf0,{relative,0,0,0,ios,base+256,3,0})==0&&m.load<uint32_t>(ios+4)==3,"relative media file reads actual bytes");
+        call(0xcf,{relative});
+        path("../first.bin");m.store<uint32_t>(attrs,optical_dir);
+        check(call(0xdf,{base+24,0x80000000,attrs,ios,0})==0xc000000d,"relative root cannot traverse parent");
+        path("D:/first.bin");m.store<uint32_t>(attrs,optical_dir);
+        check(call(0xdf,{base+24,0x80000000,attrs,ios,0})==0xc000000d,"relative root cannot change drive");
+        call(0xcf,{optical_dir});
+        path("D:\\FIRST.BIN");
+        check(call(0xe7,{attrs,base+512})==0&&m.load<uint64_t>(base+552)==3,"D: resolves verified file");
+        path("D:\\..\\disc.iso");
+        check(call(0xdf,{base+12,0x80000000,attrs,ios,0})==0xc000000d,"D: alias rejects traversal");
+        path("D:\\FIRST.BIN");
+        check(call(0xd2,{base+12,0x40000000,attrs,ios,0,0,0,1,0x20})==0xc0000022,"D: alias remains read only");
         // Guest DOS-device links may only target already mounted storage.
         path("\\??\\disc:");
         auto target_desc=base+64,target_name=base+320;

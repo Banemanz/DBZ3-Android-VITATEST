@@ -43,7 +43,13 @@ KernelAbi::ProgressSnapshot KernelAbi::progress_snapshot()const noexcept{
     s.mmio=p.mmio.load(std::memory_order_relaxed);s.gpu_read=p.gpu_read.load(std::memory_order_relaxed);
     s.gpu_write=p.gpu_write.load(std::memory_order_relaxed);s.frames=p.frames.load(std::memory_order_relaxed);
     s.yields=p.yields.load(std::memory_order_relaxed);s.imports=p.imports.load(std::memory_order_relaxed);
-    s.import=p.import.load(std::memory_order_relaxed);return s;
+    s.import=p.import.load(std::memory_order_relaxed);
+    s.alloc_calls=p.alloc_calls.load();s.alloc_fail=p.alloc_fail.load();
+    s.alloc_status=p.alloc_status.load();s.alloc_base=p.alloc_base.load();s.alloc_size=p.alloc_size.load();
+    s.alloc_flags=p.alloc_flags.load();s.alloc_debug=p.alloc_debug.load();
+    s.alloc_peak=p.alloc_peak.load();s.backing=p.backing.load();s.metadata=p.metadata.load();
+    auto idle=scheduler_.idle_snapshot();s.idle_polls=idle.polls;s.waiting=idle.waiting;s.suspended=idle.suspended;
+    return s;
 }
 bool KernelAbi::mmio_read(uint32_t a,unsigned n,uint64_t& v){
     if(trace_enabled_)publish_progress(4,0,a);
@@ -230,8 +236,8 @@ uint32_t KernelAbi::create_thread(const KernelArgs& a){
     });
 }
 uint32_t KernelAbi::create_worker(const KernelArgs& a,std::function<uint32_t()> job){
-    if(a[0])memory_.raw_write(a[0],4,4);
-    if(a[2])memory_.raw_write(a[2],4,4);
+    if(a[0])memory_.check_write(a[0],4,4);
+    if(a[2])memory_.check_write(a[2],4,4);
     reap_threads();
     constexpr uint32_t first=0x71000000,end=0x7f000000,stride=0x400000;
     uint32_t state=first;
@@ -337,7 +343,7 @@ void KernelAbi::graphics_interrupt(uint32_t routine,uint32_t data){
 uint32_t KernelAbi::register_audio(uint32_t desc,uint32_t out){
     constexpr uint32_t invalid_arg=0x80070057,fail=0x80004005,oom=0x8007000e;
     if(!desc||!out||!lookup_||!run_)return invalid_arg;
-    memory_.raw_read(desc,8,4);memory_.raw_write(out,4,4);
+    memory_.check_read(desc,8,4);memory_.check_write(out,4,4);
     auto routine=memory_.load<uint32_t>(desc),arg=memory_.load<uint32_t>(desc+4);
     if(!routine||!lookup_(routine))return invalid_arg;
     if(!audio_.start())return fail;
@@ -370,34 +376,50 @@ uint32_t KernelAbi::register_audio(uint32_t desc,uint32_t out){
 }
 
 uint32_t KernelAbi::allocate(uint32_t bp,uint32_t sp,uint32_t flags,uint32_t protect,uint32_t debug){
-    if(!bp||!sp||bp==sp||debug||!(flags&(reserve|commit))||(flags&~(reserve|commit|top_down|nozero|large_pages|heap))||
-       (protect!=2&&protect!=4))return invalid;
-    // Verify both in/out words are writable before changing mappings.
-    memory_.raw_write(bp,4,4);memory_.raw_write(sp,4,4);
-    uint32_t base=memory_.load<uint32_t>(bp),size=memory_.load<uint32_t>(sp);
-    if(!size)return invalid;
+    uint32_t base=0,size=0;
+    auto finish=[&](uint32_t status){
+        if(trace_enabled_){
+            auto& p=progress_;
+            p.alloc_base.store(base);p.alloc_size.store(size);p.alloc_flags.store(flags);p.alloc_debug.store(debug);
+            p.alloc_status.store(status);auto calls=p.alloc_calls.fetch_add(1,std::memory_order_relaxed)+1;
+            if(status)p.alloc_fail.fetch_add(1);
+            auto backing=uint32_t(memory_.committed_bytes());p.backing.store(backing);
+            p.alloc_peak.store(std::max(backing,p.alloc_peak.load()));
+            if(calls==1||!(calls&255)||(status&&p.alloc_fail.load()==1))
+                p.metadata.store(uint32_t(memory_.metadata_bytes()));
+        }
+        return status;
+    };
+    if(!bp||!sp||bp==sp||!(flags&(reserve|commit))||(flags&~(reserve|commit|top_down|nozero|large_pages|heap))||
+       (protect!=2&&protect!=4))return finish(invalid);
+    // The upstream ABI treats debug-memory requests as ordinary guest heap
+    // allocations on non-devkit hosts. Verify writable in/out words.
+    memory_.check_write(bp,4,4);memory_.check_write(sp,4,4);
+    base=memory_.load<uint32_t>(bp);size=memory_.load<uint32_t>(sp);
+    if(!size)return finish(invalid);
     const uint64_t magnitude=(size&0x80000000u)?0x100000000ull-uint64_t(size):size;
-    // The virtual address range determines page size for fixed addresses.
-    // MEM_HEAP marks a heap allocation, not a distinct host memory type.
-    // MEM_NOZERO permits unspecified contents; fresh backing stays zeroed.
     auto& arena=base?virtual_arena(base):flags&large_pages?large_arena_:arena_;
     const auto unit=arena.page_size();
-    const bool fresh=!base||(flags&reserve);
     uint32_t start=base&~(unit-1);
-    uint64_t bytes=round_up(magnitude+(base-start),base?unit:gran);
-    if(!bytes||bytes>UINT32_MAX||uint64_t(start)+bytes>UINT32_MAX)return invalid;
+    // Xbox rounds the base down and the requested size up independently.
+    uint64_t bytes=round_up(magnitude,base?unit:gran);
+    if(!bytes||bytes>UINT32_MAX||uint64_t(start)+bytes>UINT32_MAX)return finish(invalid);
+    // A commit-only request at an unused fixed address also reserves that
+    // region (Xenia/ReXGlue AllocFixed). Do not overwrite existing ranges.
+    bool fresh=!base||(flags&reserve)||!arena.allocation_size(start);
     uint32_t address=start;
-    if(fresh){address=arena.reserve(uint32_t(bytes),start,flags&top_down,protect);if(!address)return no_memory;}
+    if(fresh&&(flags&commit)&&bytes>memory_.budget_bytes()-memory_.committed_bytes())return finish(no_memory);
+    if(fresh){address=arena.reserve(uint32_t(bytes),start,flags&top_down,protect);if(!address)return finish(no_memory);}
     if(flags&commit&&!arena.commit(address,uint32_t(bytes),protect==4)){
         if(fresh)arena.release(address);
-        return no_memory;
+        return finish(no_memory);
     }
     memory_.store<uint32_t>(bp,address);memory_.store<uint32_t>(sp,uint32_t(bytes));
-    return 0;
+    return finish(0);
 }
 uint32_t KernelAbi::free(uint32_t bp,uint32_t sp,uint32_t flags,uint32_t debug){
     if(!bp||!sp||bp==sp||debug||(flags!=release&&flags!=decommit))return invalid;
-    memory_.raw_write(bp,4,4);memory_.raw_write(sp,4,4);
+    memory_.check_write(bp,4,4);memory_.check_write(sp,4,4);
     uint32_t base=memory_.load<uint32_t>(bp),size=memory_.load<uint32_t>(sp);
     // In/out pointers cannot be within the region being freed, or their
     // subsequent return-value stores would access unmapped memory.
@@ -474,7 +496,7 @@ GuestScheduler::Deadline KernelAbi::pump_services(){
             if(!earliest||q.at<*earliest)earliest=q.at;
             ++i;continue;
         }
-        memory_.raw_write(p,28,4);
+        memory_.check_write(p,28,4);
         memory_.store<uint32_t>(p,q.result);
         memory_.store<uint32_t>(p+4,q.length);
         memory_.store<uint32_t>(p+24,q.result&0x80000000u?q.result:q.result?0x80070000u|(q.result&0xffff):0);
@@ -495,7 +517,7 @@ uint32_t KernelAbi::prepare_overlap(uint32_t p){
     if(!p)return 0;
     if(!thread_.pcr||overlaps_.count(p))return 87;
     if(overlaps_.size()>=64)return 8;
-    memory_.raw_write(p,28,4);
+    memory_.check_write(p,28,4);
     auto event=objects_.completion_event(memory_.load<uint32_t>(p+12));
     if(!event)return 6;
     const auto routine=memory_.load<uint32_t>(p+16);
@@ -572,7 +594,7 @@ bool KernelAbi::invoke_xam(uint16_t id,const KernelArgs& a,KernelObjects::Result
             // explicit absence, rather than fabricate a successful list.
             if(a[1]>=4||!a[5]||!a[6]||!a[7])r.value=87;
             else {
-                memory_.raw_write(a[6],4,4);memory_.raw_write(a[7],4,4);
+                memory_.check_write(a[6],4,4);memory_.check_write(a[7],4,4);
                 memory_.store<uint32_t>(a[6],0);memory_.store<uint32_t>(a[7],0);
                 r.value=platform_.offline_id()?1168:1245;
             }break;
@@ -580,7 +602,7 @@ bool KernelAbi::invoke_xam(uint16_t id,const KernelArgs& a,KernelObjects::Result
         case 0x28b:r.value=objects_.notify_next(a[0],a[1],a[2],a[3]);break;
         case 0x1ea:{
             if(a[0]||!a[1]||!a[2]){r.value=87;break;}
-            memory_.raw_write(a[2],4,4);
+            memory_.check_write(a[2],4,4);
             auto p=pool_.allocate(a[1],0x58616d41,true);
             if(!p){r.value=8;memory_.store<uint32_t>(a[2],0);break;}
             try{xam_allocations_.insert(p);}catch(...){pool_.release(p);throw;}
@@ -635,7 +657,7 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
             r.writes_r3=false;break;
         case 0x224:{
             if(!a[0]){r.value=invalid;break;}
-            memory_.raw_write(a[0],4,4);
+            memory_.check_write(a[0],4,4);
             auto context=xma_.allocate();memory_.store<uint32_t>(a[0],context);
             r.value=context?0:no_memory;break;}
         case 0x226:r.value=xma_.release(a[0])?0:invalid;break;
@@ -644,7 +666,7 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
             auto prior=memory_.load<uint8_t>(irql);
             if(id!=0xb1&&prior<2)throw std::runtime_error("spinlock requires raised IRQL");
             if(id==0xb1&&prior>2)throw std::runtime_error("cannot lower IRQL to acquire spinlock");
-            memory_.raw_write(a[0],4,4);
+            memory_.check_write(a[0],4,4);
             if(memory_.load<uint32_t>(a[0])){
                 if(id==0xae){r.value=0;break;}
                 throw std::runtime_error("contended or recursive guest spinlock");
@@ -703,7 +725,7 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
             memory_.store<uint32_t>(a[0],0x00010001);break; // stereo
         case 0x15:{
             // X_EX_TITLE_TERMINATE_REGISTRATION: routine, priority, LIST_ENTRY.
-            memory_.raw_read(a[0],16,4);
+            memory_.check_read(a[0],16,4);
             auto routine=memory_.load<uint32_t>(a[0]),priority=memory_.load<uint32_t>(a[0]+4);
             if(a[1]){
                 if(!lookup_||!lookup_(routine)||title_notifications_.size()>=64)
@@ -720,7 +742,7 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
             // Verify the bounded PM4 initialization packet; the virtual CP
             // consumes its configuration when the packet is submitted.
             if(!gpu_.active()||a[1]<2||a[1]>64){r.value=invalid;break;}
-            memory_.raw_read(a[0],a[1]*4,4);
+            memory_.check_read(a[0],a[1]*4,4);
             const auto h=memory_.load<uint32_t>(a[0]);
             r.value=((h>>30)==3&&((h>>8)&0x7f)==0x48&&!(h&1)&&
                 ((h>>16)&0x3fff)+2==a[1])?0:invalid;
@@ -737,16 +759,16 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
             r.value=!gpu_.has_sink()||a[0]?invalid:0;break;
         case 0x269:
             if(!gpu_.has_sink()){r.value=invalid;break;}
-            memory_.raw_read(a[1],4,4);memory_.raw_read(a[3],4,4);
-            if(a[5]&&a[4])memory_.raw_read(a[4],a[5],4);
+            memory_.check_read(a[1],4,4);memory_.check_read(a[3],4,4);
+            if(a[5]&&a[4])memory_.check_read(a[4],a[5],4);
             // Zero means no retraining commands were needed/generated.
             r.value=0;break;
         case 0x1d9:
-            if(a[0])memory_.raw_write(a[0],4,4);
+            if(a[0])memory_.check_write(a[0],4,4);
             video_identifier_=a[0];r.writes_r3=false;break;
         case 0x1b1:
             if(!gpu_.has_sink()||!a[1]){r.value=invalid;break;}
-            memory_.raw_read(a[1],8,4);
+            memory_.check_read(a[1],8,4);
             if(a[0]==1){
                 std::array<uint16_t,4> dims{};
                 for(unsigned j=0;j<4;++j)dims[j]=memory_.load<uint16_t>(a[1]+2*j);
@@ -757,7 +779,7 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
                 // actual guest region, not a fabricated native pointer.
                 auto ptr=memory_.load<uint32_t>(a[1]),bytes=memory_.load<uint32_t>(a[1]+4);
                 if(bool(ptr)!=bool(bytes)||bytes>16*1024*1024){r.value=invalid;break;}
-                if(ptr)memory_.raw_read(ptr,bytes,4);
+                if(ptr)memory_.check_read(ptr,bytes,4);
                 video_system_buffer_=ptr;video_system_buffer_size_=bytes;
             }else r.value=invalid;
             break;
@@ -773,19 +795,19 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
             // replaced. Return a real guest physical lifetime token only
             // when a frame has actually been presented.
             if(!gpu_.presented_frames()||!a[1]){r.value=0;break;}
-            memory_.raw_write(a[1],4,4);
+            memory_.check_write(a[1],4,4);
             auto token=physical_.allocate(64,4,0,0xffffffff,32);
             memory_.store<uint32_t>(a[1],token);r.value=token?1:0;break;}
         case 0x1b9:
             // Virtual display's linear output path: no gamma LUT emulation.
-            memory_.raw_write(a[0],4,4);memory_.raw_write(a[1],4,4);
+            memory_.check_write(a[0],4,4);memory_.check_write(a[1],4,4);
             memory_.store<uint32_t>(a[0],0);memory_.store<uint32_t>(a[1],0x3f800000);
             r.writes_r3=false;break;
         case 0x1ba:{
             // Public 0x58-byte X_DISPLAY_INFO ABI. Fixed native output,
             // identity scaler, zero overscan, progressive RGB.
             constexpr uint32_t w=render::width,h=render::height;
-            memory_.raw_write(a[0],0x58,4);
+            memory_.check_write(a[0],0x58,4);
             std::array<uint8_t,0x58> info{};memory_.write(a[0],info.data(),info.size());
             auto half=[&](uint32_t o,uint16_t v){memory_.store<uint16_t>(a[0]+o,v);};
             auto word=[&](uint32_t o,uint32_t v){memory_.store<uint32_t>(a[0]+o,v);};
@@ -797,7 +819,7 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
         case 0x1bd:{
             // ReXGlue/Xenia's system-buffer tokens used by VdSwap. The
             // virtual GPU executes host PM4, not Xbox microcontroller code.
-            memory_.raw_write(a[0],0x94,4);memory_.raw_write(a[1],4,4);
+            memory_.check_write(a[0],0x94,4);memory_.check_write(a[1],4,4);
             std::array<uint8_t,0x94> data{};memory_.write(a[0],data.data(),data.size());
             memory_.store<uint32_t>(a[0],0xbeef0000);memory_.store<uint32_t>(a[1],0xbeef0001);
             r.writes_r3=false;break;}
@@ -811,7 +833,7 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
             if(a[0]||a[2]||!a[1]||a[1]!=a[3]||a[1]!=a[4]||
                (a[1]&0xffff)>1024||(a[1]>>16)>1024||!(a[1]&0xffff)||!(a[1]>>16)||
                !a[10]||a[10]>4096){r.value=0;break;}
-            memory_.raw_write(a[9],4*a[10],4);
+            memory_.check_write(a[9],4*a[10],4);
             for(uint32_t n=0;n<a[10];++n)memory_.store<uint32_t>(a[9]+4*n,0x80000000);
             r.value=a[10];break;}
         case 0x1d3:
@@ -824,12 +846,12 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
             // buffer, D3D fetch, three system tokens, frontbuffer pointer,
             // texture format pointer, color space pointer, width*, height*.
             std::array<uint32_t,6> fetch{};
-            memory_.raw_read(a[1],24,4);
+            memory_.check_read(a[1],24,4);
             for(unsigned j=0;j<6;++j)fetch[j]=memory_.load<uint32_t>(a[1]+4*j);
             auto words=gpu_.swap_commands(fetch,memory_.load<uint32_t>(a[5]),
                 memory_.load<uint32_t>(a[6]),memory_.load<uint32_t>(a[7]),
                 memory_.load<uint32_t>(a[8]),memory_.load<uint32_t>(a[9]));
-            memory_.raw_write(a[0],words.size()*4,4);
+            memory_.check_write(a[0],words.size()*4,4);
             for(unsigned j=0;j<words.size();++j)memory_.store<uint32_t>(a[0]+4*j,words[j]);
             r.writes_r3=false;break;}
         case 0x1c3:gpu_.initialize(a[0],a[1]);r.writes_r3=false;break;
@@ -847,7 +869,7 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
         case 0xf5:case 0xfc:{
             auto p=objects_.thread_address(a[0]);
             if(!p){r.value=0xc0000008;break;}
-            if(a[1])memory_.raw_write(a[1],4,4);
+            if(a[1])memory_.check_write(a[1],4,4);
             uint32_t prior=0;
             // Write the guest suspend count before self-suspend can switch.
             if(id==0xfc&&p==cur.kthread){
@@ -910,7 +932,7 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
             memory_.store<uint32_t>(p+8,p+8);memory_.store<uint32_t>(p+12,p+8);
             memory_.store<uint32_t>(p+16,UINT32_MAX);r.writes_r3=id==0x12f;break;}
         case 0x125:case 0x141:case 0x130:{
-            uint32_t p=a[0];memory_.raw_write(p,28,4);
+            uint32_t p=a[0];memory_.check_write(p,28,4);
             uint32_t owner=memory_.load<uint32_t>(p+24),depth=memory_.load<uint32_t>(p+20);
             if(id==0x130){
                 if(owner!=cur.kthread||!depth)throw std::runtime_error("critical section not owned");
@@ -948,7 +970,7 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
             VirtualArena::Query q{};
             if(!a[1]||a[2]>2||!virtual_arena(a[0]).query(a[0],q)){r.value=invalid;break;}
             uint32_t protection=q.state==VirtualArena::PageState::read_write?4:q.state==VirtualArena::PageState::read_only?2:0;
-            memory_.raw_write(a[1],28,4);
+            memory_.check_write(a[1],28,4);
             uint32_t fields[]={q.base,q.allocation_base,q.allocation_protect,q.bytes,protection?commit:reserve,protection,0x20000};
             for(unsigned i=0;i<7;++i)memory_.store<uint32_t>(a[1]+i*4,fields[i]);
             break;}
@@ -981,7 +1003,7 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
                 }
                 if(n>limit)throw std::runtime_error("guest string too long");
             }
-            memory_.raw_write(a[0],8,4);
+            memory_.check_write(a[0],8,4);
             memory_.store<uint16_t>(a[0],uint16_t(n));
             memory_.store<uint16_t>(a[0]+2,uint16_t(a[1]?n+step:0));
             memory_.store<uint32_t>(a[0]+4,a[1]);r.writes_r3=false;break;}

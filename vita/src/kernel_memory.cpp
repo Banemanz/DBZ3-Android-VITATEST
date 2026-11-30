@@ -66,15 +66,18 @@ bool VirtualArena::commit(uint32_t addr,uint32_t bytes,bool writable) {
     auto& states=it->second.pages;
     size_t start=(addr-it->first)/page,limit=start+bytes/page;
     const auto target=writable?PageState::read_write:PageState::read_only;
-    // Do not change existing protection implicitly or re-zero committed data.
-    for(size_t i=start;i<limit;++i)if(states[i]!=PageState::reserved&&states[i]!=target)return false;
+    // Preserve committed bytes. Apply the requested access only after all
+    // required new backing is available, so an OOM cannot change old pages.
+    size_t missing=0;
+    for(size_t i=start;i<limit;++i)if(states[i]==PageState::reserved)missing+=page;
+    if(missing>memory_.budget_bytes()-memory_.committed_bytes())return false;
     struct Run {uint32_t start,bytes;};
     std::vector<Run> runs;
     try {
         for(size_t i=start;i<limit;){
             if(states[i]!=PageState::reserved){++i;continue;}
             size_t first=i;
-            while(i<limit&&states[i]==PageState::reserved)++i;
+            while(i<limit&&states[i]==PageState::reserved&&i-first<granularity/page)++i;
             runs.push_back({it->first+uint32_t(first*page),uint32_t((i-first)*page)});
         }
     } catch(const std::bad_alloc&){return false;}
@@ -86,6 +89,7 @@ bool VirtualArena::commit(uint32_t addr,uint32_t bytes,bool writable) {
             return false;
         }
     }
+    if(!memory_.protect(addr,bytes,writable))throw std::logic_error("guest arena commit protection failed");
     for(size_t i=start;i<limit;++i)states[i]=target;
     return true;
 }

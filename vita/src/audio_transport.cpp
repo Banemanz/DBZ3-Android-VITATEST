@@ -10,7 +10,7 @@
 
 namespace vita_recomp {
 AudioTransport::Frame AudioTransport::decode(const GuestMemory& m,uint32_t p){
-    m.raw_read(p,6*samples*4,4);
+    m.check_read(p,6*samples*4,4);
     auto sample=[&](unsigned channel,unsigned i){
         uint32_t bits=m.load<uint32_t>(p+(channel*samples+i)*4);
         float f;std::memcpy(&f,&bits,4);

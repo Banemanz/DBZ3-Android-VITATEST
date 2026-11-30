@@ -4,6 +4,7 @@
 #include "vita_recomp/arithmetic.hpp"
 #include "vita_recomp/kernel_memory.hpp"
 #include "vita_recomp/kernel_abi.hpp"
+#include "vita_recomp/host_services.hpp"
 
 #include <array>
 #include <cstdarg>
@@ -70,6 +71,27 @@ static void scheduler_return(PPCContext& ctx,uint8_t* base){
     KernelAbi::Result r;
     if(!e.kernel->invoke(0xfc,{0xfffffffe,p+32},r)||r.value)throw std::runtime_error("self-suspend failed");
     ctx.r3.u64=0x1234;
+}
+static void quantum_worker(PPCContext& ctx,uint8_t* base){
+    REX_STORE_U32(uint32_t(ctx.r3.u64),1);
+}
+static void dpc_worker_fixture(PPCContext& ctx,uint8_t* base){
+    auto& k=*Exec::from(base).kernel;
+    auto p=uint32_t(ctx.r4.u64);
+    REX_STORE_U32(p,uint32_t(ctx.r3.u64));
+    REX_STORE_U32(p+4,uint32_t(ctx.r5.u64));
+    REX_STORE_U32(p+8,uint32_t(ctx.r6.u64));
+    REX_STORE_U32(p+12,REX_LOAD_U8(k.thread().pcr+0x18));
+    KernelAbi::Result r;
+    if(!k.invoke(0x9d,{p+16,0,0},r))throw std::logic_error("DPC event signal failed");
+}
+static void audio_worker_fixture(PPCContext& ctx,uint8_t* base){
+    auto p=REX_LOAD_U32(uint32_t(ctx.r3.u64));
+    auto& k=*Exec::from(base).kernel;
+    REX_STORE_U32(p+8,REX_LOAD_U32(p+8)+1);
+    KernelAbi::Result r;
+    if(!k.invoke(0x1f5,{REX_LOAD_U32(p),REX_LOAD_U32(p+4)},r)||r.value)
+        throw std::runtime_error("audio fixture submission");
 }
 static void scheduler_apc(PPCContext& ctx,uint8_t* base){
     auto p=uint32_t(ctx.r3.u64);
@@ -241,6 +263,83 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
             t.expect("alertable delay without APC reports success",k.dispatch(0x5a,waiting)&&waiting.r3.u64==0);
             auto start=GuestScheduler::Clock::now();mem.store<uint64_t>(scratch+40,uint64_t(-20000ll));
             t.expect("cooperative delay respects deadline",call(0x5a,{0,0,scratch+40})==0&&GuestScheduler::Clock::now()-start>=std::chrono::milliseconds(2));
+            // A pure compiled-code loop with function entries, no waiting import.
+            const Exec::Mapping newer[]={{0x82001000,quantum_worker},{0x82002000,dpc_worker_fixture},{0x82003000,audio_worker_fixture}};
+            t.expect("replace independent callback mappings",sched->install(newer,3));
+            call(0xd,{scratch,0,0,0,0x82001000,scratch+100,0});
+            auto quantum_handle=mem.load<uint32_t>(scratch);
+            {
+                auto hold=rex::thread::global_critical_region::AcquireDirect();
+                for(unsigned i=0;i<Exec::quantum*2;++i)sched->checkpoint();
+                t.expect("generated scheduling suppressed under global lock",mem.load<uint32_t>(scratch+100)==0);
+            }
+            call(0x85,{});
+            for(unsigned i=0;i<Exec::quantum*2;++i)sched->checkpoint();
+            t.expect("generated scheduling suppressed at raised IRQL",mem.load<uint32_t>(scratch+100)==0);
+            call(0xb3,{0});
+            for(unsigned i=0;i<Exec::quantum;++i)sched->checkpoint();
+            t.expect("function entry quantum schedules guest worker",mem.load<uint32_t>(scratch+100)==1);
+            call(0xcf,{quantum_handle});
+
+            const uint32_t timer=scratch+128,dpc=scratch+192,dpc_result=scratch+256,event_ptr=dpc_result+16;
+            auto set_timer=[&](uint16_t ordinal,uint32_t ptr,uint64_t due,uint32_t period_or_dpc,uint32_t dpc_ptr=0){
+                PPCContext tc{};k.bind(tc);tc.r3.u64=ptr;tc.r4.u64=due;
+                tc.r5.u64=period_or_dpc;tc.r6.u64=dpc_ptr;
+                if(!k.dispatch(ordinal,tc))throw std::logic_error("timer dispatch");
+                return uint32_t(tc.r3.u64);
+            };
+            call(0x75,{timer,1,1});
+            t.expect("synchronization timer guest layout",mem.load<uint8_t>(timer)==9&&mem.load<uint8_t>(timer+2)==1&&mem.load<uint32_t>(timer+8)==timer+8);
+            t.expect("PPC64 negative due time not truncated",set_timer(0xa6,timer,uint64_t(-20000ll),0)==0&&mem.load<uint64_t>(timer+16)==uint64_t(-20000ll));
+            start=GuestScheduler::Clock::now();
+            t.expect("timer wakes only blocked guest",call(0xb0,{timer,0,0,0,0})==0&&mem.load<uint8_t>(timer+3)==0&&mem.load<uint32_t>(timer+4)==0&&
+                GuestScheduler::Clock::now()-start>=std::chrono::microseconds(1000));
+            call(0x75,{timer,0,1});
+            t.expect("absolute elapsed notification timer",set_timer(0xa6,timer,0,0)==0&&call(0xb0,{timer,0,0,0,0})==0&&mem.load<uint32_t>(timer+4)==1);
+            t.expect("rearm clears prior timer signal",set_timer(0xa6,timer,uint64_t(-10000000ll),0)==0&&mem.load<uint32_t>(timer+4)==0);
+            t.expect("set existing timer returns prior inserted state",set_timer(0xa6,timer,uint64_t(-10000000ll),0)==1);
+            t.expect("cancel active timer and reject duplicate cancel",call(0x54,{timer})==1&&call(0x54,{timer})==0&&mem.load<uint8_t>(timer+3)==0);
+            call(0x75,{timer,1,1});
+            set_timer(0xa7,timer,uint64_t(-20000ll),2);
+            t.expect("periodic timer delivers repeated synchronization signals",call(0xb0,{timer,0,0,0,0})==0&&call(0xb0,{timer,0,0,0,0})==0&&mem.load<uint8_t>(timer+3)==1);
+            call(0x54,{timer});
+
+            call(0x70,{event_ptr,1,0});
+            call(0x6f,{dpc,0x82002000,dpc_result});
+            t.expect("DPC initialized in guest memory",mem.load<uint16_t>(dpc)==19&&mem.load<uint32_t>(dpc+12)==0x82002000&&mem.load<uint32_t>(dpc+16)==dpc_result);
+            t.expect("DPC duplicate and removal semantics",call(0x7b,{dpc,11,22})==1&&call(0x7b,{dpc,33,44})==0&&call(0x8e,{dpc})==1&&call(0x8e,{dpc})==0);
+            t.expect("DPC callback wakes event at dispatch IRQL",call(0x7b,{dpc,33,44})==1&&call(0xb0,{event_ptr,0,0,0,0})==0&&
+                mem.load<uint32_t>(dpc_result)==dpc&&mem.load<uint32_t>(dpc_result+4)==33&&mem.load<uint32_t>(dpc_result+8)==44&&mem.load<uint32_t>(dpc_result+12)==2);
+            t.expect("timer DPC wakes a different dispatcher object",set_timer(0xa6,timer,uint64_t(-20000ll),dpc)==0&&
+                call(0xb0,{event_ptr,0,0,0,0})==0&&mem.load<uint32_t>(dpc_result+4)==0&&mem.load<uint32_t>(dpc_result+8)==0);
+
+            // Audio fixture: independent PCM planes and callback descriptor.
+            const uint32_t samples=scratch+0x10000,ad=scratch+320,client=scratch+352;
+            t.expect("audio guest buffer mapped",mem.commit(samples,2*p));
+            mem.store<uint32_t>(samples,0x3f800000); // front left = 1
+            mem.store<uint32_t>(samples+256*4,0xbf800000); // front right = -1
+            mem.store<uint32_t>(samples+4,0x7fc00000); // NaN
+            mem.store<uint32_t>(samples+3*256*4+4,0x3f800000); // LFE ignored
+            mem.store<uint32_t>(samples+2*256*4+8,0x3f800000); // center
+            auto decoded=AudioTransport::decode(mem,samples);
+            t.expect("BE planar audio stereo fold and nonfinite guard",decoded[0]>19000&&decoded[0]<19300&&decoded[1]==-decoded[0]&&
+                decoded[2]==0&&decoded[3]==0&&decoded[4]>13500&&decoded[4]==decoded[5]);
+            t.expect("speaker configuration and unity category gain",call(0x1ff,{ad+8})==0&&mem.load<uint32_t>(ad+8)==0x00010001&&
+                call(0x1f8,{0,ad+12})==0&&mem.load<uint32_t>(ad+12)==0x3f800000);
+            t.expect("manual audio test sink enabled",k.audio().enable_manual_output());
+            mem.store<uint32_t>(ad,0x82003000);mem.store<uint32_t>(ad+4,client);
+            mem.store<uint32_t>(client+4,samples);
+            t.expect("audio register creates callback guest worker",call(0x1f3,{ad,client})==0);
+            auto audio_handle=mem.load<uint32_t>(client);
+            for(unsigned i=0;i<AudioTransport::queue_limit+3;++i)k.scheduler().yield();
+            t.expect("audio callback fills bounded queue using wrapped context",
+                (audio_handle&0xffff0000)==0x41550000&&k.audio().queued(audio_handle)==AudioTransport::queue_limit&&
+                mem.load<uint32_t>(client+8)==AudioTransport::queue_limit);
+            t.expect("full queue returns backpressure without dropping",call(0x1f5,{audio_handle,samples})==0x800700aa&&k.audio().queued(audio_handle)==AudioTransport::queue_limit);
+            auto output=k.audio().mix();
+            t.expect("audio mixer outputs actual submitted PCM",output==decoded&&k.audio().queued(audio_handle)==AudioTransport::queue_limit-1);
+            t.expect("audio unregister rejects stale handle",call(0x1f4,{audio_handle})==0&&call(0x1f5,{audio_handle,samples})==0x80070057);
+            t.expect("audio queue cleared on unregister",k.audio().mix()==AudioTransport::Frame{});
         }
         // Reservation and per-thread TLS semantics needed by actual imports.
         auto vm_mem=std::make_unique<GuestMemory>(4*p);

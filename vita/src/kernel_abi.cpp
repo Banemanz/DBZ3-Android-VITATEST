@@ -1,4 +1,5 @@
 #include "vita_recomp/kernel_abi.hpp"
+#include "vita_recomp/host_services.hpp"
 #include <chrono>
 #include <algorithm>
 #include <limits>
@@ -63,6 +64,7 @@ KernelAbi::Thread KernelAbi::bootstrap(const XexLayout& l,uint32_t stack_base,ui
         thread_layout_.tls_raw_address=l.tls_raw_address;thread_layout_.tls_raw_size=l.tls_raw_size;
         thread_layout_.tls_data_size=l.tls_data_size;
         objects_.set_bootstrap_thread(t.kthread);scheduler_.bootstrap(t.kthread);objects_.scheduler(scheduler_);
+        scheduler_.set_pump([this]{return deferred_.pump();});
         objects_.apc_provider([this](uint32_t p){return apc_pending(p);},
             [this](uint32_t routine){
                 auto i=apcs_.find(scheduler_.current());
@@ -126,6 +128,12 @@ uint32_t KernelAbi::create_thread(const KernelArgs& a){
     if(!lookup_||!run_)return 0xc00000bb;
     // Implement suspended/user threads; decline system/unknown flags.
     if(!a[4]||(a[6]&~1u)||!lookup_(a[3]?a[3]:a[4])||!lookup_(a[4]))return invalid;
+    return create_worker(a,[this,a]{
+        auto value=run_(a[3]?a[3]:a[4],{a[3]?a[4]:a[5],a[3]?a[5]:0,0,0});
+        return a[3]?0u:value;
+    });
+}
+uint32_t KernelAbi::create_worker(const KernelArgs& a,std::function<uint32_t()> job){
     if(a[0])memory_.raw_write(a[0],4,4);
     if(a[2])memory_.raw_write(a[2],4,4);
     reap_threads();
@@ -148,9 +156,9 @@ uint32_t KernelAbi::create_thread(const KernelArgs& a){
         if(h){
             memory_.store<uint32_t>(t.kthread+0x16c,a[6]);
             memory_.store<uint8_t>(t.kthread+0xbc,uint8_t(a[6]&1));
-            if(scheduler_.create(t.kthread,a[6]&1,[this,p=t.kthread,a]{
+            if(scheduler_.create(t.kthread,a[6]&1,[this,p=t.kthread,job=std::move(job)]{
                 uint32_t exit=0;
-                try{exit=run_(a[3]?a[3]:a[4],a[3]?a[4]:a[5],a[3]?a[5]:0,a[3]!=0);}
+                try{exit=job();}
                 catch(const ThreadExit& e){exit=e.code;}
                 finish_thread(p,exit);
             })){
@@ -164,6 +172,62 @@ uint32_t KernelAbi::create_thread(const KernelArgs& a){
     }catch(...){if(h)objects_.discard_thread(t.kthread,h);workers_.erase(t.kthread);rollback();throw;}
     if(h)objects_.discard_thread(t.kthread,h);
     workers_.erase(t.kthread);rollback();return no_memory;
+}
+
+void KernelAbi::ensure_dpc_worker(uint32_t routine){
+    if(!lookup_||!run_||!lookup_(routine))throw std::runtime_error("unregistered DPC routine");
+    if(dpc_worker_)return;
+    auto status=create_worker({0,0,0,0,routine,0,0},[this]{
+        for(;;){
+            auto status=scheduler_.wait([this]()->std::optional<uint32_t>{
+                return deferred_.pending()?std::optional<uint32_t>(0):std::nullopt;
+            },{});
+            if(status){dpc_worker_=false;return status;}
+            auto d=deferred_.pop();auto irql=thread().pcr+0x18;
+            memory_.store<uint8_t>(irql,2);
+            try{run_(d.routine,{d.address,d.context,d.arg1,d.arg2});}
+            catch(...){memory_.store<uint8_t>(irql,0);dpc_worker_=false;throw;}
+            memory_.store<uint8_t>(irql,0);
+            scheduler_.yield();
+        }
+    });
+    if(status)throw std::runtime_error("cannot create DPC worker");
+    dpc_worker_=true;
+}
+
+uint32_t KernelAbi::register_audio(uint32_t desc,uint32_t out){
+    constexpr uint32_t invalid_arg=0x80070057,fail=0x80004005,oom=0x8007000e;
+    if(!desc||!out||!lookup_||!run_)return invalid_arg;
+    memory_.raw_read(desc,8,4);memory_.raw_write(out,4,4);
+    auto routine=memory_.load<uint32_t>(desc),arg=memory_.load<uint32_t>(desc+4);
+    if(!routine||!lookup_(routine))return invalid_arg;
+    if(!audio_.start())return fail;
+    auto h=audio_.add_client();if(!h)return oom;
+    uint32_t wrapper=0;
+    try{
+        wrapper=pool_.allocate(4,0x41756430,true);
+        if(wrapper){
+            memory_.store<uint32_t>(wrapper,arg);
+            auto status=create_worker({0,0,0,0,routine,0,0},[this,h,routine,wrapper]{
+                // Fill on demand; the device thread consumes only host copies.
+                while(audio_.registered(h)&&audio_.healthy()){
+                    if(audio_.ready(h)){
+                        auto before=audio_.queued(h);
+                        run_(routine,{wrapper,0,0,0});
+                        if(!audio_.registered(h))break;
+                        if(audio_.queued(h)>before){scheduler_.yield();continue;}
+                    }
+                    // A finite poll also allows the scheduler to wake if all
+                    // other guest threads are blocked and native output drains.
+                    scheduler_.wait([]()->std::optional<uint32_t>{return {};},
+                        GuestScheduler::after_ticks(53330),0);
+                }
+                audio_.remove_client(h);pool_.release(wrapper);return 0u;
+            });
+            if(!status){memory_.store<uint32_t>(out,h);return 0;}
+        }
+    }catch(...){audio_.remove_client(h);if(wrapper)pool_.release(wrapper);throw;}
+    audio_.remove_client(h);if(wrapper)pool_.release(wrapper);return oom;
 }
 
 uint32_t KernelAbi::allocate(uint32_t bp,uint32_t sp,uint32_t flags,uint32_t protect,uint32_t debug){
@@ -212,6 +276,10 @@ uint32_t KernelAbi::free(uint32_t bp,uint32_t sp,uint32_t flags,uint32_t debug){
     }
     memory_.store<uint32_t>(bp,base);memory_.store<uint32_t>(sp,size);return 0;
 }
+void KernelAbi::checkpoint(){
+    if(scheduler_.current()&&!guest_global_lock_held()&&memory_.load<uint8_t>(thread().pcr+0x18)<2)
+        scheduler_.yield();
+}
 bool KernelAbi::supports(uint16_t id) noexcept {
     switch(id){
 #define VITA_KERNEL_IMPORT(ordinal,name) case ordinal: return true;
@@ -246,7 +314,7 @@ bool KernelAbi::invoke_xam(uint16_t id,const KernelArgs& a,KernelObjects::Result
     }
     return true;
 }
-bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r){
+bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<uint64_t> wide_r4){
     if(!supports(id))return false;
     const auto& cur=thread();
     if(!cur.pcr)throw std::logic_error("kernel ABI requires initialized guest thread");
@@ -254,10 +322,10 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r){
     const auto irql=cur.pcr+0x18;
     // Blocking while holding a raised-IRQL spinlock would deadlock the
     // cooperative executor; decline invalid waits instead of switching.
-    if(memory_.load<uint8_t>(irql)>=2){
+    if(memory_.load<uint8_t>(irql)>=2||guest_global_lock_held()){
         switch(id){
         case 0x5a:case 0xaf:case 0xb0:case 0xfd:case 0xfe:case 0xfc:case 0x101:case 0x125:
-            throw std::runtime_error("blocking import at raised guest IRQL");
+            throw std::runtime_error("blocking import in guest critical region");
         default:break;
         }
     }
@@ -291,8 +359,38 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r){
         case 0xb3:
             if(a[0]>memory_.load<uint8_t>(irql))throw std::runtime_error("invalid IRQL lower");
             memory_.store<uint8_t>(irql,uint8_t(a[0]));r.writes_r3=false;break;
+        case 0x54:r.value=deferred_.cancel_timer(a[0]);break;
+        case 0x6f:
+            if(!lookup_||!lookup_(a[1]))throw std::runtime_error("unregistered DPC routine");
+            deferred_.init_dpc(a[0],a[1],a[2]);r.writes_r3=false;break;
+        case 0x75:deferred_.init_timer(a[0],a[1],a[2]);r.writes_r3=false;break;
+        case 0x7b:
+            ensure_dpc_worker(deferred_.routine(a[0]));
+            r.value=deferred_.insert_dpc(a[0],a[1],a[2]);break;
+        case 0x8e:r.value=deferred_.remove_dpc(a[0]);break;
+        case 0xa6:case 0xa7:{
+            if(!wide_r4)throw std::runtime_error("timer import requires 64-bit due time");
+            const auto dpc=id==0xa6?a[2]:a[3];
+            if(dpc)ensure_dpc_worker(deferred_.routine(dpc));
+            r.value=deferred_.set_timer(a[0],*wide_r4,id==0xa6?0:a[2],dpc,filetime());break;}
         case 0x52:case 0x53:
             throw std::runtime_error("guest bugcheck code "+std::to_string(a[0]));
+        case 0x1f3:r.value=register_audio(a[0],a[1]);break;
+        case 0x1f4:r.value=audio_.remove_client(a[0])?0:0x80070057;break;
+        case 0x1f5:
+            if(!a[1]){r.value=0x80070057;break;}
+            switch(audio_.submit(a[0],memory_,a[1])){
+                case AudioTransport::Submit::ok:r.value=0;break;
+                case AudioTransport::Submit::invalid:r.value=0x80070057;break;
+                case AudioTransport::Submit::full:r.value=0x800700aa;break;
+                case AudioTransport::Submit::unavailable:r.value=0x80004005;break;
+            }break;
+        case 0x1f8:
+            if(!a[1]){r.value=0x80070057;break;}
+            memory_.store<uint32_t>(a[1],0x3f800000);break; // unity output gain
+        case 0x1ff:
+            if(!a[0]){r.value=0x80070057;break;}
+            memory_.store<uint32_t>(a[0],0x00010001);break; // stereo
         case 0x1c9:r.value=1;break; // 960x544 widescreen, no 1024/1920 modes
         case 0xe3:{
             auto p=objects_.thread_address(a[0]);

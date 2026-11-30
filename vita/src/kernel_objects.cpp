@@ -160,8 +160,8 @@ KernelObjects::Ptr KernelObjects::native(uint32_t p){
         if(p>=0x6e000000&&p<0x6f000000)return {};
     }
     uint8_t type=memory_.load<uint8_t>(p);
-    if(type!=0&&type!=1&&type!=5)return {};
-    auto o=std::make_shared<Object>(type==5?Kind::semaphore:Kind::event);
+    if(type!=0&&type!=1&&type!=5&&type!=8&&type!=9)return {};
+    auto o=std::make_shared<Object>(type==5?Kind::semaphore:type>=8?Kind::timer:Kind::event);
     o->guest=p;o->limit=type==5?memory_.load<uint32_t>(p+16):1;
     return o;
 }
@@ -170,7 +170,7 @@ uint32_t KernelObjects::state(const Object& o)const{
     return memory_.load<uint32_t>(o.guest+4);
 }
 void KernelObjects::signal(Object& o,uint32_t s){
-    if(o.kind!=Kind::event&&o.kind!=Kind::semaphore)throw std::logic_error("invalid dispatcher object");
+    if(o.kind!=Kind::event&&o.kind!=Kind::semaphore&&o.kind!=Kind::timer)throw std::logic_error("invalid dispatcher object");
     memory_.store<uint32_t>(o.guest+4,s);
 }
 std::string KernelObjects::object_name(uint32_t attrs,bool path) const {
@@ -206,7 +206,8 @@ uint32_t KernelObjects::wait(const std::vector<Ptr>& objects,bool any,uint32_t t
     }
     auto consume=[&](Object& o){
         if(o.kind==Kind::semaphore)signal(o,state(o)-1);
-        else if(o.kind==Kind::event&&memory_.load<uint8_t>(o.guest)==1)signal(o,0);
+        else if((o.kind==Kind::event&&memory_.load<uint8_t>(o.guest)==1)||
+                (o.kind==Kind::timer&&memory_.load<uint8_t>(o.guest)==9))signal(o,0);
     };
     auto ready=[&]()->std::optional<uint32_t>{
         if(alertable&&apc_pending_(waiter))return 0xc0;

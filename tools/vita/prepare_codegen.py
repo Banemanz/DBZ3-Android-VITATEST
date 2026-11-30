@@ -88,7 +88,7 @@ def adapt_pch(text, name):
     replacement = '''// Vita memory and dispatch bridge (local generated overlay)
 #include "vita_recomp/codegen_adapter.hpp"
 #undef REX_FUNC_PROLOGUE
-#define REX_FUNC_PROLOGUE() ((void)0)
+#define REX_FUNC_PROLOGUE() (VITA_REX_EXEC(base).checkpoint())
 #define REX_MEMORY_SIZE 0x100000000ull
 
 '''

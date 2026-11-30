@@ -5,6 +5,8 @@
 #include "platform_abi.hpp"
 #include "kernel_module.hpp"
 #include "kernel_rtl.hpp"
+#include "kernel_deferred.hpp"
+#include "audio_transport.hpp"
 #include "xex_layout.hpp"
 #include <array>
 #include <deque>
@@ -16,7 +18,7 @@ namespace vita_recomp {
 class KernelAbi {
 public:
     struct Thread { GuestStack stack{}; uint32_t pcr=0,kthread=0,tls=0,dynamic_tls=0,slots=0,state_size=0,id=0; };
-    explicit KernelAbi(GuestMemory& memory):memory_(memory),arena_(memory,0x10000000,0x60000000),physical_(memory),objects_(memory),pool_(memory),platform_(memory),module_(memory),rtl_(memory,pool_){}
+    explicit KernelAbi(GuestMemory& memory):memory_(memory),arena_(memory,0x10000000,0x60000000),physical_(memory),objects_(memory),pool_(memory),platform_(memory),module_(memory),rtl_(memory,pool_),deferred_(memory){}
     ~KernelAbi(){scheduler_.stop();}
     Thread bootstrap(const XexLayout& layout,uint32_t stack_base=0x70000000,
                      uint32_t state_base=0x6f000000);
@@ -28,9 +30,11 @@ public:
     KernelObjects& objects() noexcept { return objects_; }
     const Thread& thread() const;
     GuestScheduler& scheduler(){return scheduler_;}
+    AudioTransport& audio(){return audio_;}
+    void checkpoint();
     // Explicit adapter for any independent generated-code execution.
     void thread_runner(std::function<bool(uint32_t)> lookup,
-                       std::function<uint32_t(uint32_t,uint32_t,uint32_t,uint32_t)> run){
+                       std::function<uint32_t(uint32_t,const std::array<uint32_t,4>&)> run){
         lookup_=std::move(lookup);run_=std::move(run);
     }
     template<class C> void bind(C& ctx) const {
@@ -41,21 +45,22 @@ public:
     template<class C> void attach(Execution<C>& execution) {
         if(&execution.memory!=&memory_)throw std::logic_error("kernel attached to wrong memory");
         execution.kernel=this;
+        execution.set_checkpoint([](KernelAbi& k){k.checkpoint();});
         apc_call_=[&execution](uint32_t routine,void* context){
             execution.call(routine,*static_cast<C*>(context));
         };
         thread_runner([&execution](uint32_t address){return execution.lookup(address)!=nullptr;},
-            [this,&execution](uint32_t address,uint32_t a,uint32_t b,uint32_t via_startup){
-                C ctx{};bind(ctx);ctx.r3.u64=a;ctx.r4.u64=b;
+            [this,&execution](uint32_t address,const std::array<uint32_t,4>& a){
+                C ctx{};bind(ctx);ctx.r3.u64=a[0];ctx.r4.u64=a[1];ctx.r5.u64=a[2];ctx.r6.u64=a[3];
                 execution.call(address,ctx);
-                return via_startup?0u:uint32_t(ctx.r3.u64);
+                return uint32_t(ctx.r3.u64);
             });
     }
     // Explicitly supported Xbox kernel ordinals; unsupported calls return
     // false WITHOUT mutating inputs or fabricating a success status.
     static bool supports(uint16_t ordinal) noexcept;
     struct Result { uint32_t value=0; bool writes_r3=true; };
-    bool invoke(uint16_t ordinal,const KernelArgs& args,Result& result);
+    bool invoke(uint16_t ordinal,const KernelArgs& args,Result& result,std::optional<uint64_t> wide_r4={});
     bool invoke_xam(uint16_t,const KernelArgs&,KernelObjects::Result&);
     template<class C> bool dispatch_xam(uint16_t ordinal,C& c) {
         KernelObjects::Result r;
@@ -74,7 +79,7 @@ public:
             if(slot+4>GuestMemory::address_limit)throw Fault(FaultCode::range,uint32_t(slot),4);
             args[8]=memory_.load<uint32_t>(uint32_t(slot));
         }
-        if(!invoke(ordinal,args,r))return false;
+        if(!invoke(ordinal,args,r,c.r4.u64))return false;
         if(r.value==0xc0&&(ordinal==0x5a||ordinal==0xb0||ordinal==0xaf||ordinal==0xfd||ordinal==0xfe)){
             auto apc=take_apc();
             if(!apc_call_)throw std::runtime_error("no guest APC dispatcher");
@@ -99,13 +104,16 @@ private:
     PlatformAbi platform_;
     KernelModule module_;
     KernelRtl rtl_;
+    KernelDeferred deferred_;
+    AudioTransport audio_;
+    bool dpc_worker_=false;
     Thread thread_{};
     GuestScheduler scheduler_;
     XexLayout thread_layout_{};
     std::map<uint32_t,Thread> workers_;
     uint32_t next_thread_id_=2;
     std::function<bool(uint32_t)> lookup_;
-    std::function<uint32_t(uint32_t,uint32_t,uint32_t,uint32_t)> run_;
+    std::function<uint32_t(uint32_t,const std::array<uint32_t,4>&)> run_;
     struct ThreadExit{uint32_t code;};
     struct Apc {uint32_t routine,context,arg1,arg2;};
     std::map<uint32_t,std::deque<Apc>> apcs_;
@@ -117,6 +125,9 @@ private:
     Thread make_thread(const XexLayout&,uint32_t,uint32_t,uint32_t);
     void reap_threads();
     uint32_t create_thread(const KernelArgs&);
+    uint32_t create_worker(const KernelArgs&,std::function<uint32_t()>);
+    void ensure_dpc_worker(uint32_t routine);
+    uint32_t register_audio(uint32_t descriptor,uint32_t handle_out);
     void finish_thread(uint32_t,uint32_t);
     void clear_tls_slot(uint32_t);
 

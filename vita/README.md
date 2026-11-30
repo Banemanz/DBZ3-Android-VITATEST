@@ -4,7 +4,7 @@ This target is independent of the Android build. It is an early native media ins
 recompilation on a 32-bit ARMv7 host, not a playable game. The VPK
 contains no game binary, generated game code, game-derived shaders or assets.
 
-## Status (M1–M6)
+## Status (M1–M7)
 
 - Sparse 32-bit guest address space with a 4 KiB-page two-level table; handles
   endian scalar loads/stores, unaligned accesses, non-contiguous page crossings
@@ -80,13 +80,13 @@ contains no game binary, generated game code, game-derived shaders or assets.
   section contention work. At most 56 worker address slots (4 MiB each,
   committed only for actual stack/state); completed workers release their
   stack and are reaped after the last reference. No arbitrary preemption,
-  no guarantee that a CPU-only busy loop yields, no system-process thread
+  no guarantee that a call-free CPU busy loop yields, no system-process thread
   emulation or real priority/affinity scheduling.
 - User APCs queue by guest thread and run at alertable wait/delay returns
   through a copied register context and bounded nested guest stack frame.
   Synchronous read/write/scatter/gather complete before queuing the guest
-  callback. No kernel APC rundown, DPC execution, asynchronous disk worker
-  or arbitrary exception unwinding. Raised-IRQL spinlocks track the guest
+  callback. No kernel APC rundown, asynchronous disk worker or arbitrary
+  exception unwinding. Raised-IRQL spinlocks track the guest
   PCR owner; blocking while raised is rejected.
 - Read-only catalog directory cursors support case-insensitive wildcards,
   actual sizes and volume information. Explicit separate save mount accepts
@@ -98,6 +98,26 @@ contains no game binary, generated game code, game-derived shaders or assets.
 - XAM pool allocation/free, original module execution ID and imported ABI
   version, English default language, and opt-in local offline profile
   serialization (signed out by default; no Xbox Live authentication).
+- M7 adds generated function-entry scheduling points (256-entry quantum),
+  disabled when the native guest global lock is held or guest IRQL is at
+  dispatch level or above. One guest CPU still owns the execution token.
+  No asynchronous preemption or instrumentation of call-free loops.
+- Pointer-based notification/synchronization timers with full PPC64 due-time
+  register, relative and absolute 100 ns deadlines, cancel/rearm, periodic
+  ticks and auto-reset synchronization waits. A scheduler pump wakes
+  waiting tasks without a runnable guest. DPC initialization/queue/removal,
+  duplicate suppression and four-argument callbacks on a dedicated guest
+  worker at IRQL 2. Timer DPC system arguments are currently zero; no
+  native handle-based timer APIs or guest dispatcher-list emulation.
+- Native XAudio render-driver register/submit/unregister transport,
+  speaker config and unity category volume. Guest callback receives a
+  pool-owned 4-byte argument wrapper; native output only consumes copied
+  256-sample 48 kHz PCM frames. Six BE float planes (FL FR FC LFE BL BR)
+  downmix to stereo S16 with -3 dB center/surround, LFE omitted, headroom
+  and finite/clipping guards. Up to 8 concurrent clients, 8 frames queued
+  per client, actual backpressure and stale-handle rejection. Vita output
+  uses SceAudioOut, with a paced native thread; Linux fixture opts into
+  a deterministic manual sink. No XMA decode or complete XAudio mixer stack.
 - Synthetic host tests and cross-compiled, independently installable VPK.
   Interim builds are not game builds and have no game-derived AOT code.
 
@@ -267,9 +287,10 @@ also identifies 12 guest variable imports requiring memory patching.
   `raw_read/write` pointers become invalid when their final backing is freed.
 - KernelAbi serializes guest execution across native worker call stacks.
   Cooperative waits, user APC delivery, bounded save writes, XAM input and
-  GXM native drawing are implemented. No preemptive busy-loop scheduling,
-  kernel APC/DPC rundown, exception unwind, dynamic XEX modules, content
-  container mapping, complete audio or Xbox graphics API translation.
+  GXM native drawing are implemented. M7 adds bounded function-entry
+  scheduling, timer/DPC delivery and PCM transport. No preemptive busy-loop
+  scheduling, kernel APC rundown, exception unwind, dynamic XEX modules,
+  content container mapping, XMA decode or Xbox graphics API translation.
   File metadata timestamps are unspecified; unopened/unauthorized paths
   return errors. The exported kernel version is the required import ABI
   version, not a claim of full kernel completeness.
@@ -295,16 +316,15 @@ also identifies 12 guest variable imports requiring memory patching.
   cases and the full instruction corpus need device validation.
 - Native GXM renders the small validated packet format only. No Xenos GPU
   emulation, Direct3D API state/resource translation, title shader execution,
-  audio translation, or fake success stubs. Current GXM texture row alignment
+  title XAudio/XMA translation, or fake success stubs. Current GXM texture row alignment
   is 8 pixels; only RGBA8, U16 indices and clip-space geometry are supported.
 
 ## Next milestones
 
-1. Expand the cooperative scheduler with safe generated-code scheduling
-   points, kernel APC/DPC lifecycle, exception/unwind, runtime module/heap
-   lifetimes, and more complete content/save APIs. Map content devices and
-   directories to private storage, never the original disc. Add a native
-   audio transport and its XAudio/XMA service translation.
+1. Expand kernel APC lifecycle, exception/unwind, runtime module/heap
+   lifetimes, and content/save APIs. Map content devices and directories to
+   private storage, never the original disc. Implement XMA context and codec
+   services above the native audio transport; verify actual Vita3K output.
 2. Remaining imported APIs and three unresolved variable exports. No
    guessed pointers or bypasses: complete graphics/clock/cert monitor
    contracts only where their actual semantics are known.
@@ -315,7 +335,7 @@ also identifies 12 guest variable imports requiring memory patching.
    output is distributed.
 4. 960×544 / 60 Hz presentation target; simulation cadence independent
    of frame rate. Optimize after Vita3K/physical device validation.
-   Add audio, texture caching, effects with measured budgets.
+   Validate audio, texture caching, effects with measured budgets.
 
 For reference, the fork's Renut hook census identifies 27 mapped hooks out of
 29 in the source reference, and 108 unique shader containers for B3 (34 VS,

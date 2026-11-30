@@ -228,3 +228,65 @@ commands, exact toolchain/SDK pins, limitations and milestones.
 - VitaSDK ELF32 ARM hard-float build and VPK archive integrity passed.
   Native pthread scheduling, GXM display and save I/O still require
   actual Vita3K/device execution; no gameplay validation or title AOT.
+
+## M7 — generated scheduling, dispatcher timers/DPCs and audio transport
+
+- M6 remains the last visual bring-up baseline. The user asked to continue
+  functional work and hold interim VPKs; no title AOT linked or packaged.
+- Generated PCH REX_FUNC_PROLOGUE now invokes Execution::checkpoint using
+  a 256-function-entry quantum. KernelAbi attaches the callback; scheduler
+  yields the guest token only outside raised IRQL and the native recursive
+  global lock. The lock tracks per-host-thread nesting; blocking imports
+  inside the lock are rejected, not silently allowed to deadlock.
+  Call-free loops and asynchronous interrupts are still unhandled.
+- KernelDeferred owns up to 256 pending pointer-based KTIMERs and up to
+  128 queued XDPCs. Full 64-bit r4 due-time marshaling, relative/absolute
+  FILETIME scheduling, periodic missed-tick coalescing, timer cancel/rearm,
+  notification vs auto-reset synchronization state, duplicate DPC detection
+  and cancellation. GuestScheduler pumps deadlines even when no guest
+  thread is runnable; the pump only touches guest RAM with the serialized
+  token and never executes guest routines. DPC worker has independent
+  PCR/TLS/stack, invokes four-argument callbacks at IRQL 2, then yields.
+  The timer-induced DPC system arguments are zero, no in-memory global
+  dispatcher queue or kernel APC rundown; do not assume full timer ABI.
+- AudioTransport has 8 clients, 8 queued frames per client and monotonically
+  assigned 0x4155xxxx handles. Register callback descriptor is two guest
+  BE words: function and context. Independent guest worker invokes the
+  function with a pool-owned pointer to the wrapped context. It uses
+  finite polling when the device needs more frames. Submit reads 6 x 256
+  BE F32 samples, FL/FR/FC/LFE/BL/BR, folds center/surround at -3 dB,
+  drops LFE, clamps and quantizes stereo S16, copies into a bounded queue.
+  Native Vita SceAudioOut 48 kHz stereo thread mixes host-owned frames
+  and uses a minimum frame cadence on faster emulator devices. Explicit
+  backpressure, bad handles and failed port errors; no fake success.
+  Unregister removes queued frames and retires callback storage when the
+  worker exits. Host and native synthetic fixtures use manual output to
+  verify samples without requiring an actual audio device. No XMA decode,
+  full XAudio engine, actual emulator audio, or title runtime validation.
+- Modified build scripts compile/link both new components; native build
+  links SceAudio_stub. Existing owned-image gate, GXM status/display path
+  and separate save mount remain unchanged.
+- Next: dynamic module/procedure lookup and guest exception/unwind;
+  kernel APC lifecycle, content/device APIs, XMA context and decode;
+  remaining graphics initialization/imports, D3D-style resource/state
+  translation, programmable shaders and Xenos texture mapping.
+  Maintain same private PR, do not upload title-derived objects or data,
+  or claim actual gameplay readiness.
+
+### M7 verification
+- Linux actual SDK PPCContext/PCH: 165/165 runtime checks, 83/83
+  loader/render/save, 7/7 overlay tests. ASan/UBSan synthetic: 160/160
+  runtime, 83/83 loader/render/save, 7/7 overlay; leak detection disabled
+  locally. No sanitizer errors observed.
+- Owned-image metadata and memory validation: 101/180 actual function
+  imports covered (7 newly covered: two DPC and five render-driver/audio
+  services), 9/12 variable imports mapped. XEX image/backing unchanged
+  (7,143,424 / 7,430,144 bytes); code read-only check passed.
+- VitaSDK ELF32 ARM EABI5 hard-float executable built successfully.
+  Defined native import wrappers intersect exactly 101 audited names.
+  VPK archive integrity passed; no title AOT/content included. Retain
+  build in ignored local output; no intermediate package sent to user.
+- Emulator/device execution of these services and actual title boot have
+  not been verified. The native audio output port is not exercised by
+  the Linux/manual-sink test. Do not conflate import coverage with
+  gameplay progress.

@@ -35,7 +35,7 @@ GuestScheduler::Deadline GuestScheduler::after_ticks(uint64_t ticks){
 bool GuestScheduler::choose(Lock& lock,uint32_t from){
     for(;;){
         if(stopped_)throw Stopping{};
-        Deadline earliest;
+        Deadline earliest=pump_?pump_():Deadline{};
         auto it=tasks_.upper_bound(from);
         auto now=Clock::now();
         for(size_t i=0;i<tasks_.size();++i){
@@ -70,6 +70,7 @@ uint32_t GuestScheduler::wait(Ready ready,Deadline deadline,uint32_t expired){
     Lock lock(mutex_);
     auto id=active_;
     if(!id)return unsupported;
+    if(pump_)pump_();
     if(auto r=ready())return *r;
     if(deadline&&Clock::now()>=*deadline)return expired;
     auto& t=*tasks_.at(id);t.waiting=true;t.ready=std::move(ready);t.deadline=deadline;t.expired=expired;

@@ -33,7 +33,7 @@ public:
     struct Result {uint32_t value=0;bool writes_r3=true;};
     bool invoke(uint16_t ordinal,const KernelArgs& a,Result& r);
 private:
-    enum class Kind {event,semaphore,thread,file};
+    enum class Kind {event,semaphore,thread,file,timer};
     struct Object {
         Kind kind;
         uint32_t guest=0,limit=0;

@@ -46,6 +46,14 @@ public:
                            [](const Mapping& m, uint32_t v){return m.guest < v;});
         return it != functions_.end() && it->guest == a ? it->host : nullptr;
     }
+    // Called from generated function prologues. The token serializes the
+    // counter across guest threads; no native timer interrupts guest code.
+    using Checkpoint=void (*)(KernelAbi&);
+    static constexpr unsigned quantum=256;
+    void set_checkpoint(Checkpoint hook) noexcept { checkpoint_=hook; }
+    void checkpoint() {
+        if(checkpoint_&&++calls_>=quantum){calls_=0;checkpoint_(*kernel);}
+    }
     void call(uint32_t a, Context& ctx) {
         auto f = lookup(a);
         if (!f) throw Fault(FaultCode::bad_function,a,0);
@@ -53,6 +61,8 @@ public:
     }
 private:
     std::vector<Mapping> functions_;
+    Checkpoint checkpoint_=nullptr;
+    unsigned calls_=0;
 };
 
 // v0.10 Xbox physical views: A/C mirror the same physical offset; E starts

@@ -14,6 +14,8 @@ inline uint64_t guest_timebase() {
     auto us=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-start).count();
     return uint64_t(us)*50; // ReXGlue guest tick frequency is 50 MHz.
 }
+inline thread_local unsigned guest_global_lock_depth=0;
+inline bool guest_global_lock_held() noexcept {return guest_global_lock_depth!=0;}
 #ifdef __vita__
 class GlobalMutex {
     SceUID uid_;
@@ -22,11 +24,16 @@ public:
         if(uid_<0)throw std::runtime_error("cannot create guest global mutex");
     }
     ~GlobalMutex(){sceKernelDeleteMutex(uid_);}
-    void lock(){if(sceKernelLockMutex(uid_,1,nullptr)<0)throw std::runtime_error("guest global lock failed");}
-    void unlock(){if(sceKernelUnlockMutex(uid_,1)<0)std::terminate();}
+    void lock(){if(sceKernelLockMutex(uid_,1,nullptr)<0)throw std::runtime_error("guest global lock failed");++guest_global_lock_depth;}
+    void unlock(){if(!guest_global_lock_depth||sceKernelUnlockMutex(uid_,1)<0)std::terminate();--guest_global_lock_depth;}
 };
 #else
-using GlobalMutex=std::recursive_mutex;
+class GlobalMutex {
+    std::recursive_mutex mutex_;
+public:
+    void lock(){mutex_.lock();++guest_global_lock_depth;}
+    void unlock(){if(!guest_global_lock_depth)std::terminate();--guest_global_lock_depth;mutex_.unlock();}
+};
 #endif
 }
 namespace rex::thread {

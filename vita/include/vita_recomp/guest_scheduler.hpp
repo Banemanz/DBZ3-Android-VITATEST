@@ -33,6 +33,7 @@ public:
     bool suspend(uint32_t id,uint32_t& previous);
     bool resume(uint32_t id,uint32_t& previous);
     void yield();
+    void set_pump(std::function<Deadline()> pump){pump_=std::move(pump);}
     uint32_t wait(Ready ready,Deadline deadline,uint32_t expired=timeout);
     void stop() noexcept;
     static Deadline after_ticks(uint64_t ticks);
@@ -51,6 +52,7 @@ private:
     uint32_t active_=0,main_=0;
     bool stopped_=false;
     std::exception_ptr failure_;
+    std::function<Deadline()> pump_;
     // All scheduler methods except current() are called under the guest
     // execution token, or with a worker waiting on this mutex.
     using Lock=std::unique_lock<std::mutex>;

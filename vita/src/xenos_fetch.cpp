@@ -17,7 +17,13 @@ uint32_t word_le(const uint8_t* raw,unsigned endian){
            uint32_t(raw[2^endian_xor[endian]])<<16|uint32_t(raw[3^endian_xor[endian]])<<24;
 }
 uint32_t format_bytes(uint32_t format){
-    switch(format){case 6:case 36:return 4;case 37:return 8;case 57:return 12;case 38:return 16;default:throw std::invalid_argument("unsupported vertex format");}
+    switch(format){case 6:case 7:case 25:case 31:case 36:return 4;case 26:case 32:case 37:return 8;case 57:return 12;case 38:return 16;default:throw std::invalid_argument("unsupported vertex format");}
+}
+float half_float(uint16_t h){
+    unsigned exp=(h>>10)&31,frac=h&1023;
+    if(exp==31)throw std::invalid_argument("nonfinite half vertex fetch");
+    float result=std::ldexp(float(exp?frac+1024:frac),exp?int(exp)-25:-24);
+    return (h&0x8000)?-result:result;
 }
 Address address(unsigned a){
     if(a==0)return Address::repeat;
@@ -45,6 +51,18 @@ std::array<float,4> read_vertex_fetch_bytes(const uint8_t* raw,const VertexFetch
     if(format==6){
         auto raw=word_le(data,f.endian);
         for(unsigned i=0;i<4;++i)v[i]=float((raw>>(i*8))&255)/255.f;
+    }else if(format==7){
+        auto w=word_le(data,f.endian);
+        for(unsigned i=0;i<3;++i)v[i]=float((w>>(10*i))&1023)/1023.f;
+        v[3]=float(w>>30)/3.f;
+    }else if(format==25||format==26||format==31||format==32){
+        for(unsigned i=0;i<bytes/4;++i){
+            auto w=word_le(data+i*4,f.endian);
+            for(unsigned j=0;j<2;++j){
+                auto h=uint16_t(w>>(j*16));
+                v[2*i+j]=(format==31||format==32)?half_float(h):float(h)/65535.f;
+            }
+        }
     }else for(unsigned i=0;i<bytes/4;++i){
         uint32_t raw=word_le(data+i*4,f.endian);
         std::memcpy(&v[i],&raw,4);

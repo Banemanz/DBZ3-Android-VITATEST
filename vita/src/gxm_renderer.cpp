@@ -18,7 +18,7 @@
 #include <vector>
 extern "C" {
 extern const SceGxmProgram color_v_gxp_start,color_f_gxp_start;
-extern const SceGxmProgram texture_v_gxp_start,texture_f_gxp_start;
+extern const SceGxmProgram texture_v_gxp_start,texture_f_gxp_start,texture_tint_f_gxp_start;
 }
 namespace vita_recomp::render {
 namespace {
@@ -67,7 +67,7 @@ void present(void* p){check(set_display(p),"display framebuffer/vblank");}
 struct Pipeline {
     SceGxmShaderPatcherId v_id=nullptr,f_id=nullptr;
     SceGxmVertexProgram* vertex=nullptr;SceGxmFragmentProgram* opaque=nullptr,*alpha=nullptr,*additive=nullptr;
-    const SceGxmProgramParameter* matrix=nullptr;
+    const SceGxmProgramParameter* matrix=nullptr,*tint=nullptr;
 };
 class Renderer {
     std::vector<std::unique_ptr<Block>> blocks;
@@ -76,7 +76,7 @@ class Renderer {
     std::array<SceGxmSyncObject*,2> sync{};
     std::array<void*,2> framebuffers{};
     SceGxmDepthStencilSurface depth{};
-    Pipeline color,tex;
+    Pipeline color,tex,tinted;
     Block *vertices=nullptr,*indices=nullptr,*texels=nullptr;
     struct CachedTexture {
         std::weak_ptr<const Texture> source;
@@ -144,13 +144,14 @@ class Renderer {
                  Map m=Map::data,SceGxmMemoryAttribFlags attr=SCE_GXM_MEMORY_ATTRIB_RW){
         blocks.push_back(std::make_unique<Block>(n,type,m,attr));return *blocks.back();
     }
-    void make_pipeline(Pipeline& p,const SceGxmProgram& v,const SceGxmProgram& f,bool textured){
+    void make_pipeline(Pipeline& p,const SceGxmProgram& v,const SceGxmProgram& f,bool textured,const Pipeline* shared=nullptr){
         check(sceGxmProgramCheck(&v),"vertex shader");check(sceGxmProgramCheck(&f),"fragment shader");
-        check(sceGxmShaderPatcherRegisterProgram(patcher,&v,&p.v_id),"register VS");
+        if(!shared)check(sceGxmShaderPatcherRegisterProgram(patcher,&v,&p.v_id),"register VS");
         check(sceGxmShaderPatcherRegisterProgram(patcher,&f,&p.f_id),"register FS");
         auto pos=sceGxmProgramFindParameterByName(&v,"aPosition");
         auto data=sceGxmProgramFindParameterByName(&v,textured?"aTexcoord":"aColor");
         p.matrix=sceGxmProgramFindParameterByName(&v,"wvp");
+        if(shared){p.tint=sceGxmProgramFindParameterByName(&f,"uTintColor");if(!p.tint)throw std::runtime_error("unexpected tint shader ABI");}
         if(!pos||!data||!p.matrix)throw std::runtime_error("unexpected shader ABI");
         SceGxmVertexAttribute attrs[2]{};
         attrs[0].streamIndex=0;attrs[0].offset=0;attrs[0].format=SCE_GXM_ATTRIBUTE_FORMAT_F32;
@@ -159,7 +160,8 @@ class Renderer {
         attrs[1].format=textured?SCE_GXM_ATTRIBUTE_FORMAT_F32:SCE_GXM_ATTRIBUTE_FORMAT_U8N;
         attrs[1].componentCount=textured?2:4;attrs[1].regIndex=sceGxmProgramParameterGetResourceIndex(data);
         SceGxmVertexStream stream{};stream.stride=sizeof(Vertex);stream.indexSource=SCE_GXM_INDEX_SOURCE_INDEX_16BIT;
-        check(sceGxmShaderPatcherCreateVertexProgram(patcher,p.v_id,attrs,2,&stream,1,&p.vertex),"patch VS");
+        if(shared)p.vertex=shared->vertex;
+        else check(sceGxmShaderPatcherCreateVertexProgram(patcher,p.v_id,attrs,2,&stream,1,&p.vertex),"patch VS");
         check(sceGxmShaderPatcherCreateFragmentProgram(patcher,p.f_id,SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
             SCE_GXM_MULTISAMPLE_NONE,nullptr,&v,&p.opaque),"patch opaque FS");
         SceGxmBlendInfo b{};b.colorFunc=SCE_GXM_BLEND_FUNC_ADD;b.alphaFunc=SCE_GXM_BLEND_FUNC_ADD;
@@ -176,11 +178,11 @@ public:
         if(ctx){if(in_scene)sceGxmEndScene(ctx,nullptr,nullptr);sceGxmFinish(ctx);}
         if(initialized)sceGxmDisplayQueueFinish();
         if(patcher){
-            for(auto* p:{&color,&tex}){
+            for(auto* p:{&tinted,&tex,&color}){
                 if(p->additive)sceGxmShaderPatcherReleaseFragmentProgram(patcher,p->additive);
                 if(p->alpha)sceGxmShaderPatcherReleaseFragmentProgram(patcher,p->alpha);
                 if(p->opaque)sceGxmShaderPatcherReleaseFragmentProgram(patcher,p->opaque);
-                if(p->vertex)sceGxmShaderPatcherReleaseVertexProgram(patcher,p->vertex);
+                if(p->vertex&&p->v_id)sceGxmShaderPatcherReleaseVertexProgram(patcher,p->vertex);
                 if(p->f_id)sceGxmShaderPatcherUnregisterProgram(patcher,p->f_id);
                 if(p->v_id)sceGxmShaderPatcherUnregisterProgram(patcher,p->v_id);
             }
@@ -232,6 +234,7 @@ public:
         check(sceGxmShaderPatcherCreate(&sp,&patcher),"shader patcher");
         make_pipeline(color,color_v_gxp_start,color_f_gxp_start,false);
         make_pipeline(tex,texture_v_gxp_start,texture_f_gxp_start,true);
+        make_pipeline(tinted,texture_v_gxp_start,texture_tint_f_gxp_start,true,&tex);
         vertices=&block(max_vertices*sizeof(Vertex));indices=&block(max_indices*sizeof(uint16_t));
         texels=&block(1024*1024*4);
     }
@@ -246,7 +249,7 @@ public:
         SceGxmVertexProgram* last_vertex=nullptr;SceGxmFragmentProgram* last_fragment=nullptr;
         int last_depth=-1,last_write=-1,last_cull=-1;
         for(const auto& call:frame.draws){
-            auto& p=call.material==Material::texture?tex:color;
+            auto& p=call.material==Material::texture?(call.tinted?tinted:tex):color;
             auto fragment=call.blend==Blend::opaque?p.opaque:call.blend==Blend::alpha?p.alpha:p.additive;
             if(last_vertex!=p.vertex){
                 sceGxmSetVertexProgram(ctx,p.vertex);last_vertex=p.vertex;
@@ -266,6 +269,11 @@ public:
             }
             void* uniforms=nullptr;check(sceGxmReserveVertexDefaultUniformBuffer(ctx,&uniforms),"reserve uniforms");
             check(sceGxmSetUniformDataF(uniforms,p.matrix,0,16,call.transform.data()),"matrix uniform");
+            if(call.tinted){
+                void* fragment_uniforms=nullptr;
+                check(sceGxmReserveFragmentDefaultUniformBuffer(ctx,&fragment_uniforms),"reserve tint uniform");
+                check(sceGxmSetUniformDataF(fragment_uniforms,p.tint,0,4,call.tint.data()),"tint uniform");
+            }
             if(call.material==Material::texture){
                 auto descriptor=descriptors.at(call.texture_slot);
                 auto filter=call.filter==Filter::point?SCE_GXM_TEXTURE_FILTER_POINT:SCE_GXM_TEXTURE_FILTER_LINEAR;

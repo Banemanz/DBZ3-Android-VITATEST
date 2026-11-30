@@ -4,7 +4,7 @@ This target is independent of the Android build. It is an early native media ins
 recompilation on a 32-bit ARMv7 host, not a playable game. The VPK
 contains no game binary, generated game code, game-derived shaders or assets.
 
-## Status (M1–M11)
+## Status (M1–M12)
 
 - Sparse 32-bit guest address space with a 4 KiB-page two-level table; handles
   endian scalar loads/stores, unaligned accesses, non-contiguous page crossings
@@ -220,6 +220,28 @@ contains no game binary, generated game code, game-derived shaders or assets.
   not direct native draw construction. Native render target selection,
   EDRAM, interrupts and guest swap are still outstanding.
 
+- M12 extends the straight-line specialization with component-wise
+  provenance for MAX aliases and masked DP4 temporary writes, including
+  a later position export. The fragment subset recognizes a sampled
+  RGBA vector multiplied by one PS float4 constant (c0..c255), directly
+  or through full-register temporaries. Native GXM uses the pinned
+  libvita2d texture-tint fragment program, shares the existing texture
+  vertex program, and binds a draw-local fragment uniform. Tints outside
+  finite [0,1] are deliberately refused. The host reference multiplies
+  before blending. No general ALU or arbitrary material approximation.
+- Vertex readback now decodes normalized unsigned 10/10/10/2,
+  16-bit UNORM2/4, and IEEE binary16x2/4 (including subnormals and signed
+  zero, rejecting nonfinite values) alongside existing formats. The
+  specialized position must still have implicit W=1, and UVs are
+  constrained to an exact two-component fetch; color remains UNORM8.
+- Immutable instruction uploads and shader-pair specialization now use
+  bounded 32-entry per-stage / per-pair LRU caches, respectively.
+  Unsupported shader pairs are cached too; both compare full words for
+  collision-free reuse. Independently held snapshots remain valid after
+  eviction. The PM4 fixture alternates plain/tinted shaders, half UVs and
+  masked DP4 writes, retaining one decoded texture and two plans across
+  frame/ring wraps.
+
 ## Build and test
 
 Linux with GCC and Python 3:
@@ -247,12 +269,34 @@ checksum. The output is `out/vita/VitaRecompProbe.vpk`; the GitHub Actions
 workflow builds and uploads it. No external game binaries or Android SDK are
 needed. Omitting VITA_REXSDK builds a smaller stand-alone synthetic probe.
 The VPK is intentionally not checked into the repository.
-The GXM build uses only four generic color/texture shader object files from
+The GXM build uses only five generic color/texture/tint shader object files from
 MIT-licensed [libvita2d](https://github.com/xerpi/libvita2d/tree/a8f15ab09d5233f0a4e4ad0e8f6ade0da888cbed).
 The pinned source also contains the corresponding Cg shader sources. The
 license is in `vita/third_party/libvita2d-LICENSE.txt` and in the VPK.
 Omitting VITA_GXM_SHADERS builds the runtime without the native GXM backend.
 No game GPU program or asset is packaged.
+
+### Optional open shader compiler experiment
+
+[open-shacccg](https://github.com/frangarcj/open-shacccg/tree/26da8ebc44717147d002c60d4a80cd6604aace7f)
+is an MIT-licensed GXP/USSE compiler workbench, not a complete shader
+translator. A separate host-only test builds its portable core and
+compiles two independently authored SPIR-V fixtures twice, inspects GXP
+stage/size/parameter metadata and checks that malformed input fails with
+no output. No compiler or generated shader is linked into the probe.
+
+```sh
+git clone https://github.com/frangarcj/open-shacccg.git /path/to/open-shacccg
+git -C /path/to/open-shacccg checkout --detach 26da8ebc44717147d002c60d4a80cd6604aace7f
+VITA_OPENSHACCCG=/path/to/open-shacccg bash tools/vita/test-open-shader.sh
+```
+
+The script applies a compiler command-line `-include array` workaround
+for the pin, without changing upstream source. The dependency-free
+backend accepts the matrix+UV and fragment multiplication profiles; its
+clip-space passthrough path requires the optional SPIRV-Cross frontend
+at this revision. Generated binaries are deliberately not used by GXM
+until validated in a real/emulated Vita execution environment.
 
 ## Vita3K: install original data once
 
@@ -286,11 +330,12 @@ No game GPU program or asset is packaged.
 
 ### Native GXM test
 
-Press Triangle from the setup screen to enter the native GXM path. M11
+Press Triangle from the setup screen to enter the native GXM path. M12
 submits original synthetic PM4 packets for two animated 960×544 textured
 planes: physical shader upload, immediate shader upload, fetch descriptors,
-constant banks, DMA indices and auto indices. Shader DP4 exports determine
-the native transform, and a tiled texture is untiled on upload. Circle
+constant banks, DMA indices and auto indices. Four DP4 temporary writes
+and a position export determine the native transform; half2 UVs and plain/
+tinted fragment shaders share the same untiled texture. Circle
 returns to setup. No original disc is required for this standalone test;
 the media import gate still applies to actual title data. Linux output:
 `out/vita/host-import-screen.ppm.pm4-reference.ppm`. The earlier
@@ -393,7 +438,7 @@ also identifies 12 guest variable imports requiring memory patching.
   scheduling, timer/DPC delivery and PCM transport. No preemptive busy-loop
   scheduling, kernel APC rundown, exception unwind, arbitrary new XEX
   modules, STFS/content archive mapping, XMA decode or Xbox graphics API
-  translation beyond the M11 partial command/fetch/shader bridge and independent resource
+  translation beyond the M12 partial command/fetch/shader bridge and independent resource
   backend. M8 resolves explicitly prelinked modules and callable
   exports, not external executable files.
   File metadata timestamps are unspecified; unopened/unauthorized paths
@@ -427,7 +472,7 @@ also identifies 12 guest variable imports requiring memory patching.
   to bound retained snapshots. Display queue/scene finish are deliberately
   synchronous. Native clip/depth/cull parity with the reference renderer
   remains unverified on hardware/Vita3K. No title shader execution, XMA
-  decoding or fake success stubs. M11 lowers a deliberately restricted
+  decoding or fake success stubs. M12 lowers a deliberately restricted
   set of decoded shaders and draw states; unsupported packets do not
   advance the ring. The bridge is connected to the independent PM4
   fixture only, not a title execution context. The caller opens a frame,

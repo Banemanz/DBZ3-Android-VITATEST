@@ -8,6 +8,7 @@
 #include "vita_recomp/graphics_device.hpp"
 #include "vita_recomp/xenos_draw.hpp"
 #include <chrono>
+#include <cmath>
 #include "vita_recomp/screen.hpp"
 #include <filesystem>
 #include <fstream>
@@ -445,16 +446,20 @@ int main(int argc,char** argv){
               "PM4 shader and fetch packets lower DMA and auto-index draws");
         check(frame.draws[1].transform[12]==-.43f&&frame.draws[2].transform[12]==.43f&&
               frame.draws[1].transform[3]!=0&&frame.draws[1].material==Material::texture,"DP4 shader matrix recovered from ALU constants");
+        check(!frame.draws[1].tinted&&frame.draws[2].tinted&&frame.draws[2].tint==std::array<float,4>{1,.5f,.25f,1},
+              "fragment MUL temporary specializes to native tint using PS c3");
+        check(frame.vertices[5].u==2.f&&frame.vertices[6].v==2.f,"half-float UV fetch exact values");
         check(frame.textures[0]->rgba[0]==0xffe7d5a0&&frame.textures[0]->rgba[6*64+6]==0xff28685d&&
               frame.textures[0]->rgba[6*64+10]==0xffe58430,"tiled texture exact asymmetric color and orientation");
         rejects([&]{(void)fixture.frame(1.f);},"draw bridge requires retirement before next frame");
         fixture.retire();
         auto next=fixture.frame(1.2f);fixture.retire();
-        check(frame.textures[0]==next.textures[0]&&fixture.shader_translations()==1&&fixture.texture_decodes()==1,
+        check(frame.textures[0]==next.textures[0]&&fixture.shader_translations()==2&&fixture.texture_decodes()==1,
               "native specialization and texture snapshots cached across frames");
         auto pixels=reference_draw(frame);
         check(pixels.size()==960*544&&std::count(pixels.begin(),pixels.end(),0xffe7d5a0)>10000&&
               reference_draw(next)!=pixels,"PM4 command-driven 544p texture reference and matrix motion");
+        check(std::count(pixels.begin(),pixels.end(),0xff3a6ba0)>1000,"tinted sample RGB channels verified");
         auto start=std::chrono::steady_clock::now();
         constexpr unsigned iterations=500;
         size_t count=0;
@@ -462,7 +467,7 @@ int main(int argc,char** argv){
         auto us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
         std::cout<<"BENCH PM4 "<<iterations<<" frames ("<<count<<" draw calls including clear): "<<us
                  <<" us, host command/fetch preparation only; excludes GPU/display/rasterization\n";
-        check(count==iterations*3&&fixture.texture_decodes()==1&&fixture.shader_translations()==1,
+        check(count==iterations*3&&fixture.texture_decodes()==1&&fixture.shader_translations()==2,
               "warm PM4 command stream remains coherent through ring wraps");
         if(argc==2){
             std::ofstream ppm(std::string(argv[1])+".pm4-reference.ppm",std::ios::binary);
@@ -482,6 +487,20 @@ int main(int argc,char** argv){
             if(at>=seen.size()||seen[at])valid=false;
             else seen[at]=true;}
         check(valid&&std::all_of(seen.begin(),seen.end(),[](bool v){return v;}),"64x64 tiled address bijection");
+        VertexFetch raw{0,16,0};
+        std::array<uint8_t,16> data{0,0x3c,0,0xc0,1,0,0,0x80,0xff,0xff,0,0x80,0xff,3,0,0xc0};
+        auto h=read_vertex_fetch_bytes(data.data(),raw,0,8,0,32,0x688);
+        check(h[0]==1&&h[1]==-2&&h[2]==std::ldexp(1.f,-24)&&h[3]==0&&std::signbit(h[3]),"half4 including subnormal and negative zero");
+        auto n=read_vertex_fetch_bytes(data.data(),raw,0,4,8,25,0x688);
+        check(n[0]==1&&n[1]==32768.f/65535.f,"UNORM16x2 exact normalization");
+        auto q=read_vertex_fetch_bytes(data.data(),raw,0,4,12,7,0x688);
+        check(q[0]==1&&q[1]==0&&q[2]==0&&q[3]==1,"packed 10/10/10/2 lane decoding");
+        data[0]=0;data[1]=0x7c;
+        rejects([&]{(void)read_vertex_fetch_bytes(data.data(),raw,0,4,0,31,0x688);},"nonfinite half is rejected");
+        Draw bad=frame.draws[2];bad.tint[1]=-1;
+        rejects([&]{validate_draw(bad);},"out-of-range native tint refused");
+        bad=frame.draws[2];bad.material=Material::color;
+        rejects([&]{validate_draw(bad);},"tint cannot attach to unrelated shader");
         auto invalid=std::make_shared<const std::vector<uint32_t>>(std::initializer_list<uint32_t>{0,0,0});
         check(!specialize_shader(invalid,invalid),"shader without EXEC_END is not rendered with substitute");
     }
@@ -516,6 +535,12 @@ int main(int argc,char** argv){
         check(ring.shader(0)==old,"identical shader upload preserves identity");
         packet(0x2b,{0,3,0x11,0x22,0x99});ring.pump();
         check(ring.shader(0)!=old&&old->at(2)==0x33,"changed shader upload retains old immutable snapshot");
+        packet(0x2b,{0,3,0x11,0x22,0x33});ring.pump();
+        check(ring.shader(0)==old,"A/B/A instruction upload reuses original immutable shader");
+        // Ring cache is bounded; externally held snapshots remain valid.
+        for(uint32_t i=0;i<33;++i){packet(0x2b,{0,3,0x11,0x22,0x100+i});ring.pump();}
+        packet(0x2b,{0,3,0x11,0x22,0x33});ring.pump();
+        check(ring.shader(0)!=old&&*ring.shader(0)==*old,"eviction preserves held snapshot and correct re-upload");
         struct Sink final:GpuRing::DrawSink{
             bool done=true;std::vector<uint32_t> data;
             bool draw(const GpuRing& r,const GpuRing::DrawPacket& d)override{data=r.indices(d);done=false;return true;}

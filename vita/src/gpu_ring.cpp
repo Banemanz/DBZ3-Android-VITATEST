@@ -32,7 +32,7 @@ void GpuRing::initialize(uint32_t physical,uint32_t log2){
     auto init=[&](uint32_t i,uint32_t v){regs->value[i]=v;regs->valid[i]=true;};
     init(reg_base,physical);init(reg_control,log2);init(reg_read,0);init(reg_write,0);init(reg_readback,0);
     regs_=std::move(regs);address_=address;capacity_=bytes/4;read_=write_=writeback_=frequency_=since_writeback_=0;
-    indirect_.clear();shaders_={};
+    indirect_.clear();shaders_={};shader_cache_={};
 }
 void GpuRing::enable_writeback(uint32_t physical,uint32_t block){
     if(!active()||block<2||block>19)throw std::invalid_argument("GPU read pointer writeback");
@@ -233,7 +233,14 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
                     auto p=mapped(word(1)&~3u,size*4,false);
                     for(uint32_t i=0;i<size;++i)(*code)[i]=memory_.load<uint32_t>(p+4*i);
                 }else for(uint32_t i=0;i<size;++i)(*code)[i]=word(3+i);
-                if(!shaders_[type]||*shaders_[type]!=*code)shaders_[type]=std::move(code);
+                if(!shaders_[type]||*shaders_[type]!=*code){
+                    auto& cache=shader_cache_[type];
+                    auto it=std::find_if(cache.begin(),cache.end(),[&](const Shader& s){return *s==*code;});
+                    if(it!=cache.end()){shaders_[type]=*it;cache.erase(it);}
+                    else shaders_[type]=std::move(code);
+                    if(cache.size()>=32)cache.erase(cache.begin());
+                    cache.push_back(shaders_[type]);
+                }
             }else if(op==0x22||op==0x36){
                 if(!accept_draw(op,count))return unsupported();
             }else if(op==0x58){ // shader-complete memory event; no fake GPU counter

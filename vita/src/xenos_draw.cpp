@@ -77,15 +77,28 @@ std::shared_ptr<const Texture> XenosDrawBridge::cached_texture(const GpuRing& r,
     textures_.push_back({desc,std::vector<uint8_t>(bytes,bytes+extent),tex});texture_bytes_+=add;
     return tex;
 }
+const std::optional<NativeShaderPlan>& XenosDrawBridge::cached_plan(const GpuRing::Shader& vs,const GpuRing::Shader& ps){
+    auto same=[](const auto& a,const auto& b){return a==b||(a&&b&&*a==*b);};
+    for(auto it=plans_.begin();it!=plans_.end();++it){
+        if(same(it->vs,vs)&&same(it->ps,ps)){
+            auto entry=std::move(*it);plans_.erase(it);plans_.push_back(std::move(entry));
+            return plans_.back().plan;
+        }
+    }
+    auto plan=specialize_shader(vs,ps);++translations_;
+    if(plans_.size()>=32)plans_.erase(plans_.begin());
+    plans_.push_back({vs,ps,std::move(plan)});
+    return plans_.back().plan;
+}
 bool XenosDrawBridge::draw(const GpuRing& ring,const GpuRing::DrawPacket& packet){
     if(!recording_||packet.count<3||packet.count>max_indices||
        (packet.primitive!=4&&packet.primitive!=5&&packet.primitive!=6)||
        (packet.primitive==4&&packet.count%3))return false;
     try{
         auto vs=ring.shader(0),ps=ring.shader(1);
-        if(vs!=vs_||ps!=ps_){plan_=specialize_shader(vs,ps);vs_=vs;ps_=ps;++translations_;}
-        if(!plan_)return false;
-        const auto& p=*plan_;
+        const auto& plan=cached_plan(vs,ps);
+        if(!plan)return false;
+        const auto& p=*plan;
         Draw d=state(ring);
         if(p.matrix)for(unsigned i=0;i<4;++i)for(unsigned j=0;j<4;++j)
             d.transform[j*4+i]=as_float(mandatory(ring,0x4000+4*p.matrix_constants[i]+j));
@@ -118,7 +131,9 @@ bool XenosDrawBridge::draw(const GpuRing& ring,const GpuRing::DrawPacket& packet
             auto desc=texture_fetch(ring,p.texture_slot);
             tex=cached_texture(ring,desc);
             auto it=std::find(frame_.textures.begin(),frame_.textures.end(),tex);
-            d.material=Material::texture;d.texture_slot=uint16_t(it-frame_.textures.begin()+1);
+            d.material=Material::texture;d.tinted=p.tinted;
+            if(p.tinted)for(unsigned c=0;c<4;++c)d.tint[c]=as_float(mandatory(ring,0x4400+4*p.tint_constant+c));
+            d.texture_slot=uint16_t(it-frame_.textures.begin()+1);
             d.filter=desc.filter;d.address_u=desc.address_u;d.address_v=desc.address_v;
             add_texture=it==frame_.textures.end();bytes=texture_storage(*tex);
             if(add_texture&&(frame_.textures.size()>=max_frame_textures||frame_bytes_+bytes>max_texture_bytes))return false;
@@ -167,23 +182,28 @@ std::array<uint32_t,3> export_max(unsigned dst,unsigned src){
     return {dst|1u<<15|15u<<16|50u<<26,0,src<<16|src<<8|2u<<24|3u<<30};
 }
 std::array<uint32_t,3> dp4(unsigned component,unsigned temp,unsigned constant){
-    return {62u|1u<<15|1u<<(16+component)|50u<<26,0,temp<<16|constant<<8|15u<<24|1u<<31};
+    return {3u|1u<<(16+component)|50u<<26,0,temp<<16|constant<<8|15u<<24|1u<<31};
 }
 std::vector<uint32_t> vertex_code(){
-    // Two packed 48-bit EXEC instructions: six then one, the second ends.
-    uint32_t first=1|(6u<<12)|(5u<<16),second=7|(1u<<12);
+    // Two packed 48-bit EXEC instructions: six then two, the second ends.
+    uint32_t first=1|(6u<<12)|(5u<<16),second=7|(2u<<12);
     std::vector<uint32_t> out{first,(1u<<12)|(second<<16),(second>>16)|(2u<<28)};
     append(out,fetch(1,0,57,0xa88,3));
-    append(out,fetch(2,1,37,0x688,2));
+    append(out,fetch(2,1,31,0x688,1));
     for(unsigned c=0;c<4;++c)append(out,dp4(c,1,c));
+    append(out,export_max(62,3));
     append(out,export_max(0,2));
     return out;
 }
-std::vector<uint32_t> pixel_code(){
+std::vector<uint32_t> pixel_code(bool tint=false){
     // EXEC_END with two instructions: texture fetch, then color export.
-    std::vector<uint32_t> out{1|(2u<<12)|(1u<<16),2u<<12,0};
+    std::vector<uint32_t> out{1|((tint?3u:2u)<<12)|(1u<<16),2u<<12,0};
     append(out,{1u|(1u<<12)|(1u<<19)|(1u<<20)|(4u<<26),0x688u|(15u<<12)|(2u<<16),1u<<14});
-    append(out,export_max(0,1));
+    if(tint){
+        // Temporary r2 = sampled r1 * fragment c3, then MAX alias export.
+        append(out,{2u|15u<<16|50u<<26,0,1u<<16|3u<<8|1u<<24|1u<<31});
+        append(out,export_max(0,2));
+    }else append(out,export_max(0,1));
     return out;
 }
 }
@@ -195,10 +215,10 @@ Pm4Fixture::Pm4Fixture():memory_(256*1024),physical_(memory_),ring_(memory_,phys
     ring_.enable_writeback(base_+0x1000,2);ring_.set_draw_sink(&bridge_);
     // Two independent vertex fetch streams, one BE U16 DMA stream.
     float xyz[4][3]={{-1,1,0},{1,1,0},{-1,-1,0},{1,-1,0}};
-    float uv[4][2]={{0,0},{2,0},{0,2},{2,2}};
+    uint16_t uv[4][2]={{0,0},{0x4000,0},{0,0x4000},{0x4000,0x4000}};
     for(unsigned i=0;i<4;++i){
         for(unsigned j=0;j<3;++j)memory_.store<uint32_t>(virt_+0x2000+i*12+j*4,bits(xyz[i][j]));
-        for(unsigned j=0;j<2;++j)memory_.store<uint32_t>(virt_+0x2100+i*8+j*4,bits(uv[i][j]));
+        memory_.store<uint32_t>(virt_+0x2100+i*4,uint32_t(uv[i][0])|(uint32_t(uv[i][1])<<16));
         memory_.store<uint16_t>(virt_+0x2200+i*2,uint16_t(i));
     }
     // 64x64 tiled texture. A deliberately asymmetric RGBA pattern lets the
@@ -214,7 +234,7 @@ Pm4Fixture::Pm4Fixture():memory_(256*1024),physical_(memory_),ring_(memory_,phys
     packet(commands_,0x27,{base_+0x3000,uint32_t(vs.size())});
     commands_.push_back(header(0x2b,uint32_t(ps.size()+2)));commands_.push_back(1);commands_.push_back(ps.size());
     commands_.insert(commands_.end(),ps.begin(),ps.end());
-    packet(commands_,0x2d,{1u<<16,(base_+0x2000)|3u,(12u<<2)|2u,(base_+0x2100)|3u,(8u<<2)|2u});
+    packet(commands_,0x2d,{1u<<16,(base_+0x2000)|3u,(12u<<2)|2u,(base_+0x2100)|3u,(4u<<2)|2u});
     packet(commands_,0x2d,{(1u<<16)|6u,2u|(2u<<22)|(1u<<31),((base_+0x4000)&0xfffff000u)|6u|(2u<<6),
         63u|(63u<<13),0x688u<<1|1u<<19|1u<<21,0,1u<<9});
     registers(commands_,0x2200,{0x36,0x00010001,0});
@@ -239,8 +259,17 @@ Frame Pm4Fixture::frame(float phase){
         commands_.push_back(header(0x2d,17));commands_.push_back(0);
         for(float v:row)commands_.push_back(bits(v));
     };
+    auto upload=[&](bool tint){
+        auto code=pixel_code(tint);
+        commands_.push_back(header(0x2b,uint32_t(code.size()+2)));
+        commands_.push_back(1);commands_.push_back(code.size());
+        commands_.insert(commands_.end(),code.begin(),code.end());
+    };
+    upload(false);
     matrix(-.43f,.20f*std::sin(phase),.55f);
     packet(commands_,0x22,{0,(4u<<16)|6u,base_+0x2200,4u|(1u<<30)});
+    upload(true);
+    packet(commands_,0x2d,{1024+3*4,bits(1.f),bits(.5f),bits(.25f),bits(1.f)});
     matrix(.43f,-.20f*std::sin(phase),.25f);
     packet(commands_,0x36,{(4u<<16)|6u|(2u<<6)});
     for(auto v:commands_){memory_.store<uint32_t>(virt_+4*wptr_,v);wptr_=(wptr_+1)%1024;}

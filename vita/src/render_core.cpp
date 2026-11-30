@@ -38,6 +38,8 @@ void validate_draw(const Draw& d){
     if(d.blend>Blend::additive||d.material>Material::texture||d.depth>Depth::always||
        d.cull>Cull::counterclockwise||d.filter>Filter::linear||d.address_u>Address::repeat||d.address_v>Address::repeat)
         throw std::invalid_argument("invalid draw state");
+    if(d.tinted&&d.material!=Material::texture)throw std::invalid_argument("tinted nontexture draw");
+    for(float n:d.tint)if(!std::isfinite(n)||n<0||n>1)throw std::invalid_argument("invalid tint");
     for(float n:d.transform)if(!std::isfinite(n)||std::abs(n)>1e6f)throw std::invalid_argument("invalid draw matrix");
 }
 void validate(const Frame& f){
@@ -171,6 +173,7 @@ std::vector<uint32_t> reference_draw(const Frame& f,uint32_t w,uint32_t h){
             if(tex)src=sample(*tex,wa*a.u+wb*b.u+wc*c.u,wa*a.v+wb*b.v+wc*c.v,d);
             else src={wa*a.c.r+wb*b.c.r+wc*c.c.r,wa*a.c.g+wb*b.c.g+wc*c.c.g,
                       wa*a.c.b+wb*b.c.b+wc*c.c.b,wa*a.c.a+wb*b.c.a+wc*c.c.a};
+            if(d.tinted){src.r*=d.tint[0];src.g*=d.tint[1];src.b*=d.tint[2];src.a*=d.tint[3];}
             if(d.blend!=Blend::opaque){
                 auto dst=unpack(pixels[at]);float alpha=src.a/255.f,k=d.blend==Blend::additive?1:1-alpha;
                 src={src.r*alpha+dst.r*k,src.g*alpha+dst.g*k,src.b*alpha+dst.b*k,src.a*alpha+dst.a*k};

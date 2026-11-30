@@ -17,8 +17,9 @@ private:
     struct TextureCache {TextureFetch desc;std::vector<uint8_t> bytes;std::shared_ptr<const Texture> texture;};
     Frame frame_;
     bool recording_=false,in_flight_=false;
-    GpuRing::Shader vs_,ps_;
-    std::optional<NativeShaderPlan> plan_;
+    struct PlanCache {GpuRing::Shader vs,ps;std::optional<NativeShaderPlan> plan;};
+    std::vector<PlanCache> plans_;
+    const std::optional<NativeShaderPlan>& cached_plan(const GpuRing::Shader&,const GpuRing::Shader&);
     std::vector<TextureCache> textures_;
     size_t texture_bytes_=0,frame_bytes_=0,translations_=0,decodes_=0;
     std::shared_ptr<const Texture> cached_texture(const GpuRing&,const TextureFetch&);

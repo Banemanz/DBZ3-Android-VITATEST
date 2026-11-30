@@ -23,6 +23,8 @@ struct Draw {
     uint16_t texture_slot=0; // 0: legacy inline texture; 1+: immutable snapshots
     Depth depth=Depth::less_equal;Cull cull=Cull::none;Filter filter=Filter::point;
     Address address_u=Address::clamp,address_v=Address::clamp;
+    std::array<float,4> tint{1,1,1,1};
+    bool tinted=false;
     Matrix transform=identity; // row-vector: [x y z 1] * matrix, depth [0,w]
 };
 struct Texture {uint32_t width=0,height=0;std::vector<uint32_t> rgba;};

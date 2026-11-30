@@ -51,6 +51,7 @@ private:
     std::unique_ptr<Registers> regs_;
     std::vector<Stream> indirect_;
     std::array<Shader,2> shaders_{};
+    std::array<std::vector<Shader>,2> shader_cache_{};
     DrawSink* sink_=nullptr;
     uint32_t address_=0,capacity_=0,read_=0,write_=0,writeback_=0,frequency_=0,since_writeback_=0;
     bool installed_=false;

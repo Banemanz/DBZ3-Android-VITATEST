@@ -40,12 +40,13 @@ bool decode_fetch(const Instruction& i,FetchOp& f,uint32_t& dst){
     f.offset=(off&0x400000u)?int32_t(off)-0x800000:int32_t(off);
     f.offset*=4;f.format=(i.b>>16)&63;f.swizzle=i.b&4095;
     dst=(i.a>>12)&63;
-    return f.stride&&dst!=0&&(f.format==6||f.format==36||f.format==37||f.format==38||f.format==57);
+    return f.stride&&dst!=0&&(f.format==6||f.format==7||f.format==25||f.format==26||f.format==31||f.format==32||f.format==36||f.format==37||f.format==38||f.format==57);
 }
-bool alu_export(const Instruction& i,uint32_t& dst,uint32_t& mask,uint32_t& opcode,uint32_t& s1,uint32_t& s2,bool& t1,bool& t2){
+bool alu(const Instruction& i,uint32_t& dst,uint32_t& mask,uint32_t& opcode,uint32_t& s1,uint32_t& s2,bool& t1,bool& t2,bool& exp){
     // No scalar writes, clamp, relative addresses, predication, source
     // modifiers or swizzles; export may write selected components.
-    if(i.fetch||!(i.a&(1u<<15))||(i.a&0x03ff40c0u)&~0x000f0000u||i.b)return false;
+    if(i.fetch||(i.a&0x03ff40c0u)&~0x000f0000u||i.b)return false;
+    exp=bool(i.a&(1u<<15));
     dst=i.a&63;mask=(i.a>>16)&15;opcode=(i.c>>24)&31;
     s1=(i.c>>16)&255;s2=(i.c>>8)&255;t1=(i.c>>31)!=0;t2=(i.c&(1u<<30))!=0;
     return mask&&(!t1||s1<64)&&(!t2||s2<64)&&((i.a>>26)==50);
@@ -56,59 +57,92 @@ std::optional<NativeShaderPlan> specialize_shader(const GpuRing::Shader& vs,cons
     std::vector<Instruction> vi,pi;
     if(!instructions(*vs,vi)||!instructions(*ps,pi))return {};
     NativeShaderPlan plan{};
-    uint32_t varying=0,texreg=0;bool got_pixel=false,got_texture=false;
+    // Whole-vector provenance for the supported fragment subset. A MAX
+    // with identical unmodified sources is an alias, including temp copies.
+    struct Pixel{enum Kind{undefined,interpolator,sample,tinted} kind=undefined;uint32_t index=0,constant=0;};
+    std::array<Pixel,64> pixel{};
+    for(unsigned n=0;n<16;++n)pixel[n]={Pixel::interpolator,n,0};
+    Pixel result{};bool got_texture=false;
     for(auto& i:pi){
         if(i.fetch){
-            // One 2D texture fetch from interpolator rN.xy, identity result,
-            // base level, normalized coordinates, descriptor filtering.
-            if(got_texture||got_pixel||(i.a&31)!=1||(i.a&((1u<<11)|(1u<<18)|(1u<<25)))||
+            if(got_texture||result.kind!=Pixel::undefined||(i.a&31)!=1||(i.a&((1u<<11)|(1u<<18)|(1u<<25)))||
                (i.a>>26)!=4||(i.b&4095)!=identity_swizzle||
                ((i.b>>12)&15)!=15||((i.b>>16)&3)<2||((i.b>>18)&7)!=0||(i.b&0xe0e00000u)||
                i.c!=(1u<<14))return {};
-            varying=(i.a>>5)&63;texreg=(i.a>>12)&63;
-            if(varying>=16)return {};
+            auto coord=pixel[(i.a>>5)&63];
+            if(coord.kind!=Pixel::interpolator)return {};
+            pixel[(i.a>>12)&63]={Pixel::sample,coord.index,0};
             plan.texture_slot=(i.a>>20)&31;got_texture=true;
         }else{
-            uint32_t dst,mask,op,s1,s2;bool t1,t2;
-            if(got_pixel||!alu_export(i,dst,mask,op,s1,s2,t1,t2)||dst||mask!=15||op!=2||!t1||!t2||s1!=s2)return {};
-            if(got_texture){if(s1!=texreg)return {};}else{varying=s1;if(varying>=16)return {};}
-            got_pixel=true;
+            uint32_t dst,mask,op,s1,s2;bool t1,t2,exp;
+            if(result.kind!=Pixel::undefined||!alu(i,dst,mask,op,s1,s2,t1,t2,exp)||mask!=15)return {};
+            Pixel val;
+            if(op==2&&t1&&t2&&s1==s2)val=pixel[s1];
+            else if(op==1&&t1!=t2&&pixel[t1?s1:s2].kind==Pixel::sample){
+                val=pixel[t1?s1:s2];val.kind=Pixel::tinted;val.constant=t1?s2:s1;
+            }else return {};
+            if(val.kind==Pixel::undefined)return {};
+            if(exp){if(dst)return {};result=val;}else pixel[dst]=val;
         }
     }
-    if(!got_pixel)return {};
-    plan.textured=got_texture;
-    std::array<std::optional<FetchOp>,64> slots{};
-    uint32_t pos_mask=0,pos_source=64;bool got_varying=false;
+    if(result.kind==Pixel::undefined||got_texture!=(result.kind!=Pixel::interpolator))return {};
+    uint32_t varying=result.index;
+    plan.textured=got_texture;plan.tinted=result.kind==Pixel::tinted;plan.tint_constant=uint8_t(result.constant);
+    // Component provenance: an immutable fetch result or a DP4 of an
+    // unmodified fetch vector with a single c-register. No numeric work on
+    // the CPU is needed; the final homogeneous transform executes in GXM.
+    struct Value{enum Kind{undefined,fetch,dot} kind=undefined;uint32_t id=0,lane=0;};
+    using Vec=std::array<Value,4>;
+    std::array<Vec,64> slots{};
+    std::vector<FetchOp> fetches;
+    Vec position{},attribute{};
+    auto full_fetch=[](const Vec& v){
+        for(unsigned c=0;c<4;++c)if(v[c].kind!=Value::fetch||v[c].id!=v[0].id||v[c].lane!=c)return false;
+        return true;
+    };
     for(auto& i:vi){
         if(i.fetch){
-            FetchOp fetch;uint32_t dst;
-            if(!decode_fetch(i,fetch,dst)||slots[dst])return {};
-            slots[dst]=fetch;
+            FetchOp f;uint32_t dst;
+            if(!decode_fetch(i,f,dst))return {};
+            auto id=uint32_t(fetches.size());fetches.push_back(f);
+            for(unsigned c=0;c<4;++c)slots[dst][c]={Value::fetch,id,c};
         }else{
-            uint32_t dst,mask,op,s1,s2;bool t1,t2;
-            if(!alu_export(i,dst,mask,op,s1,s2,t1,t2))return {};
-            if(dst==62){
-                if(pos_mask&mask)return {};
-                if(op==2&&t1&&t2&&s1==s2&&mask==15&&!pos_mask&&slots[s1])pos_source=s1;
-                else if(op==15&&t1!=t2){
-                    uint32_t temp=t1?s1:s2,constant=t1?s2:s1;
-                    if(!slots[temp]||(pos_source!=64&&pos_source!=temp))return {};
-                    pos_source=temp;plan.matrix=true;
-                    for(unsigned c=0;c<4;++c)if(mask&(1u<<c))plan.matrix_constants[c]=uint8_t(constant);
-                }else return {};
-                pos_mask|=mask;
-            }else if(dst==varying&&!got_varying&&mask==15&&op==2&&t1&&t2&&s1==s2&&slots[s1]){
-                plan.varying=*slots[s1];got_varying=true;
+            uint32_t dst,mask,op,s1,s2;bool t1,t2,exp;
+            if(!alu(i,dst,mask,op,s1,s2,t1,t2,exp))return {};
+            Vec val{};
+            if(op==2&&t1&&t2&&s1==s2)val=slots[s1];
+            else if(op==15&&t1!=t2&&full_fetch(slots[t1?s1:s2])){
+                auto id=slots[t1?s1:s2][0].id;
+                val.fill({Value::dot,id,t1?s2:s1});
             }else return {};
+            if(exp&&dst!=62&&dst!=varying)return {};
+            auto& target=exp?(dst==62?position:attribute):slots[dst];
+            for(unsigned c=0;c<4;++c)if(mask&(1u<<c)){
+                if(val[c].kind==Value::undefined||(exp&&target[c].kind!=Value::undefined))return {};
+                target[c]=val[c];
+            }
         }
     }
-    if(pos_mask!=15||!got_varying||pos_source>=64)return {};
-    plan.position=*slots[pos_source];
-    // GXM's vertex shader consumes xyz with implicit W=1, and one
-    // color (UNORM8) or UV attribute. Reject representations not exact.
-    if(plan.position.format!=57||plan.position.swizzle!=xyz1)return {};
+    if(full_fetch(position))plan.position=fetches[position[0].id];
+    else{
+        for(unsigned c=0;c<4;++c){
+            if(position[c].kind!=Value::dot||position[c].id!=position[0].id)return {};
+            plan.matrix_constants[c]=uint8_t(position[c].lane);
+        }
+        plan.position=fetches[position[0].id];plan.matrix=true;
+    }
     if(plan.textured){
-        if(plan.varying.format!=37||(plan.varying.swizzle&63)!=8)return {};
+        if(attribute[0].kind!=Value::fetch||attribute[1].kind!=Value::fetch||attribute[0].id!=attribute[1].id||
+           attribute[0].lane!=0||attribute[1].lane!=1)return {};
+    }else if(!full_fetch(attribute))return {};
+    plan.varying=fetches[attribute[0].id];
+    // The native position input is xyz with an implicit W of one.
+    if((plan.position.format!=57&&plan.position.format!=38&&plan.position.format!=32&&
+        plan.position.format!=26&&plan.position.format!=7)||plan.position.swizzle!=xyz1)return {};
+    if(plan.textured){
+        auto f=plan.varying.format;
+        if((f!=37&&f!=38&&f!=57&&f!=31&&f!=32&&f!=25&&f!=26&&f!=6&&f!=7)||
+            (plan.varying.swizzle&63)!=8)return {};
     }else if(plan.varying.format!=6||plan.varying.swizzle!=identity_swizzle)return {};
     return plan;
 }

@@ -10,7 +10,8 @@ struct FetchOp {
 };
 struct NativeShaderPlan {
     FetchOp position,varying;
-    bool textured=false,matrix=false;
+    bool textured=false,matrix=false,tinted=false;
+    uint8_t tint_constant=0;
     uint32_t texture_slot=0;
     std::array<uint8_t,4> matrix_constants{};
 };

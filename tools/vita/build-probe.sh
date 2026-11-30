@@ -34,7 +34,7 @@ if [[ -n "${VITA_GXM_SHADERS:-}" ]]; then
     shader_dir="$VITA_GXM_SHADERS/libvita2d/shader/compiled"
     FLAGS+=(-DVITA_RECOMP_GXM)
     EXTRA_SOURCES+=(vita/src/gxm_renderer.cpp vita/src/render_core.cpp vita/src/graphics_device.cpp vita/src/xenos_fetch.cpp vita/src/xenos_shader.cpp vita/src/xenos_draw.cpp)
-    for name in color_v color_f texture_v texture_f; do
+    for name in color_v color_f texture_v texture_f texture_tint_f; do
         test -f "$shader_dir/${name}_gxp.o"
         EXTRA_SOURCES+=("$shader_dir/${name}_gxp.o")
     done

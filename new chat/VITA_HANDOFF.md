@@ -608,3 +608,71 @@ commands, exact toolchain/SDK pins, limitations and milestones.
   ELF32 ARM EABI5 hard-float link and VPK archive check passed;
   defined wrapper intersection still 126. M10 PR CI passed.
   Physical Vita/Vita3K execution not verified; no interim VPK provided.
+
+
+## M12 — reusable shader plans, native tint and portable compiler path
+
+- GpuRing: 32-entry immutable shader cache per stage; identical uploads
+  retain identity across A/B/A switches, and externally held snapshots
+  survive eviction. XenosDrawBridge: 32-entry LRU shader-pair cache,
+  full content equality when identity differs (including unsupported
+  plans), unchanged 12 MiB texture budget. Frame data remains immutable.
+- Shader specializer now follows exact component provenance through
+  masked DP4 temporary writes and MAX aliases into the homogeneous
+  position export. New PS texture × constant multiply (direct or
+  full-temp alias) uses the fragment constant bank 0x4400 + 4*c.
+  Shader cache stores the constant register index, not its contents:
+  values are captured per draw. Native GXM shares the plain texture
+  vertex program, separately patches the pinned MIT texture_tint_f
+  shader for opaque/alpha/additive, binds uTintColor, and releases
+  shared resources only once. Host reference multiplies before blend.
+  Tint is constrained to finite [0,1]; unsupported ALU/state remains
+  fail-closed. Half2/4, UNORM16x2/4, UNORM10/10/10/2 fetch formats
+  decode to the existing bounded vertex representation. No full
+  shader language interpreter or general native shader translator.
+- Independent Pm4Fixture now uploads alternating plain/tinted PS,
+  half2 UVs, four masked DP4s into temp r3, then exports r3. It submits
+  two draw packets and a native clear per frame using the same texture.
+  Linux reference output 960x544; both shader plans and texture stay
+  cached over 500 frames and ring wraps.
+- Experimental host compiler: pin open-shacccg
+  26da8ebc44717147d002c60d4a80cd6604aace7f (MIT); test via
+  VITA_OPENSHACCCG=/path/to/checkout bash tools/vita/test-open-shader.sh.
+  Builds portable core with -include array workaround for pinned
+  missing header. Generates independent SPIR-V matrix+UV vertex and
+  two-color multiplication fragment fixtures, parses emitted GXP,
+  verifies deterministic byte equality and rejects bad magic.
+  Portable backend does not accept float4 clip-space passthrough at
+  this pin; richer profiles require optional SPIRV-Cross adapter.
+  No generated GXP is linked; hardware/emulator validation is still
+  required before trusting this compiler as a runtime dependency.
+  Matrix-UV GXP 352 bytes, SHA256
+  19b911aa7dd6f2de8a44c02f9fbf420d0d8197fb94a2d29dd9fc93af52b22d73.
+  Color-product GXP 240 bytes, SHA256
+  f4d1838b6cecb288eb246bd48d4087954118f98bfcbc426fe2c6771a8fdd4ad5.
+- Remaining major GPU work: render target mapping/EDRAM resolve,
+  partial scene flush on completion events, larger independent
+  state/resource stress tests, VFETCH and texture format/state
+  coverage, general shader lowering, guest IRQ/vblank/swap lifecycle.
+  Native shader acceptance and performance must be proven in Vita3K
+  or hardware; Linux reference is not emulator output or Vita FPS.
+  No title AOT or title media linked; mandatory original disc workflow
+  remains unchanged. No intermediate VPK delivered.
+
+### M12 verification
+
+- Real SDK Linux 209/209 runtime, 180/180 loader/render/storage and
+  7/7 overlay checks. Synthetic ASan/UBSan 204/204 runtime, 180/180
+  loader/render/storage and 7/7 overlays, with leak detection disabled.
+  Also verified repeated A/B/A upload identity, cache eviction with
+  held snapshot, exact half subnormal/-0, UNORM16/packed 10/10/10/2,
+  rejection of nonfinite fetch and invalid tint, pixel color and motion.
+- Host command preparation for 500 warm frames (1,000 translated draw
+  calls plus 500 clears) was 1,470 microseconds, excluding GPU,
+  rasterization, display and guest workload. No Vita FPS estimate.
+- Pinned open-shacccg smoke built from clean checkout and passed both
+  compilation runs, fail-closed malformed SPIR-V and GXP parse checks.
+- Native VitaSDK ELF32 ARM hard-float EABI5 build, VELF, FSELF and VPK
+  archive integrity passed, only generic probe with MIT libvita2d
+  license. No physical or Vita3K execution established. M12 leaves
+  installer, original media validation and import inventory unchanged.

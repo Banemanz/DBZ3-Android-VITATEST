@@ -38,6 +38,7 @@ public:
     // Reuse the identity-captured target for scanout if exact guest bytes
     // and the descriptor still match; otherwise perform the ordinary decode.
     std::shared_ptr<const Texture> scanout(const GpuRing& r,const TextureFetch& f){return cached_texture(r,f);}
+    bool unchanged_resolve(const TextureFetch&,const uint8_t*,uint32_t,const Texture&) const;
     void remember_resolve(const TextureFetch&,const uint8_t*,uint32_t,std::shared_ptr<const Texture>);
 private:
     struct TextureCache {TextureFetch desc;std::vector<uint8_t> bytes;std::shared_ptr<const Texture> texture;bool resolved=false;};

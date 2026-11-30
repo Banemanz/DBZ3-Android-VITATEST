@@ -8,6 +8,7 @@
 #include "vita_recomp/graphics_device.hpp"
 #include "vita_recomp/xenos_draw.hpp"
 #include "vita_recomp/edram.hpp"
+#include "vita_recomp/native_lower.hpp"
 #include <chrono>
 #include <cmath>
 #include "vita_recomp/screen.hpp"
@@ -1792,6 +1793,55 @@ int main(int argc,char** argv){
             check(yes.color_mask==15&&equal(yes.color[0],.15f)&&equal(yes.color[3],.3f)&&
                   equal(no.color[0],.3f)&&equal(no.color[3],.6f),"generic co-issued predicate branches and varyings");
         }
+        // Independently authored one-sampler shader: fetch varying UV,
+        // export exact sampled RGBA. Native lowering is shader-agnostic.
+        auto single=decode_program(shader({
+            1u|(2u<<12)|(1u<<16),0x2000u,0,
+            1u|(2u<<12)|(1u<<19)|(1u<<28),0x0002f688u,0x4000u,
+            write_export|mask|retain,0,(2u<<16)|(2u<<8)|maxv|(3u<<30)}),false,error);
+        if(single){
+            Frame f=clear_frame(0xff191919);
+            auto t=std::make_shared<const Texture>(Texture{2,2,{0xff2030f0,0xff20d040,0xffe04030,0xffb040d0}});
+            f.textures.push_back(t);
+            auto p=std::make_shared<ProgrammableDraw>();p->pixel=single;p->varying_mask=1;
+            p->first_vertex=uint32_t(f.vertices.size());p->samplers[0].texture=t;
+            for(unsigned k=0;k<4;++k){
+                ShaderVertex v{ShaderVec{(k&1)?1.f:-1.f,(k&2)?-1.f:1.f,.25f,1.f},{}};
+                v.varying[0]={float(k&1),float(k>>1),0,0};p->vertices.push_back(v);
+                f.vertices.push_back({0,0,0,0xffffffff,0,0});
+            }
+            Draw d{uint32_t(f.indices.size()),6,Material::color,Blend::opaque,true};d.depth=Depth::always;d.programmable=p;
+            d.stencil_front.pass=d.stencil_back.pass=StencilOp::replace;
+            d.stencil_front.reference=d.stencil_back.reference=27;
+            for(unsigned k:{0,1,2,2,1,3})f.indices.push_back(uint16_t(p->first_vertex+k));
+            f.draws.push_back(d);
+            Frame lowered=f;Draw native;
+            auto result=lower_native_draw(f,d,lowered,native);
+            check(result==NativeLower::supported&&native.material==Material::texture&&!native.programmable,
+                  "M33 portable affine sampling lowers to GXM texture pipeline");
+            if(result==NativeLower::supported){
+                lowered.draws.back()=native;
+                ReferenceSurface a,b,meta;reference_submit(f,a,64,64,false,true);reference_submit(lowered,b,64,64,false,true);
+                check(a.color.rgba==b.color.rgba&&a.depth==b.depth&&a.stencil==b.stencil,"M33 native lowering preserves reference color/depth/stencil");
+                reference_submit(clear_frame(0xff191919),meta,64,64,false,true);
+                reference_submit(lowered,meta,64,64,true,true,true);
+                check(meta.depth==b.depth&&meta.stencil==b.stencil&&meta.color.rgba.front()==0xff191919,
+                      "M33 metadata-only shadow preserves depth and stencil without fragment evaluation");
+                TargetSpec spec{0,100,64,64,64,0};ReferenceTargetRenderer hybrid(true);
+                hybrid.prepare_native(spec,false);hybrid.update_metadata(spec,lowered);
+                hybrid.adopt_native_color(spec,b.color);hybrid.discard(spec);hybrid.restore_edram_target(spec);
+                check(hybrid.snapshot(spec).rgba==b.color.rgba,"M33 native color handoff survives EDRAM retirement");
+                if(argc==2){
+                    auto image=reference_draw(lowered,320,180);
+                    std::ofstream ppm(std::string(argv[1])+".m33-native-lowering.ppm",std::ios::binary);
+                    ppm<<"P6\n320 180\n255\n";
+                    for(auto c:image){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}
+                    check(bool(ppm),"M33 synthetic native-lowering reference image");
+                }
+            }
+            p->vertices.back().position[3]=2;
+            check(lower_native_draw(f,d,lowered,native)==NativeLower::unsupported,"M33 varying W cannot lower to stock shader");
+        }else check(false,"M33 single texture shader decodes");
         auto multi=shader({
             1u|(3u<<12)|(5u<<16),0x2000u,0,
             1u|(2u<<12)|(1u<<19),0x0002f688u,0x4000u,
@@ -2000,7 +2050,9 @@ int main(int argc,char** argv){
                 desc.min_filter==Filter::point&&desc.border==0xffffffffu;
         }
         check(sampler_ok,"64 sampler address pairs and independent base-map min/mag");
-        set(0x4803,(0x688u<<1));rejects([&]{(void)texture_fetch(ring,0);},"active mip chain remains explicit");
+        set(0x4803,(0x688u<<1));check(texture_fetch(ring,0).width==640,"base-level approximation accepts eligible mip chain");
+        set(0x4804,(7u<<6)|(1u<<2));rejects([&]{(void)texture_fetch(ring,0);},"nonzero minimum LOD needs mip data");
+        set(0x4804,(7u<<6)|(17u<<12));
         set(0x4803,(0x688u<<1)|(2u<<23));set(0x4805,0x200u|0x800u);
         auto packed=texture_fetch(ring,0);
         check(packed.packed&&packed.width==640&&packed.height==480,"packed flag is inert before the mip tail");

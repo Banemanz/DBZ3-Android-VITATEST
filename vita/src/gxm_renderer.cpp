@@ -2,6 +2,7 @@
 #include "vita_recomp/graphics_device.hpp"
 #include "vita_recomp/xenos_draw.hpp"
 #include "vita_recomp/edram.hpp"
+#include "vita_recomp/native_lower.hpp"
 #include <algorithm>
 #include <cmath>
 #include <psp2/gxm.h>
@@ -524,7 +525,17 @@ public:
         // with aliases and remain valid independently of the render target.
         sceGxmFinish(ctx);targets.erase(it);prune_aliases();
     }
-    void submit(const TargetSpec& spec,const Frame& f,bool preserve){
+    void seed_color(const TargetSpec& spec,const Texture& image){
+        auto& t=ensure(spec,false);
+        if(image.width!=spec.width||image.height!=spec.height||image.depth24)
+            throw std::invalid_argument("native seed dimensions");
+        auto* dst=static_cast<uint32_t*>(t.storage[t.current]->data);
+        for(uint32_t y=0;y<spec.height;++y)
+            std::copy_n(image.rgba.data()+size_t(y)*spec.width,spec.width,dst+size_t(y)*t.pitch);
+        t.valid=true;
+    }
+    void submit(const TargetSpec& spec,const Frame& f,bool preserve,
+                std::optional<std::pair<float,uint8_t>> reset_depth={}){
         prune_aliases();
         auto& t=ensure(spec,preserve);
         if(preserve&&!t.valid)throw std::logic_error("native target has no prior contents");
@@ -537,8 +548,10 @@ public:
             slots[i]=!t.storage[i]?ColorSlot::vacant:t.storage[i].use_count()==1?ColorSlot::reusable:ColorSlot::pinned;
         unsigned next=choose_color_slot(slots,t.current,restore);
         if(slots[next]!=ColorSlot::reusable)t.allocate_color(next);
-        if(!preserve){sceGxmDepthStencilSurfaceSetBackgroundDepth(&t.depth,1.f);sceGxmDepthStencilSurfaceSetBackgroundStencil(&t.depth,0);}
-        sceGxmDepthStencilSurfaceSetForceLoadMode(&t.depth,preserve?SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED:SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
+        if(reset_depth||!preserve){const auto seed=reset_depth.value_or(std::make_pair(1.f,uint8_t(0)));
+            sceGxmDepthStencilSurfaceSetBackgroundDepth(&t.depth,seed.first);
+            sceGxmDepthStencilSurfaceSetBackgroundStencil(&t.depth,seed.second);}
+        sceGxmDepthStencilSurfaceSetForceLoadMode(&t.depth,preserve&&!reset_depth?SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED:SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
         scene(&f,t.rt,&t.color[next],&t.depth,nullptr,spec.width,spec.height,seed,seed&&preserve?&t.image[t.current]:nullptr);
         t.current=next;t.valid=true;
     }
@@ -590,8 +603,26 @@ struct GxmBackend::Impl {
     Renderer renderer;
     void* restore=nullptr;
     ReferenceTargetRenderer shadow{true};
-    std::vector<TargetSpec> native_targets;
-    bool software=false;
+    struct NativeState {TargetSpec spec;bool depth_valid;};
+    std::vector<NativeState> native_targets;
+    size_t native_draws=0,cpu_draws=0,transfers=0,frames=0;
+    auto find(const TargetSpec& spec){
+        return std::find_if(native_targets.begin(),native_targets.end(),[&](const auto& t){return t.spec==spec;});
+    }
+    bool active(const TargetSpec& spec){return find(spec)!=native_targets.end();}
+    void retire(const TargetSpec& spec,bool preserve=true){
+        auto it=find(spec);if(it==native_targets.end())return;
+        if(preserve){shadow.adopt_native_color(spec,renderer.snapshot(spec));++transfers;}
+        renderer.discard(spec);native_targets.erase(it);
+    }
+    void report(FILE* log){
+        ++frames;
+        if(log&&(frames<=3||frames%30==0)){
+            std::fprintf(log,"GPU HYBRID frames=%u native_draws=%u cpu_draws=%u color_handoffs=%u\n",
+                unsigned(frames),unsigned(native_draws),unsigned(cpu_draws),unsigned(transfers));
+            std::fflush(log);
+        }
+    }
     explicit Impl(void* p):restore(p){if(!p)throw std::invalid_argument("restore framebuffer required");renderer.init();}
     ~Impl(){if(restore){try{renderer.finish_display();present_display(restore);}catch(...){}}}
 };
@@ -602,63 +633,114 @@ GxmBackend::Impl& GxmBackend::ensure(){
 }
 GxmBackend::~GxmBackend()=default;
 void GxmBackend::draw(const Frame& frame){ensure().renderer.draw(frame);}
-void GxmBackend::switch_software(Impl& b){
-    if(b.software)return;
-    // Shadow target contents (including depth/stencil) already exist;
-    // all native surfaces are retired before raw physical ownership changes.
-    for(const auto& t:b.native_targets)b.renderer.discard(t);
-    b.native_targets.clear();b.software=true;
-    if(log_){std::fprintf(log_,"AOT GRAPHICS PROGRAMMABLE CPU FALLBACK (GXM SCANOUT)\n");std::fflush(log_);}
-}
 void GxmBackend::restore_edram_target(const TargetSpec& spec){
     if(!programmable_)throw std::logic_error("EDRAM transfer unavailable");
-    auto& b=ensure();switch_software(b);b.shadow.restore_edram_target(spec);
+    ensure().shadow.restore_edram_target(spec);
 }
 void GxmBackend::clear_region(const TargetSpec& spec,Scissor rect,std::optional<uint32_t> color,
                               std::optional<std::pair<float,uint8_t>> depth){
     if(!programmable_)throw std::logic_error("partial clear unavailable");
-    auto& b=ensure();switch_software(b);b.shadow.clear_region(spec,rect,color,depth);
+    auto& b=ensure();
+    // Full overwrite makes the old native color irrelevant.
+    bool full=color&&rect.left==0&&rect.top==0&&rect.right==spec.width&&rect.bottom==spec.height;
+    b.retire(spec,!full);b.shadow.clear_region(spec,rect,color,depth);
 }
 std::shared_ptr<const Texture> GxmBackend::resolve_samples(const TargetSpec& spec,uint8_t sample,bool depth){
     auto& b=ensure();
-    if(depth&&programmable_)switch_software(b);
-    if(b.software)return b.shadow.resolve_samples(spec,sample,depth);
+    if(programmable_&&(depth||!b.active(spec)))return b.shadow.resolve_samples(spec,sample,depth);
     if(depth)throw std::logic_error("depth resolve unavailable");
     return b.renderer.capture(spec);
 }
 void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve){
     auto& b=ensure();
-    if(programmable_){
-        bool generic=std::any_of(frame.draws.begin(),frame.draws.end(),[](const Draw& d){return bool(d.programmable);});
-        if(generic&&!b.software)switch_software(b);
-        b.shadow.submit(spec,frame,preserve);
-        if(b.software)return;
+    if(!programmable_){b.renderer.submit(spec,frame,preserve);return;}
+    validate(frame);
+    if(!preserve)b.retire(spec,false);
+    b.shadow.prepare_native(spec,preserve);
+    // A single GXM color plane cannot represent divergent physical MSAA
+    // samples. Keep those targets in the EDRAM-aware reference path.
+    if(spec.samples_log2){
+        b.retire(spec);b.shadow.submit(spec,frame,true);b.cpu_draws+=frame.draws.size();return;
     }
-    b.renderer.submit(spec,frame,preserve);
-    if(programmable_&&std::find(b.native_targets.begin(),b.native_targets.end(),spec)==b.native_targets.end())b.native_targets.push_back(spec);
+    Frame native=frame,cpu=frame;
+    native.draws.clear();cpu.draws.clear();
+    std::vector<Draw> lowered(frame.draws.size());
+    std::vector<NativeLower> plans;plans.reserve(frame.draws.size());
+    for(size_t i=0;i<frame.draws.size();++i)
+        plans.push_back(lower_native_draw(frame,frame.draws[i],native,lowered[i]));
+    size_t first=0;
+    while(first<plans.size()){
+        if(plans[first]==NativeLower::invisible){++first;continue;}
+        bool gpu=plans[first]==NativeLower::supported;
+        size_t end=first+1;
+        while(end<plans.size()&&(plans[end]==NativeLower::invisible||(plans[end]==NativeLower::supported)==gpu))++end;
+        std::optional<std::pair<float,uint8_t>> seed;
+        auto existing=b.find(spec);
+        if(gpu){
+            native.draws.clear();
+            bool needs_depth=false;
+            for(size_t i=first;i<end;++i)if(plans[i]==NativeLower::supported){
+                native.draws.push_back(lowered[i]);needs_depth|=native_needs_depth(lowered[i]);
+            }
+            if(existing==b.native_targets.end()||!existing->depth_valid){
+                if(needs_depth){
+                    seed=b.shadow.uniform_depth(spec);
+                    if(!seed)gpu=false; // preserve nonuniform depth via reference path
+                }
+            }
+        }
+        if(gpu){
+            // Trim unreferenced guest textures before GXM upload. Native
+            // vertex/index ranges retain their original indices.
+            Frame batch=native;batch.textures.clear();
+            for(auto& d:batch.draws)if(d.material==Material::texture&&d.texture_slot){
+                auto tex=native.textures.at(d.texture_slot-1);
+                auto it=std::find(batch.textures.begin(),batch.textures.end(),tex);
+                if(it==batch.textures.end()){batch.textures.push_back(tex);d.texture_slot=uint16_t(batch.textures.size());}
+                else d.texture_slot=uint16_t(it-batch.textures.begin()+1);
+            }
+            bool cold=existing==b.native_targets.end();
+            if(cold){
+                if(fully_overwrites_target(batch))b.renderer.submit(spec,batch,false,seed);
+                else{b.renderer.seed_color(spec,b.shadow.snapshot(spec));++b.transfers;
+                    b.renderer.submit(spec,batch,true,seed.value_or(std::make_pair(1.f,uint8_t(0))));}
+                b.native_targets.push_back({spec,bool(seed)});
+            }else{
+                b.renderer.submit(spec,batch,true,seed);
+                if(seed)existing->depth_valid=true;
+            }
+            // Metadata raster never executes a guest fragment shader.
+            if(std::any_of(batch.draws.begin(),batch.draws.end(),native_writes_depth))b.shadow.update_metadata(spec,batch);
+            if(!b.native_draws&&log_){std::fprintf(log_,"AOT GRAPHICS HYBRID NATIVE GXM DRAW\n");std::fflush(log_);}
+            b.native_draws+=batch.draws.size();
+        }else{
+            b.retire(spec);cpu.draws.clear();
+            for(size_t i=first;i<end;++i)if(plans[i]!=NativeLower::invisible)cpu.draws.push_back(frame.draws[i]);
+            if(!b.cpu_draws&&log_){std::fprintf(log_,"AOT GRAPHICS HYBRID REFERENCE DRAW\n");std::fflush(log_);}
+            b.shadow.submit(spec,cpu,true);b.cpu_draws+=cpu.draws.size();
+        }
+        first=end;
+    }
 }
 void GxmBackend::discard(const TargetSpec& spec){
     auto& b=ensure();
-    if(programmable_)b.shadow.discard(spec);
-    if(!b.software){
-        b.renderer.discard(spec);
-        auto it=std::find(b.native_targets.begin(),b.native_targets.end(),spec);
-        if(it!=b.native_targets.end())b.native_targets.erase(it);
-    }
+    if(programmable_){b.retire(spec);b.shadow.discard(spec);}
+    else b.renderer.discard(spec);
 }
 void GxmBackend::clear_depth(const TargetSpec& spec,float value,uint8_t stencil){
     auto& b=ensure();
-    if(programmable_)b.shadow.clear_depth(spec,value,stencil);
-    if(!b.software)b.renderer.clear_depth(spec,value,stencil);
+    if(programmable_){b.shadow.clear_depth(spec,value,stencil);
+        auto it=b.find(spec);if(it!=b.native_targets.end()){b.renderer.clear_depth(spec,value,stencil);it->depth_valid=true;}}
+    else b.renderer.clear_depth(spec,value,stencil);
 }
-Texture GxmBackend::snapshot(const TargetSpec& spec){auto& b=ensure();return b.software?b.shadow.snapshot(spec):b.renderer.snapshot(spec); }
-std::shared_ptr<const Texture> GxmBackend::capture(const TargetSpec& spec){auto& b=ensure();return b.software?b.shadow.capture(spec):b.renderer.capture(spec); }
+Texture GxmBackend::snapshot(const TargetSpec& spec){auto& b=ensure();return !programmable_||b.active(spec)?b.renderer.snapshot(spec):b.shadow.snapshot(spec);}
+std::shared_ptr<const Texture> GxmBackend::capture(const TargetSpec& spec){auto& b=ensure();return !programmable_||b.active(spec)?b.renderer.capture(spec):b.shadow.capture(spec);}
 bool GxmBackend::present(std::shared_ptr<const Texture> image){
-    draw(texture_frame(std::move(image)));return true;
+    draw(texture_frame(std::move(image)));if(programmable_)ensure().report(log_);return true;
 }
-bool GxmBackend::present_frame(const Frame& frame){ensure().renderer.draw(frame,true);return true;}
-void GxmBackend::present_target(const TargetSpec& spec){auto& b=ensure();if(b.software)present(b.shadow.capture(spec));else b.renderer.present_target(spec); }
-bool GxmBackend::software_mode()const noexcept{return impl_&&impl_->software;}
+bool GxmBackend::present_frame(const Frame& frame){auto& b=ensure();b.renderer.draw(frame,true);if(programmable_)b.report(log_);return true;}
+void GxmBackend::present_target(const TargetSpec& spec){auto& b=ensure();if(programmable_&&!b.active(spec))present(b.shadow.capture(spec));else{b.renderer.present_target(spec);if(programmable_)b.report(log_);}}
+bool GxmBackend::software_mode()const noexcept{return impl_&&impl_->cpu_draws!=0;}
 size_t GxmBackend::native_resolve_samples()const noexcept{return impl_?impl_->renderer.native_resolve_samples():0;}
 GxmSceneStats show_gxm_scene(GxmBackend& backend){
     EdramFixture fixture(backend);

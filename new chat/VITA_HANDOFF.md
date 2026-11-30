@@ -1691,3 +1691,32 @@ imports), `../VitaRecomp-M32-Local-AOT.vpk`, 5413881 bytes,
 SHA256 3cdb124c9c6e54b8c5eee4560e91eb028e09eb635ad07b4a1d54c548d85e55c4.
 Build log `out/vita/m32-release.log`; archive and linked AOT map
 verified. Install over VRTP00001 while preserving verified media.
+
+## M33 — hybrid native rendering
+
+Owner M32 screenshot confirms a visible loading-screen sprite in Vita3K;
+frame time remains multiple seconds. No gameplay or physical Vita
+performance claim. Keep target 960x544 and the original ISO verification.
+
+M33 adds `vita/src/native_lower.cpp` / `native_lower.hpp`: conservative
+affine symbolic pixel lowering to stock GXM shaders. GXM backend
+transition is now per contiguous native draw run and target rather than
+permanent global CPU fallback. CPU shadow tracks only depth/stencil
+metadata for native draws; actual color is copied across CPU/native
+handoffs and raw EDRAM retirement. Depth is seeded only when uniform.
+Unsupported shaders and MSAA targets use the reference path. Identity
+resolve retiling is skipped only on exact image and destination-byte
+match; eligible mip chains use base level. `GPU HYBRID` counters tell us
+whether actual title draws enter the hardware path. See vita/README.md
+for limits and sources. Continue with generic shader-to-GXP lowering,
+GPU resource lifetime/batching and actual frame-level texture/ALU
+coverage; don't mask failures or assume this is already real-time.
+Never place private AOT or disc data in GitHub.
+
+M33 Linux tests: 293/293 runtime, 400/400 loader/graphics, 11 tooling
+checks, ARM math and backing shim all passed. Owner-only test package
+`../VitaRecomp-M33-Local-AOT.vpk` (5429478 bytes; SHA-256
+5843ab2fee3b3db7a7c96904f535371980ccf27a0bdfcdc45d1e0124e77010c0).
+Synthetic reference `../VitaRecomp-M33-Native-Lowering-Reference.png`.
+Native GXM runs compile and link but Vita3K must verify actual execution;
+report the existing GPU FRAME timing and new GPU HYBRID counters.

@@ -145,7 +145,7 @@ struct ReferenceSurface {
     // bits8..15 stencil write bits. Used by physical EDRAM backing.
     std::vector<uint16_t> writes;
 };
-void reference_submit(const Frame&,ReferenceSurface&,uint32_t w,uint32_t h,bool preserve,bool track_writes=false);
+void reference_submit(const Frame&,ReferenceSurface&,uint32_t w,uint32_t h,bool preserve,bool track_writes=false,bool metadata_only=false);
 Frame clear_frame(uint32_t rgba);
 // Proof for the leading two triangles: can skip preservation of prior color.
 bool fully_overwrites_target(const Frame&) noexcept;
@@ -200,7 +200,6 @@ private:
     bool programmable_;
     FILE* log_;
     Impl& ensure();
-    void switch_software(Impl&);
 };
 struct GxmSceneStats {size_t frames,submits,resolves,resolve_hits,native_samples,presents;};
 GxmSceneStats show_gxm_scene(GxmBackend&);

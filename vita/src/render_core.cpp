@@ -371,7 +371,7 @@ std::optional<PlaneClear> uniform_plane_clear(const Frame& f,std::optional<Plane
     if(known!=7u)return {};
     return value;
 }
-void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32_t h,bool preserve,bool track_writes){
+void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32_t h,bool preserve,bool track_writes,bool metadata_only){
     validate(f);if(!bounded_surface(w,h))throw std::invalid_argument("invalid reference target");
     auto& pixels=surface.color.rgba;auto& depth=surface.depth;auto& stencil=surface.stencil;
     if(preserve){
@@ -443,6 +443,11 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                 return true;
             };
             if(early&&!tests())continue;
+            if(metadata_only){
+                if(!early)throw std::logic_error("discarding shader in metadata-only raster");
+                if(d.depth_write){depth[at]=z;if(track_writes)writes[at]|=16u;}
+                continue;
+            }
             // Attributes are perspective-correct; depth is post-divide linear.
             float wa=0,wb=0,wc=0;
             if(!constant.eligible){
@@ -502,9 +507,16 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
         }
     };
     for(const auto& d:f.draws){
+        if(metadata_only){
+            const auto writes_stencil=[](const StencilFace& s){return s.write_mask&&
+                (s.fail!=StencilOp::keep||s.pass!=StencilOp::keep||s.depth_fail!=StencilOp::keep);};
+            if(!d.depth_write&&!writes_stencil(d.stencil_front)&&!writes_stencil(d.stencil_back))continue;
+            if(d.alpha_test||(d.programmable&&d.programmable->pixel&&d.programmable->pixel->may_discard))
+                throw std::invalid_argument("discarding metadata draw");
+        }
         // Full-screen solid color fills are common in D3D clears and
         // resolve resets. Preserve depth/stencil and partial write masks.
-        if(d.material==Material::color&&!d.tinted&&!d.depth_write&&d.color_mask==15&&
+        if(!metadata_only&&d.material==Material::color&&!d.tinted&&!d.depth_write&&d.color_mask==15&&
            d.stencil_front.pass==StencilOp::keep&&d.stencil_back.pass==StencilOp::keep&&
            effective_blend_word(d)==0x00010001&&full_quad(f,d)){
             const uint32_t color=f.vertices[f.indices[d.first]].rgba;

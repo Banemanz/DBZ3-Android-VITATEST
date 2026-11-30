@@ -119,7 +119,9 @@ TextureFetch texture_fetch(const GpuRing& ring,unsigned slot){
         throw std::invalid_argument("unsupported texture integer/exponent/storage border state");
     const unsigned mip=(v[3]>>23)&3,aniso=(v[3]>>25)&7;
     // A missing mip address means base level only (ReXGlue GetSubresourcesFromFetchConstant).
-    if(mip==3||((v[5]&0xfffff000u)&&(((v[4]>>2)&15)||(mip!=2&&((v[4]>>6)&15)))))
+    // At native 544p prefer a level-zero approximation when it is eligible.
+    // A nonzero minimum LOD still requires actual mip data.
+    if(mip==3||((v[5]&0xfffff000u)&&((v[4]>>2)&15)))
         throw std::invalid_argument("active texture mip chain");
     if(aniso>1)throw std::invalid_argument("active anisotropic texture filter");
     if((v[5]&3u)>1u)

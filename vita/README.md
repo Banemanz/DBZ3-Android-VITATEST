@@ -1426,3 +1426,59 @@ packed-tail pattern and rendered 320x320 reference image. Its 256 decoded
 source pixels match independently computed expected colors. The second
 synthetic shader benchmark measured 10,914 us versus 64,977 us (~6x)
 under concurrent ARM build load.
+
+## M33 — per-target hybrid native GXM and bounded resolve reuse
+
+M32 owner Vita3K screenshot shows the loading-screen sprite (not verified
+gameplay), with multi-second frame latency. The global permanent CPU
+fallback was the wrong granularity: a single unsupported pixel shader
+should not force all subsequent compatible draws to run in software.
+
+* `native_lower` symbolically follows decoded Xenos shader instructions,
+  including temporary registers, source modifiers, paired exports,
+  boolean clauses, fetch swizzles, base-level filters and signed
+  half-texel offsets. It recognizes constant color, U8-exact interpolated
+  color and single-sampler affine UV / multiplicative tint expressions.
+  The stock libvita2d GXP shaders execute the proven expression on GXM.
+  Unknown operations affecting the output, predicates, discard, mixed
+  samples, unsupported addressing and variable W remain explicit
+  reference-path draws; no title shader signatures are embedded.
+* Native runs group contiguous compatible draws. Native color is
+  authoritative; per-target reference metadata tracks only depth/stencil
+  writes and tests, not redundant CPU fragment shading. Handoffs copy
+  color only when needed, preserving it through physical EDRAM
+  retirement, resolve and alias changes. A native depth surface starts
+  from a known uniform depth/stencil seed; nonuniform depth that cannot
+  be imported losslessly selects reference rendering. Single-sample
+  targets are eligible; multisample targets still retain the established
+  representative-sample/physical backing model. Native raster edge and
+  depth precision differences versus the reference metadata raster
+  require owner emulator validation.
+* Trim unused native textures per run. Repeated identity resolves compare
+  both decoded pixels and the exact existing guest memory bytes before
+  eliding the tiled write: stale/mutated guest buffers cannot be skipped.
+* Base-level mip approximation now admits eligible chains with minimum
+  LOD zero; nonzero minimum LOD and invalid mip modes remain explicit.
+  This is a quality/performance compromise, not full mipmap support.
+* `GPU HYBRID` logs cumulative native draws, CPU draws and color handoffs
+  alongside M32's existing frame timing windows. More counts do not
+  themselves establish GPU frame throughput.
+
+Native shader programs are pinned generic MIT libvita2d shaders
+(a8f15ab09d5233f0a4e4ad0e8f6ade0da888cbed); VitaSDK GXM surface,
+shader-patcher and depth APIs provide the target-side implementation.
+This is not a complete Xenos-to-USSE shader compiler. It does not yet
+solve general varying-W 3D geometry, per-pixel alpha discard, complex
+multi-sampler ALU or synchronized CPU/GPU resource hazards; CPU fallback
+remains necessary. No changes to ISO verification or game assets.
+
+Linux validation: 293/293 runtime, 400/400 loader/graphics, 11 tooling
+checks, 124584 ARM math cases and the native backing shim passed.
+The independent one-sampler fixture compares original programmable
+and lowered color/depth/stencil arrays exactly, tests metadata-only
+rendering and physical EDRAM color roundtrip, and rejects varying W.
+The synthetic 640x480 constant-shader benchmark (M32 hoist) measured
+6.816 ms versus 49.960 ms on this host. This is not a Vita FPS result.
+The M33 ARM hard-float VPK archive validates and includes local AOT
+mappings privately; the reference PNG displays the synthetic four-color
+texture fixture, not a GPU or in-game capture.

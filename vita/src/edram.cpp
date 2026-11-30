@@ -223,16 +223,62 @@ void ReferenceTargetRenderer::submit(const TargetSpec& t,const Frame& f,bool pre
     }
     reference_submit(f,it->surface,t.width,t.height,preserve,bool(backing_));++submissions_;
 }
+void ReferenceTargetRenderer::prepare_native(const TargetSpec& t,bool preserve){
+    auto it=std::find_if(targets_.begin(),targets_.end(),[&](const auto& e){return e.spec==t;});
+    if(it==targets_.end()){
+        if(preserve)throw std::invalid_argument("new hybrid target preservation");
+        (void)open_target(t);return;
+    }
+    if(!preserve){
+        auto& s=it->surface;
+        std::fill(s.color.rgba.begin(),s.color.rgba.end(),initial_color);
+        std::fill(s.depth.begin(),s.depth.end(),1.f);std::fill(s.stencil.begin(),s.stencil.end(),0);
+        if(backing_)std::fill(s.writes.begin(),s.writes.end(),0xff1fu);
+    }
+}
+void ReferenceTargetRenderer::adopt_native_color(const TargetSpec& t,Texture image){
+    if(t.samples_log2||image.width!=t.width||image.height!=t.height||
+       image.rgba.size()!=size_t(t.width)*t.height||image.depth24)
+        throw std::invalid_argument("invalid native color handoff");
+    for(auto& e:targets_)if(e.spec==t){
+        e.surface.color=std::move(image);
+        // For one physical sample per pixel, every lane equals the
+        // authoritative native plane, including preserved old pixels.
+        if(backing_)for(auto& dirty:e.surface.writes)dirty|=15u;
+        return;
+    }
+    throw std::invalid_argument("unknown native color target");
+}
+std::optional<std::pair<float,uint8_t>> ReferenceTargetRenderer::uniform_depth(const TargetSpec& t) const{
+    for(const auto& e:targets_)if(e.spec==t){
+        const auto& s=e.surface;
+        const auto z=s.depth.front();const auto st=s.stencil.front();
+        if(std::all_of(s.depth.begin(),s.depth.end(),[&](float v){return v==z;})&&
+           std::all_of(s.stencil.begin(),s.stencil.end(),[&](uint8_t v){return v==st;}))return std::make_pair(z,st);
+        return {};
+    }
+    throw std::invalid_argument("unknown native depth target");
+}
+void ReferenceTargetRenderer::update_metadata(const TargetSpec& t,const Frame& f){
+    for(auto& e:targets_)if(e.spec==t){
+        reference_submit(f,e.surface,t.width,t.height,true,bool(backing_),true);return;
+    }
+    throw std::invalid_argument("unknown native metadata target");
+}
 void ReferenceTargetRenderer::clear_region(const TargetSpec& t,Scissor r,std::optional<uint32_t> color,
                                           std::optional<std::pair<float,uint8_t>> depth){
     if(r.left>r.right||r.top>r.bottom||r.right>t.width||r.bottom>t.height)
         throw std::invalid_argument("target clear bounds");
     for(auto& entry:targets_)if(entry.spec==t){
         auto& s=entry.surface;
-        for(uint32_t y=r.top;y<r.bottom;++y)for(uint32_t x=r.left;x<r.right;++x){
-            size_t i=size_t(y)*t.width+x;
-            if(color){s.color.rgba[i]=*color;if(backing_)s.writes[i]|=15;}
-            if(depth){s.depth[i]=depth->first;s.stencil[i]=depth->second;if(backing_)s.writes[i]|=0xff10;}
+        for(uint32_t y=r.top;y<r.bottom;++y){
+            size_t i=size_t(y)*t.width+r.left,n=r.right-r.left;
+            if(color)std::fill_n(s.color.rgba.begin()+i,n,*color);
+            if(depth){std::fill_n(s.depth.begin()+i,n,depth->first);std::fill_n(s.stencil.begin()+i,n,depth->second);}
+            if(backing_){
+                uint16_t mask=(color?15u:0u)|(depth?0xff10u:0u);
+                for(size_t j=0;j<n;++j)s.writes[i+j]|=mask;
+            }
         }
         ++submissions_;return;
     }
@@ -554,7 +600,8 @@ bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
     // 8-pixel resolve alignment guarantees four-pixel contiguous segments.
     // One tiled-address calculation per 16 bytes; common 8-in-32 mode
     // becomes four word byte swaps, with no per-byte scattered stores.
-    for(uint32_t y=rect.y0;y<rect.y1;++y)for(uint32_t x=rect.x0;x<rect.x1;x+=4){
+    const bool unchanged=identity&&pending_.unchanged_resolve(dest,out,span,image);
+    if(!unchanged)for(uint32_t y=rect.y0;y<rect.y1;++y)for(uint32_t x=rect.x0;x<rect.x1;x+=4){
         uint32_t at=xenos_tiled_offset(x,y,tiled_pitch,4);
         if(at>span-16)throw std::logic_error("resolve tile extent invariant");
         const auto src=image.rgba.data()+size_t(y)*spec.width+x;

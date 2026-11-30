@@ -33,7 +33,7 @@ if [[ -n "${VITA_GXM_SHADERS:-}" ]]; then
     test "$(git -C "$VITA_GXM_SHADERS" rev-parse HEAD)" = a8f15ab09d5233f0a4e4ad0e8f6ade0da888cbed
     shader_dir="$VITA_GXM_SHADERS/libvita2d/shader/compiled"
     FLAGS+=(-DVITA_RECOMP_GXM)
-    EXTRA_SOURCES+=(vita/src/gxm_renderer.cpp vita/src/render_core.cpp vita/src/graphics_device.cpp vita/src/xenos_fetch.cpp vita/src/xenos_shader.cpp vita/src/xenos_program.cpp vita/src/xenos_draw.cpp vita/src/edram.cpp)
+    EXTRA_SOURCES+=(vita/src/gxm_renderer.cpp vita/src/render_core.cpp vita/src/graphics_device.cpp vita/src/xenos_fetch.cpp vita/src/xenos_shader.cpp vita/src/xenos_program.cpp vita/src/native_lower.cpp vita/src/xenos_draw.cpp vita/src/edram.cpp)
     for name in color_v color_f texture_v texture_f texture_tint_f; do
         test -f "$shader_dir/${name}_gxp.o"
         EXTRA_SOURCES+=("$shader_dir/${name}_gxp.o")

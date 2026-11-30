@@ -188,6 +188,13 @@ void XenosDrawBridge::cache_texture(const TextureFetch& desc,const uint8_t* byte
     }
     textures_.push_back({desc,std::vector<uint8_t>(bytes,bytes+extent),std::move(tex),resolved});texture_bytes_+=add;
 }
+bool XenosDrawBridge::unchanged_resolve(const TextureFetch& desc,const uint8_t* bytes,uint32_t extent,const Texture& image) const{
+    for(const auto& entry:textures_)if(entry.resolved&&same_texture(entry.desc,desc)&&
+        entry.bytes.size()==extent&&entry.texture->width==image.width&&entry.texture->height==image.height&&
+        (entry.texture.get()==&image||entry.texture->rgba==image.rgba)&&
+        !std::memcmp(entry.bytes.data(),bytes,extent))return true;
+    return false;
+}
 void XenosDrawBridge::remember_resolve(const TextureFetch& desc,const uint8_t* bytes,uint32_t extent,
                                      std::shared_ptr<const Texture> tex){
     if(!tex||!bytes||desc.format!=TextureFormat::rgba8||!desc.tiled||desc.swizzle!=0x688||

@@ -25,6 +25,11 @@ public:
     void restore_edram_target(const TargetSpec&) override;
     void clear_region(const TargetSpec&,Scissor,std::optional<uint32_t>,std::optional<std::pair<float,uint8_t>>) override;
     std::shared_ptr<const Texture> resolve_samples(const TargetSpec&,uint8_t,bool) override;
+    // Hybrid renderer: native color is authoritative until a CPU transition.
+    void prepare_native(const TargetSpec&,bool preserve);
+    void adopt_native_color(const TargetSpec&,Texture);
+    std::optional<std::pair<float,uint8_t>> uniform_depth(const TargetSpec&) const;
+    void update_metadata(const TargetSpec&,const Frame&);
     size_t backing_bytes()const noexcept{return backing_?backing_->bytes():0;}
     void submit(const TargetSpec&,const Frame&,bool preserve) override;
     Texture snapshot(const TargetSpec&) override;

@@ -9,14 +9,26 @@ for tool in arm-vita-eabi-g++ arm-vita-eabi-readelf vita-elf-create vita-make-fs
     [[ -x "$BIN/$tool" ]] || { echo "Missing $BIN/$tool" >&2; exit 1; }
 done
 FLAGS=(-std=c++17)
+EXTRA_SOURCES=()
 if [[ -n "${VITA_REXSDK:-}" ]]; then
     python3 tools/vita/prepare_sdk_headers.py "$VITA_REXSDK" "$OUT/sdk-headers"
     test -f "$VITA_REXSDK/thirdparty/simde/simde/x86/sse2.h"
-    FLAGS=(-std=c++23 -DVITA_RECOMP_REAL_CONTEXT -isystem "$OUT/sdk-headers" -isystem "$VITA_REXSDK/thirdparty/simde")
+    python3 tools/vita/prepare_test_pch.py "$VITA_REXSDK" out/vita/fixture_pch.h
+    EXTRA_SOURCES=(vita/tests/real_pch_fixture.cpp)
+    FLAGS=(-I out/vita -std=c++23 -DVITA_RECOMP_REAL_CONTEXT -isystem "$OUT/sdk-headers" -isystem "$VITA_REXSDK/thirdparty/simde")
+    MSPACK="$VITA_REXSDK/thirdparty/libmspack/cabextract/mspack"
+    test -f "$MSPACK/lzxd.c"
+    # Reuse the original Android decoder, but compile only the small LZX
+    # dependency and the decoder, not the Android runtime. No title data.
+    "$BIN/arm-vita-eabi-gcc" -O2 -w -c "$MSPACK/lzxd.c" -I"$MSPACK" -o "$OUT/lzxd-vita.o"
+    "$BIN/arm-vita-eabi-g++" -O2 -std=c++20 -w -c app/src/main/cpp/loader/xex_image.cpp \
+      -I"$VITA_REXSDK/thirdparty" -I"$MSPACK" -o "$OUT/xex-image-vita.o"
+    FLAGS+=(-DVITA_RECOMP_OWNED_IMAGE -I app/src/main/cpp/loader)
+    EXTRA_SOURCES+=(vita/src/owned_image.cpp "$OUT/lzxd-vita.o" "$OUT/xex-image-vita.o")
 fi
 "$BIN/arm-vita-eabi-g++" "${FLAGS[@]}" -O2 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
   -ffp-contract=off -Wall -Wextra -Werror -I vita/include -I vita/tests \
-  vita/src/guest_memory.cpp vita/tests/self_test.cpp vita/src/vita_main.cpp \
+  vita/src/guest_memory.cpp vita/src/disc_io.cpp vita/src/image_loader.cpp vita/src/xex_layout.cpp vita/src/data_check.cpp vita/src/media_install.cpp vita/src/screen.cpp vita/tests/self_test.cpp "${EXTRA_SOURCES[@]}" vita/src/vita_main.cpp \
   -Wl,-Map,"$OUT/armv7-probe.map" -o "$OUT/armv7-probe.elf" \
   -lSceDisplay_stub -lSceCtrl_stub -lSceSysmem_stub -lSceIofilemgr_stub -lSceProcessmgr_stub -lSceKernelThreadMgr_stub
 "$BIN/arm-vita-eabi-readelf" -h "$OUT/armv7-probe.elf" | tee "$OUT/armv7-probe-elf.txt"

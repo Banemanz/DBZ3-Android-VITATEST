@@ -92,7 +92,54 @@ def adapt_pch(text, name):
 #define REX_MEMORY_SIZE 0x100000000ull
 
 '''
-    return text[:start]+replacement+text[end:]
+    text = text[:start]+replacement+text[end:]
+    # The standalone generated PCH must not pull Android/desktop kernel,
+    # logger or MMIO implementation headers into the ARMv7 compilation.
+    sdk_headers = ("rex/ppc.h", "rex/image_info.h", "rex/logging.h",
+                   "rex/chrono/clock.h", "rex/perf/counter.h",
+                   "rex/thread/mutex.h", "rex/system/mmio_handler.h")
+    if "#include <rex/ppc.h>" in text:
+        for h in sdk_headers:
+            if text.count(f"#include <{h}>") != 1:
+                raise ValueError(f"{name}: changed PCH SDK include {h}")
+            text = text.replace(f"#include <{h}>", "", 1)
+        insert = """#include <rex/types.h>
+#include <rex/ppc/context.h>
+#include <rex/ppc/func.h>
+#include <rex/ppc/intrinsics.h>
+#include <rex/image_info.h>
+#include <vita_recomp/host_services.hpp>
+#include <cstring>
+"""
+        # Place after the generated flag definitions but before function types.
+        text = text.replace("// Image Info", insert + "\n// Image Info", 1)
+        text = text.replace("rex::chrono::Clock::QueryGuestTickCount()", "::vita_recomp::guest_timebase()")
+        # Clang accepts the template's attribute placement, but Vita GCC
+        # rejects it. Keep the real weak alias (not a second function body).
+        alias = '  __attribute__((alias("__imp__" #name)))'
+        weak = '  __attribute__((weak, noinline)) extern "C" REX_FUNC(name);'
+        if text.count(alias) != 1 or text.count(weak) != 1:
+            raise ValueError(f"{name}: unexpected weak alias definition")
+        text = text.replace(alias, '  /* Vita GCC attribute placement */', 1)
+        text = text.replace(weak, '  extern "C" __attribute__((weak, noinline, alias("__imp__" #name))) REX_FUNC(name);', 1)
+
+        # Replace logging-dependent trap code, but do not pretend unknown
+        # system calls/instructions have succeeded.
+        trap = text.find("inline void ppc_trap(")
+        tail = text.find("// Interrupt Locks", trap)
+        if trap < 0 or tail < 0:
+            raise ValueError(f"{name}: missing trap/lock section")
+        text = text[:trap] + """inline void ppc_trap(PPCContext& ctx, u8* base, u16 trap_type) {
+    if (trap_type == 20 || trap_type == 26) {
+        auto str = REX_LOAD_STRING(ctx.r3.u32, ctx.r4.u16);
+        std::fprintf(stderr, "guest debug: %.*s\\n", int(str.size()), str.data());
+        return;
+    }
+    throw std::runtime_error("unimplemented guest trap: " + std::to_string(trap_type));
+}
+
+// """ + text[tail+3:]
+    return text
 
 def prepare(src, dst):
     src=src.resolve(); dst=dst.resolve()

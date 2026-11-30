@@ -4,6 +4,7 @@
 #include "vita_recomp/arithmetic.hpp"
 
 #include <array>
+#include <cstdarg>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -24,6 +25,9 @@ struct PPCContext {
 
 using namespace vita_recomp;
 using Exec = Execution<PPCContext>;
+#ifdef VITA_RECOMP_REAL_CONTEXT
+bool upstream_pch_fixture();
+#endif
 
 static void increment(PPCContext& ctx, uint8_t* base) {
     ctx.r3.u64 += REX_LOAD_U64(0x82000000);
@@ -39,11 +43,28 @@ static void generated_probe(PPCContext& ctx, uint8_t* base) {
 
 struct Checks {
     FILE* out;
+    ProbeReport* report;
     int failed=0, total=0;
+    void print(const char* format, ...) {
+        char line[256]{};
+        va_list args;
+        va_start(args,format);
+        std::vsnprintf(line,sizeof(line),format,args);
+        va_end(args);
+        if(out) std::fputs(line,out);
+        if(report) {
+            if(char* newline=std::strchr(line,'\n')) *newline=0;
+            report->append(line);
+        }
+    }
     void expect(const char* name, bool success) {
         ++total;
         failed += !success;
-        std::fprintf(out,"%s %s\n",success?"PASS":"FAIL",name);
+        print("%s %s\n",success?"PASS":"FAIL",name);
+        if(report) {
+            report->passed += success;
+            report->failed += !success;
+        }
     }
     template<class F> void fault(const char* name, FaultCode kind, F fn) {
         try { fn(); expect(name,false); }
@@ -68,10 +89,11 @@ struct MmioProbe {
     }
 };
 
-int run_vita_self_tests(FILE* out) {
-    Checks t{out};
+int run_vita_self_tests(FILE* out, ProbeReport* report) {
+    if(report) *report=ProbeReport{};
+    Checks t{out,report};
     constexpr size_t p=GuestMemory::page_size;
-    std::fprintf(out,"VITA_RECOMP_PROBE 1 pointer_bits=%zu\n",sizeof(void*)*8);
+    t.print("VITA_RECOMP_PROBE 1 pointer_bits=%zu\n",sizeof(void*)*8);
     try {
         auto e = std::make_unique<Exec>(8*p);
         auto& m=e->memory;
@@ -173,6 +195,7 @@ int run_vita_self_tests(FILE* out) {
         }
         t.expect("64-bit high-product ARMv7 fallback",high_ok);
 #ifdef VITA_RECOMP_REAL_CONTEXT
+        t.expect("upstream generated PCH guest call, timebase and locking",upstream_pch_fixture());
         // Exercise the actual SDK PPCContext, SIMD helper and byte-swizzled RAM path.
         alignas(16) uint8_t vec[16], result[16];
         for(unsigned i=0;i<16;++i) vec[i]=uint8_t(i);
@@ -215,13 +238,13 @@ int run_vita_self_tests(FILE* out) {
         }
         const auto micros=std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now()-start).count();
-        std::fprintf(out,"BENCH 1000000 load/store pairs: %lld us checksum=%08x\n",(long long)micros,unsigned(sum));
-        std::fprintf(out,"MEM backing=%zu metadata_estimate=%zu mapped_pages=%zu\n",m.committed_bytes(),m.metadata_bytes(),m.mapped_pages());
+        t.print("BENCH 1000000 load/store pairs: %lld us checksum=%08x\n",(long long)micros,unsigned(sum));
+        t.print("MEM backing=%zu metadata_estimate=%zu mapped_pages=%zu\n",m.committed_bytes(),m.metadata_bytes(),m.mapped_pages());
     } catch (const std::exception& ex) {
-        std::fprintf(out,"Unexpected exception: %s\n",ex.what());
+        t.print("Unexpected exception: %s\n",ex.what());
         t.expect("no unexpected exception",false);
     }
-    std::fprintf(out,"RESULT %d/%d passed\n",t.total-t.failed,t.total);
-    std::fflush(out);
+    t.print("RESULT %d/%d passed\n",t.total-t.failed,t.total);
+    if(out) std::fflush(out);
     return t.failed;
 }

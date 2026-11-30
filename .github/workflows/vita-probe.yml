@@ -42,7 +42,7 @@ jobs:
       - name: Fetch the pinned ReXGlue instruction headers and SIMDe
         run: |
           git clone --depth 1 --branch v0.10.0 https://github.com/rexglue/rexglue-sdk.git "$RUNNER_TEMP/rexglue"
-          git -C "$RUNNER_TEMP/rexglue" submodule update --init --depth 1 thirdparty/simde
+          git -C "$RUNNER_TEMP/rexglue" submodule update --init --depth 1 thirdparty/simde thirdparty/libmspack
           echo "VITA_REXSDK=$RUNNER_TEMP/rexglue" >> "$GITHUB_ENV"
       - name: Host tests using actual ReXGlue context
         run: bash tools/vita/test-host.sh

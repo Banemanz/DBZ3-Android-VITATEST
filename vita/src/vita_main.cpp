@@ -1,4 +1,8 @@
 #include "self_test.hpp"
+#include "vita_recomp/screen.hpp"
+#include "vita_recomp/media_install.hpp"
+#include "vita_recomp/owned_image.hpp"
+#include <memory>
 #include <psp2/ctrl.h>
 #include <psp2/display.h>
 #include <psp2/io/stat.h>
@@ -6,40 +10,109 @@
 #include <psp2/kernel/sysmem.h>
 #include <cstdio>
 #include <cstdint>
+#include <string>
 
-// Asset-free hardware probe; not a game executable. Green shows successful
-// runtime tests, red failure, amber failure to save the diagnostic log.
+using namespace vita_recomp;
+namespace {
+constexpr char root[]="ux0:data/vita-recomp-probe";
+constexpr char iso[]="ux0:data/vita-recomp-probe/disc.iso";
+constexpr char destination[]="ux0:data/vita-recomp-probe/DBZ3";
+struct ImportScreen {
+    Screen& screen;
+    FILE* log;
+    unsigned previous=101;
+    std::string file;
+    static void update(void* context,const char* name,uint64_t done,uint64_t total) {
+        auto& self=*static_cast<ImportScreen*>(context);
+        unsigned percent=total?unsigned(done*100/total):100;
+        if(percent==self.previous&&self.file==name)return;
+        self.previous=percent;
+        self.file=name;
+        self.screen.message("IMPORTING DISC DATA",name,
+                            std::to_string(done/(1024*1024))+" / "+std::to_string(total/(1024*1024))+
+                            " MIB - "+std::to_string(percent)+"%",
+                            "PLEASE WAIT. ISO WILL NOT BE DELETED.",percent);
+        if(self.log){std::fprintf(self.log,"IMPORT %u%% %s\n",percent,name);std::fflush(self.log);}
+    }
+};
+}
 int main() {
-    static_assert(sizeof(void*)==4,"Vita probe must use a 32-bit ABI");
-    sceIoMkdir("ux0:data/vita-recomp-probe",0777);
-    FILE* log=std::fopen("ux0:data/vita-recomp-probe/probe.log","w");
-    const int failed=run_vita_self_tests(log?log:stdout);
-    bool saved=false;
-    if(log) saved=std::fclose(log)==0;
-    // 960x544 RGBA framebuffer, rounded to CDRAM allocation granularity.
+    static_assert(sizeof(void*)==4,"Vita target must use a 32-bit ABI");
+    sceIoMkdir(root,0777);
     constexpr unsigned width=960,height=544;
     const SceUID block=sceKernelAllocMemBlock("probe-fb",SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW,2*1024*1024,nullptr);
     void* address=nullptr;
-    if(block>=0 && sceKernelGetMemBlockBase(block,&address)>=0) {
-        auto* pixels=static_cast<uint32_t*>(address);
-        const uint32_t color=failed?0xff4040b0u:!saved?0xff2080d0u:0xff45902cu;
-        for(unsigned y=0;y<height;++y)
-            for(unsigned x=0;x<width;++x)
-                pixels[y*width+x]=(x>24&&x<width-24&&y>24&&y<height-24)?color:0xff171717u;
-        SceDisplayFrameBuf fb{};
-        fb.size=sizeof(fb);fb.base=address;fb.pitch=width;
-        fb.pixelformat=SCE_DISPLAY_PIXELFORMAT_A8B8G8R8;fb.width=width;fb.height=height;
-        if(sceDisplaySetFrameBuf(&fb,SCE_DISPLAY_SETBUF_NEXTFRAME)>=0) {
-            // Remain visible for up to 20 seconds. CROSS or START exits.
-            for(unsigned i=0;i<1200;++i) {
-                SceCtrlData pad{};
-                sceCtrlPeekBufferPositive(0,&pad,1);
-                if(pad.buttons&(SCE_CTRL_CROSS|SCE_CTRL_START)) break;
-                sceDisplayWaitVblankStart();
+    if(block<0||sceKernelGetMemBlockBase(block,&address)<0)return 1;
+    Screen screen(static_cast<uint32_t*>(address),width,width,height);
+    screen.message("STARTING","INITIALIZING RUNTIME","NO GAME DATA NEEDED FOR STARTUP","PLEASE WAIT");
+    SceDisplayFrameBuf fb{};
+    fb.size=sizeof(fb);fb.base=address;fb.pitch=width;
+    fb.pixelformat=SCE_DISPLAY_PIXELFORMAT_A8B8G8R8;fb.width=width;fb.height=height;
+    if(sceDisplaySetFrameBuf(&fb,SCE_DISPLAY_SETBUF_NEXTFRAME)<0)return 1;
+    FILE* log=std::fopen("ux0:data/vita-recomp-probe/probe.log","w");
+    ProbeReport report;
+    const int failed=run_vita_self_tests(log?log:stdout,&report);
+    std::string summary="RUNTIME "+std::to_string(report.passed)+"/"+
+                   std::to_string(report.passed+report.failed)+" CHECKS PASSED. ";
+    bool ready=false;
+    std::string detail;
+    auto refresh=[&]{
+        ready=installed_media_ready(destination,detail);
+        if(log){std::fprintf(log,"MEDIA %s\n",detail.c_str());std::fflush(log);}
+        if(failed)screen.message("RUNTIME FAILURE",summary,"SEE PROBE.LOG FOR THE FIRST FAILED CHECK","START TO EXIT");
+        else if(ready) {
+#ifdef VITA_RECOMP_OWNED_IMAGE
+            screen.message("LOADING EXECUTABLE IMAGE","CHECKING AND MAPPING ORIGINAL XEX","NO AOT CORE LINKED YET","PLEASE WAIT");
+            try {
+                auto memory=std::make_unique<GuestMemory>(32*1024*1024);
+                const auto layout=load_verified_owned_image(std::string(destination)+"/yae3_xenon.xex",*memory);
+                auto stack=allocate_guest_stack(*memory,0x70000000,layout.stack_size);
+                if(log) {
+                    std::fprintf(log,"IMAGE %08x size=%u entry=%08x stack=%08x imports=%u tls=%u\n",
+                                 layout.image.base,layout.image.size,layout.image.entry,stack.sp,layout.import_records,layout.tls_slots);
+                    std::fflush(log);
+                }
+                screen.message("EXECUTABLE IMAGE MAPPED",
+                    std::to_string(layout.image.size/1024)+" KIB IMAGE + "+
+                    std::to_string(layout.stack_size/1024)+" KIB STACK",
+                    std::to_string(layout.import_records)+" IMPORT RECORDS. AOT CORE NOT LINKED YET.",
+                    "START TO EXIT. NO ISO REQUIRED NOW.");
+            } catch(const std::exception& e) {
+                if(log){std::fprintf(log,"IMAGE LOAD FAILED %s\n",e.what());std::fflush(log);}
+                screen.message("IMAGE LOAD FAILED",e.what(),"ORIGINAL FILES RETAINED. SEE PROBE.LOG.","START TO EXIT");
+            }
+#else
+            screen.message("MEDIA INSTALLED",summary+"ORIGINAL DATA FOUND.",
+                        "NO IMAGE DECODER OR AOT CORE LINKED.",
+                        "START TO EXIT. NO ISO REQUIRED NOW.");
+#endif
+        }
+        else screen.message("INSTALL ORIGINAL DISC DATA","COPY YOUR USA XBOX 360 DISC TO:\n"+std::string(iso),
+                        detail+"\n"+summary,"CROSS: IMPORT DISC   START: EXIT");
+    };
+    refresh();
+    uint32_t last=0;
+    for(;;) {
+        SceCtrlData pad{};
+        sceCtrlPeekBufferPositive(0,&pad,1);
+        const auto pressed=pad.buttons&~last;
+        last=pad.buttons;
+        if(pressed&SCE_CTRL_START)break;
+        if(!failed&&!ready&&(pressed&SCE_CTRL_CROSS)) {
+            try {
+                screen.message("READING DISC","CHECKING DISC DIRECTORY AND EXECUTABLE","ONLY DBZ3 DATA WILL BE COPIED","PLEASE WAIT");
+                ImportScreen prog{screen,log,101,{}};
+                import_owned_media(iso,destination,ImportScreen::update,&prog);
+                refresh();
+            } catch(const std::exception& e){
+                if(log){std::fprintf(log,"IMPORT FAILED %s\n",e.what());std::fflush(log);}
+                screen.message("IMPORT FAILED",e.what(),"ISO PATH: "+std::string(iso),
+                               "CROSS: RETRY   START: EXIT");
             }
         }
-        // Let the OS reclaim the still-presented buffer during process exit.
+        sceDisplayWaitVblankStart();
     }
+    if(log)std::fclose(log);
     sceKernelExitProcess(failed?1:0);
     return failed?1:0;
 }

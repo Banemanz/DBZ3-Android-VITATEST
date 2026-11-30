@@ -22,3 +22,28 @@ commands, exact toolchain/SDK pins, limitations and milestones.
   import census and bounded native kernel/heap/loader implementation. Avoid
   claiming playability until the title entry point and rendered frames run
   and are verified on Vita. Keep testing the Android-independent core.
+
+
+## M2 continuation
+
+- User confirmed v1 green screen on Vita3K (intentional pass). Emulator is the
+  short-term test target; do not demand a modded Vita.
+- The user supplied three local XEX files; B3 and B1 exactly match the US
+  executable hashes in the Android repo. Only B3 is targeted. Do not upload
+  these files or decoded images, and do not require public game assets.
+- M2 contains one-time disc extraction to the persistent DBZ3 folder,
+  user-facing path and progress, SHA-256 checking, 64-bit native offset
+  reads, validated XEX page mapping, and initial stack loading; no linked
+  game core yet. Last tested real B3 mapping on Linux: 7,143,424-byte image
+  (0x6d0000), 256 KiB initial stack, 64 TLS slots, 372 import records / 192
+  distinct exports (160 kernel, 32 XAM; 12 kernel variables).
+- Use XEX security descriptors, not PE SizeOfImage: actual PE sections share
+  4 KiB pages and the decoded XEX allocation is bigger than PE SizeOfImage.
+- Actual original PCH static body tested with a synthetic weak-alias fixture:
+  host GCC rejects original attribute placement; overlay corrects it and
+  supplies monotonic 50 MHz timebase/global lock/explicit traps.
+- Next: compile owner-generated core locally; use actual import census to
+  implement VM/physical allocation, thread/TLS, synchronization, filesystem
+  and other APIs with real behavior. Avoid silent success stubs. Later GXM.
+- Vita3K path and build commands: vita/README.md. VPK upgrades keep data
+  under ux0:data/vita-recomp-probe/DBZ3; ISO can be removed after extraction.

@@ -6,7 +6,7 @@ import shutil
 import subprocess
 
 PIN = "f5337cdc947ff6d4c4196737e2c807a48f2a1fc2"
-HEADERS = ("assert.h","platform.h","types.h","ppc/func.h",
+HEADERS = ("assert.h","platform.h","types.h","image_info.h","ppc/func.h",
            "ppc/context.h","ppc/intrinsics.h","platform/fpscr.h")
 
 def replace_once(s,old,new):

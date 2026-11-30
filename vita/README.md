@@ -1,10 +1,10 @@
 # Vita experimental runtime
 
-This target is independent of the Android build. It is a diagnostic app for
-porting an existing static recompilation to a 32-bit ARMv7 host, not a playable
-game. It contains no game binary, generated game code, shader bytecode or assets.
+This target is independent of the Android build. It is an early native media installer and runtime for existing static
+recompilation on a 32-bit ARMv7 host, not a playable game. The VPK
+contains no game binary, generated game code, shader bytecode or assets.
 
-## Status (M0/M1)
+## Status (M1/M2)
 
 - Sparse 32-bit guest address space with a 4 KiB-page two-level table; handles
   endian scalar loads/stores, unaligned accesses, non-contiguous page crossings
@@ -21,7 +21,15 @@ game. It contains no game binary, generated game code, shader bytecode or assets
   (`f5337cdc947ff6d4c4196737e2c807a48f2a1fc2`) enables ARMv7 platform
   identification, VFP FPSCR and existing NEON vector shift routines; SIMDe
   remains the instruction-level SIMD portability dependency.
-- Synthetic host tests and a cross-compiled, asset-free Vita VPK.
+- Native one-time streaming ISO importer with exact supported US executable
+  hash, required-file checks, bounded tree traversal, 64-bit offsets and
+  transactional extraction. It does not modify or remove the disc image.
+- Bounded mapped PE and XEX security-page loaders, stack allocation, and
+  translated entry invocation for synthetic cores. The original Android XEX
+  decoder is compiled without the Android runtime for local owned-media tests.
+- Actual upstream generated PCH brought up with native recursive locks,
+  timebase, real weak aliases and explicit unresolved-trap errors.
+- Synthetic host tests and a cross-compiled, independently installable VPK.
 
 ## Build and test
 
@@ -36,7 +44,7 @@ For the real SDK instruction context, not just a synthetic context:
 
 ```sh
 git clone --depth 1 --branch v0.10.0 https://github.com/rexglue/rexglue-sdk.git /path/to/rexglue
-git -C /path/to/rexglue submodule update --init --depth 1 thirdparty/simde
+git -C /path/to/rexglue submodule update --init --depth 1 thirdparty/simde thirdparty/libmspack
 VITA_REXSDK=/path/to/rexglue bash tools/vita/test-host.sh
 VITA_REXSDK=/path/to/rexglue VITASDK=/path/to/vitasdk bash tools/vita/build-probe.sh
 ```
@@ -48,13 +56,59 @@ workflow builds and uploads it. No external game binaries or Android SDK are
 needed. Omitting VITA_REXSDK builds a smaller stand-alone synthetic probe.
 The VPK is intentionally not checked into the repository.
 
-On a homebrew-enabled Vita, start the probe, wait for the green or red
-screen, press Cross/Start to exit (or wait ~20 seconds). Amber means the
-log could not be saved. Retrieve `ux0:data/vita-recomp-probe/probe.log`.
-The log includes pointer size, per-check results, timing of a fixed memory
-workload and backing/metadata usage. Screen color just exercises display and
-input, **not GXM 3D**. No gameplay, rendering-rate, or hardware stability
-claims are made from cross-compilation alone.
+## Vita3K: install original data once
+
+1. Install the VPK as usual; it contains no game files and does not need
+   an ISO for launch. Start it so it creates the data directory.
+2. In Vita3K, find your actual Vita filesystem (Open > Vita FS; configuration
+   calls this the emulated storage path). Close the app before copying files.
+3. Copy the original **USA Xbox 360 HD Collection** disc image to
+   `ux0/data/vita-recomp-probe/disc.iso` in that filesystem. The app shows
+   the exact path in Vita notation: `ux0:data/vita-recomp-probe/disc.iso`.
+4. Reopen the VPK and press Cross to import. Only the B3 executable and its
+   required/known optional data archives are copied in 256 KiB chunks.
+   XISO, XGD2, XGD3 and XGD1 partition offsets are recognized. The supported
+   directory layout is DBZ3/yae3_xenon.xex and DBZ3/us/; other layouts fail
+   explicitly. Free space must accommodate the extracted files in addition
+   to the ISO (write failures leave no completed install).
+5. Completed files live under `ux0:data/vita-recomp-probe/DBZ3`.
+   You can remove the ISO manually after successful import. Upgrading the VPK
+   leaves the data directory in place. If a forced process kill leaves
+   `DBZ3.importing`, remove that incomplete directory manually before
+   retrying; the importer never overwrites prior files automatically.
+6. On a successful import, the SDK-enabled build verifies the executable
+   hash, uses the existing project decoder, maps the actual image using
+   XEX security descriptors and allocates the initial stack. A displayed
+   "EXECUTABLE IMAGE MAPPED" means exactly that, not game execution.
+   There is no linked title AOT core yet. Start exits. Logs are at
+   `ux0:data/vita-recomp-probe/probe.log`.
+
+Vita3K storage docs: https://vita3k.org/quickstart and https://vita3k.org/faq
+The bitmap status screen is only for setup/progress; it is not the game
+renderer. The native importer/decoder have been cross-compiled, not run on
+Vita3K by the developer. The previous green screen was confirmed by the
+user in Vita3K.
+
+## Local owned-image validation
+
+With the pinned SDK (including libmspack) and a local supported US executable:
+
+```sh
+VITA_REXSDK=/path/to/rexglue bash tools/vita/test-owned-image.sh /path/to/yae3_xenon.xex
+```
+
+The supplied US B3 XEX was tested on Linux: 7,143,424-byte image; 262,144-byte
+stack; 64 TLS slots; 372 import records (192 distinct exports: 160 xboxkrnl,
+32 XAM; 12 variables). This exercises the existing decoder and the actual
+memory-mapping path. No assembly, game data or executable output enters git.
+The standalone PE loader is for synthetic/ordinary mapped PE input; real XEX
+uses the security descriptor table because PE sections may share 4 KiB pages
+and PE SizeOfImage is smaller than the XEX allocation.
+
+For inspection only, the original `tools/xex-image` host reader and
+`tools/vita/inspect_imports.py` can inventory local imported API names using
+the SDK's public export tables. Keep the decoded image and output in ignored
+`out/vita/`.
 
 ## Using the local generated-code overlay
 
@@ -69,8 +123,9 @@ The script refuses existing outputs and unknown raw-address patterns. It
 does not regenerate or edit the original generated files, work around title
 checks, or include copied content in the repository. The result is only the
 memory/dispatch and wide-multiply adaptation stage: it still requires a
-Vita-specific generated-PCH host-services layer, imports and kernel runtime
-before a complete executable can link. Do not build that overlay using the
+Vita-specific kernel/import services and a title core before a complete
+executable can link. The PCH overlay now provides a minimal timebase, trap
+handling and recursive global lock. Do not build that overlay using the
 unchanged Android CMake.
 
 ## Runtime contract / known limitations
@@ -97,9 +152,10 @@ unchanged Android CMake.
 
 ## Next milestones
 
-1. Execute synthetic codegen-produced PPC functions with the real SDK
-   context and audit an owner-generated US core. Replace remaining PCH
-   services and inventory actual imported Xbox kernel/XAM APIs.
+1. Compile a local owner-generated US core with the adapted PCH, audit
+   unresolved imports and implement accurate first-thread kernel services.
+   Prioritize VM/physical allocation, TLS, exception handling, synchronization
+   and filesystem. The actual import census is now known.
 2. Implement a bounded image/heap loader, native synchronization, clocks,
    filesystem, audio/input and explicit import dispatch for headless boot.
    Test original code only from the owner's local disc files.

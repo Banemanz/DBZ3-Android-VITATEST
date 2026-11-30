@@ -313,6 +313,15 @@ bool KernelAbi::supports(uint16_t id) noexcept {
 GuestScheduler::Deadline KernelAbi::pump_services(){
     auto earliest=deferred_.pump();
     auto now=GuestScheduler::Clock::now();
+    if(gpu_.pending()){
+        auto progress=gpu_.pump();
+        if(progress.state==GpuRing::State::unsupported)
+            throw std::runtime_error("unsupported GPU packet "+std::to_string(progress.header));
+        if(progress.state==GpuRing::State::budget){
+            auto next=now+std::chrono::milliseconds(1);
+            if(!earliest||next<*earliest)earliest=next;
+        }
+    }
     for(auto i=overlaps_.begin();i!=overlaps_.end();){
         auto p=i->first;auto& q=i->second;
         if(q.at>now){
@@ -485,6 +494,8 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
         case 0x1ff:
             if(!a[0]){r.value=0x80070057;break;}
             memory_.store<uint32_t>(a[0],0x00010001);break; // stereo
+        case 0x1c3:gpu_.initialize(a[0],a[1]);gpu_.install_mmio();r.writes_r3=false;break;
+        case 0x1b6:gpu_.enable_writeback(a[0],a[1]);r.writes_r3=false;break;
         case 0x1c9:r.value=1;break; // 960x544 widescreen, no 1024/1920 modes
         case 0xe3:{
             auto p=objects_.thread_address(a[0]);

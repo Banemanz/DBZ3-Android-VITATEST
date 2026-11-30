@@ -1,4 +1,6 @@
 #include "vita_recomp/render_core.hpp"
+#include "vita_recomp/graphics_device.hpp"
+#include <algorithm>
 #include <psp2/gxm.h>
 #include <psp2/display.h>
 #include <psp2/ctrl.h>
@@ -63,7 +65,7 @@ void present(void* p){check(set_display(p),"display framebuffer/vblank");}
 
 struct Pipeline {
     SceGxmShaderPatcherId v_id=nullptr,f_id=nullptr;
-    SceGxmVertexProgram* vertex=nullptr;SceGxmFragmentProgram* opaque=nullptr,*alpha=nullptr;
+    SceGxmVertexProgram* vertex=nullptr;SceGxmFragmentProgram* opaque=nullptr,*alpha=nullptr,*additive=nullptr;
     const SceGxmProgramParameter* matrix=nullptr;
 };
 class Renderer {
@@ -73,9 +75,67 @@ class Renderer {
     std::array<SceGxmSyncObject*,2> sync{};
     std::array<void*,2> framebuffers{};
     SceGxmDepthStencilSurface depth{};
-    SceGxmTexture texture{};
     Pipeline color,tex;
     Block *vertices=nullptr,*indices=nullptr,*texels=nullptr;
+    struct CachedTexture {
+        std::weak_ptr<const Texture> source;
+        std::unique_ptr<Block> storage;
+        SceGxmTexture texture{};
+        uint64_t touched=0;
+    };
+    std::vector<CachedTexture> cache;
+    size_t cache_bytes=0;
+    uint64_t frame_number=0;
+    // Page rounding and at most 64 images must both fit the cache budget.
+    static constexpr size_t cache_budget=max_texture_bytes+max_frame_textures*4096;
+    static size_t allocation_size(const Texture& image){return (texture_storage(image)+4095)&~size_t(4095);}
+    static void upload_texture(Block& b,SceGxmTexture& t,const Texture& image){
+        auto pitch=texture_pitch(image.width);
+        if(texture_storage(image)>b.bytes)throw std::runtime_error("GPU texture allocation too small");
+        auto dst=static_cast<uint32_t*>(b.data);
+        for(uint32_t y=0;y<image.height;++y){
+            auto row=dst+size_t(y)*pitch;
+            std::memcpy(row,image.rgba.data()+size_t(y)*image.width,image.width*4);
+            std::fill(row+image.width,row+pitch,0);
+        }
+        check(sceGxmTextureInitLinear(&t,b.data,SCE_GXM_TEXTURE_FORMAT_A8B8G8R8,image.width,image.height,0),"texture init");
+    }
+    void prepare_textures(const Frame& frame,std::vector<SceGxmTexture>& descriptors){
+        ++frame_number;
+        descriptors.resize(frame.textures.size()+1);
+        if(!frame.texture.rgba.empty())upload_texture(*texels,descriptors[0],frame.texture);
+        // Mark every image used in this scene before evicting any old cache
+        // entry. The preceding scene is fully retired before this function.
+        for(auto& item:cache){
+            auto current=item.source.lock();
+            if(current&&std::find(frame.textures.begin(),frame.textures.end(),current)!=frame.textures.end())item.touched=frame_number;
+        }
+        for(size_t i=0;i<frame.textures.size();++i){
+            const auto& image=frame.textures[i];
+            auto found=std::find_if(cache.begin(),cache.end(),[&](const auto& t){return t.source.lock()==image;});
+            if(found!=cache.end()){descriptors[i+1]=found->texture;continue;}
+            size_t bytes=allocation_size(*image);
+            while(cache.size()>=max_frame_textures||cache_bytes+bytes>cache_budget){
+                auto old=std::min_element(cache.begin(),cache.end(),[](auto& a,auto& b){return a.touched<b.touched;});
+                if(old==cache.end()||old->touched==frame_number)throw std::runtime_error("GPU texture cache budget");
+                cache_bytes-=old->storage->bytes;cache.erase(old);
+            }
+            CachedTexture entry;
+            entry.source=image;entry.touched=frame_number;
+            entry.storage=std::make_unique<Block>(uint32_t(bytes),SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::data,SCE_GXM_MEMORY_ATTRIB_READ);
+            upload_texture(*entry.storage,entry.texture,*image);
+            descriptors[i+1]=entry.texture;
+            cache.push_back(std::move(entry));cache_bytes+=bytes;
+        }
+    }
+    static SceGxmTextureAddrMode addr(Address a){
+        switch(a){case Address::repeat:return SCE_GXM_TEXTURE_ADDR_REPEAT;default:return SCE_GXM_TEXTURE_ADDR_CLAMP;}
+    }
+    static SceGxmDepthFunc depth_func(Depth d){
+        constexpr SceGxmDepthFunc modes[]={SCE_GXM_DEPTH_FUNC_NEVER,SCE_GXM_DEPTH_FUNC_LESS,SCE_GXM_DEPTH_FUNC_EQUAL,
+         SCE_GXM_DEPTH_FUNC_LESS_EQUAL,SCE_GXM_DEPTH_FUNC_GREATER,SCE_GXM_DEPTH_FUNC_NOT_EQUAL,SCE_GXM_DEPTH_FUNC_GREATER_EQUAL,SCE_GXM_DEPTH_FUNC_ALWAYS};
+        return modes[unsigned(d)];
+    }
     std::vector<uint8_t> host_context;
     bool initialized=false,in_scene=false;unsigned back=0,front=1;
     std::atomic<int> display_status{0};
@@ -106,6 +166,9 @@ class Renderer {
         b.alphaSrc=b.colorSrc;b.alphaDst=b.colorDst;b.colorMask=SCE_GXM_COLOR_MASK_ALL;
         check(sceGxmShaderPatcherCreateFragmentProgram(patcher,p.f_id,SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
             SCE_GXM_MULTISAMPLE_NONE,&b,&v,&p.alpha),"patch alpha FS");
+        b.colorDst=SCE_GXM_BLEND_FACTOR_ONE;b.alphaDst=SCE_GXM_BLEND_FACTOR_ONE;
+        check(sceGxmShaderPatcherCreateFragmentProgram(patcher,p.f_id,SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
+            SCE_GXM_MULTISAMPLE_NONE,&b,&v,&p.additive),"patch additive FS");
     }
 public:
     ~Renderer(){
@@ -113,6 +176,7 @@ public:
         if(initialized)sceGxmDisplayQueueFinish();
         if(patcher){
             for(auto* p:{&color,&tex}){
+                if(p->additive)sceGxmShaderPatcherReleaseFragmentProgram(patcher,p->additive);
                 if(p->alpha)sceGxmShaderPatcherReleaseFragmentProgram(patcher,p->alpha);
                 if(p->opaque)sceGxmShaderPatcherReleaseFragmentProgram(patcher,p->opaque);
                 if(p->vertex)sceGxmShaderPatcherReleaseVertexProgram(patcher,p->vertex);
@@ -124,7 +188,7 @@ public:
         for(auto s:sync)if(s)sceGxmSyncObjectDestroy(s);
         if(target)sceGxmDestroyRenderTarget(target);
         if(ctx)sceGxmDestroyContext(ctx);
-        blocks.clear();
+        cache.clear();blocks.clear();
         if(initialized)sceGxmTerminate();
     }
     void finish_display(){if(initialized)check(sceGxmDisplayQueueFinish(),"drain display queue");}
@@ -174,27 +238,42 @@ public:
         validate(frame);
         std::memcpy(vertices->data,frame.vertices.data(),frame.vertices.size()*sizeof(Vertex));
         std::memcpy(indices->data,frame.indices.data(),frame.indices.size()*sizeof(uint16_t));
-        if(!frame.texture.rgba.empty()){
-            // Linear texture row byte count must meet GXM alignment.
-            if(frame.texture.width%8)throw std::runtime_error("texture row alignment");
-            std::memcpy(texels->data,frame.texture.rgba.data(),frame.texture.rgba.size()*4);
-            check(sceGxmTextureInitLinear(&texture,texels->data,SCE_GXM_TEXTURE_FORMAT_A8B8G8R8,
-                  frame.texture.width,frame.texture.height,0),"texture init");
-            check(sceGxmTextureSetMinFilter(&texture,SCE_GXM_TEXTURE_FILTER_POINT),"texture min filter");
-            check(sceGxmTextureSetMagFilter(&texture,SCE_GXM_TEXTURE_FILTER_POINT),"texture mag filter");
-        }
+        std::vector<SceGxmTexture> descriptors;
+        prepare_textures(frame,descriptors);
         check(sceGxmBeginScene(ctx,0,target,nullptr,nullptr,sync[back],&colors[back],&depth),"begin scene");in_scene=true;
         sceGxmSetViewport(ctx,width*.5f,width*.5f,height*.5f,-height*.5f,0.f,1.f);
-        sceGxmSetCullMode(ctx,SCE_GXM_CULL_NONE);sceGxmSetFrontDepthFunc(ctx,SCE_GXM_DEPTH_FUNC_LESS_EQUAL);
-        const float matrix[16]={1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
+        SceGxmVertexProgram* last_vertex=nullptr;SceGxmFragmentProgram* last_fragment=nullptr;
+        int last_depth=-1,last_write=-1,last_cull=-1;
         for(const auto& call:frame.draws){
             auto& p=call.material==Material::texture?tex:color;
-            sceGxmSetVertexProgram(ctx,p.vertex);sceGxmSetFragmentProgram(ctx,call.blend==Blend::alpha?p.alpha:p.opaque);
-            sceGxmSetFrontDepthWriteEnable(ctx,call.depth_write?SCE_GXM_DEPTH_WRITE_ENABLED:SCE_GXM_DEPTH_WRITE_DISABLED);
+            auto fragment=call.blend==Blend::opaque?p.opaque:call.blend==Blend::alpha?p.alpha:p.additive;
+            if(last_vertex!=p.vertex){
+                sceGxmSetVertexProgram(ctx,p.vertex);last_vertex=p.vertex;
+                check(sceGxmSetVertexStream(ctx,0,vertices->data),"vertex stream");
+            }
+            if(last_fragment!=fragment){sceGxmSetFragmentProgram(ctx,fragment);last_fragment=fragment;}
+            if(last_depth!=int(call.depth)){
+                auto func=depth_func(call.depth);sceGxmSetFrontDepthFunc(ctx,func);sceGxmSetBackDepthFunc(ctx,func);last_depth=int(call.depth);
+            }
+            if(last_write!=int(call.depth_write)){
+                auto value=call.depth_write?SCE_GXM_DEPTH_WRITE_ENABLED:SCE_GXM_DEPTH_WRITE_DISABLED;
+                sceGxmSetFrontDepthWriteEnable(ctx,value);sceGxmSetBackDepthWriteEnable(ctx,value);last_write=int(call.depth_write);
+            }
+            if(last_cull!=int(call.cull)){
+                sceGxmSetCullMode(ctx,call.cull==Cull::none?SCE_GXM_CULL_NONE:call.cull==Cull::clockwise?SCE_GXM_CULL_CW:SCE_GXM_CULL_CCW);
+                last_cull=int(call.cull);
+            }
             void* uniforms=nullptr;check(sceGxmReserveVertexDefaultUniformBuffer(ctx,&uniforms),"reserve uniforms");
-            check(sceGxmSetUniformDataF(uniforms,p.matrix,0,16,matrix),"matrix uniform");
-            if(call.material==Material::texture)check(sceGxmSetFragmentTexture(ctx,0,&texture),"bind texture");
-            check(sceGxmSetVertexStream(ctx,0,vertices->data),"vertex stream");
+            check(sceGxmSetUniformDataF(uniforms,p.matrix,0,16,call.transform.data()),"matrix uniform");
+            if(call.material==Material::texture){
+                auto descriptor=descriptors.at(call.texture_slot);
+                auto filter=call.filter==Filter::point?SCE_GXM_TEXTURE_FILTER_POINT:SCE_GXM_TEXTURE_FILTER_LINEAR;
+                check(sceGxmTextureSetMinFilter(&descriptor,filter),"texture min filter");
+                check(sceGxmTextureSetMagFilter(&descriptor,filter),"texture mag filter");
+                check(sceGxmTextureSetUAddrMode(&descriptor,addr(call.address_u)),"texture U address mode");
+                check(sceGxmTextureSetVAddrMode(&descriptor,addr(call.address_v)),"texture V address mode");
+                check(sceGxmSetFragmentTexture(ctx,0,&descriptor),"bind texture");
+            }
             check(sceGxmDraw(ctx,SCE_GXM_PRIMITIVE_TRIANGLES,SCE_GXM_INDEX_FORMAT_U16,
                 static_cast<uint16_t*>(indices->data)+call.first,call.count),"indexed draw");
         }
@@ -223,10 +302,11 @@ GxmBackend::~GxmBackend()=default;
 void GxmBackend::draw(const Frame& frame){impl_->renderer.draw(frame);}
 void show_gxm_scene(void* restore){
     GxmBackend backend(restore);
+    GraphicsFixture fixture;
     for(unsigned frame=0;;++frame){
         SceCtrlData pad{};sceCtrlPeekBufferPositive(0,&pad,1);
         if(pad.buttons&(SCE_CTRL_CIRCLE|SCE_CTRL_START))break;
-        backend.draw(test_scene(frame*.035f));
+        backend.draw(fixture.frame(frame*.035f));
     }
 }
 }

@@ -4,7 +4,7 @@ This target is independent of the Android build. It is an early native media ins
 recompilation on a 32-bit ARMv7 host, not a playable game. The VPK
 contains no game binary, generated game code, game-derived shaders or assets.
 
-## Status (M1–M9)
+## Status (M1–M10)
 
 - Sparse 32-bit guest address space with a 4 KiB-page two-level table; handles
   endian scalar loads/stores, unaligned accesses, non-contiguous page crossings
@@ -164,6 +164,30 @@ contains no game binary, generated game code, game-derived shaders or assets.
   filter, bounded FIFO and shared dispatcher handles. Only explicitly
   posted events exist; no fabricated sign-in/UI/network notifications.
 
+- M10 adds a bounded independent resource/device layer: persistent vertex
+  and index buffers and linear texture resources (24 MiB, 1024 live
+  handles); guest BE float/byte vertex attributes, BE U16/U32 indices,
+  base-vertex rebasing, triangle lists/strips/fans, and linear pitched RGBA,
+  BGRA, ARGB, BE RGB565 and BC1/2/3 decoding. Frames retain immutable
+  texture snapshots across updates/releases. Geometry caches exact buffer
+  revision/range/layout within a frame; no Xenos fetch or tiled addressing.
+- Native GXM consumes multiple per-draw textures, row-vector transform,
+  depth comparison/write, culling, opaque/alpha/additive blend and point/
+  bilinear clamp/repeat sampling. Textures cache by immutable identity
+  across frames with an 8 MiB padded allocation budget plus page rounding.
+  Reference renderer clips in homogeneous coordinates and interpolates
+  attributes perspective-correctly. Fixture uses two textured objects,
+  including non-power-of-two dimensions and 32-bit guest indices.
+- PM4 transport supports the real ring pointer MMIO registers, VdInitializeRingBuffer
+  and VdEnableRingBufferRPtrWriteBack, bounded register packets 0/1/2,
+  NOP, indirect buffers, register read/modify/write, register-to-memory,
+  memory writes and WAIT_REG_MEM. Incomplete or unsupported commands
+  remain unacknowledged, wait packets yield to the scheduler, physical
+  mappings are checked. Draw, shader load, event/interrupt and swap
+  packet execution are NOT implemented; the resource API is not yet a
+  Xenos front end. No fake register reset values or title-specific shader
+  code included.
+
 ## Build and test
 
 Linux with GCC and Python 3:
@@ -231,12 +255,13 @@ No game GPU program or asset is packaged.
 ### Native GXM test
 
 Press Triangle from the setup screen to enter the native GXM path. The
-procedural scene draws a textured quad, layered depth-tested geometry,
-alpha blending and color samples at 960×544. Circle returns to the setup
+procedural fixture exercises the independent resource API with two animated
+textured planes, guest-endian vertices and U32 indices, multiple immutable
+textures and depth/blend states at 960×544. Circle returns to the setup
 screen. No original disc is required for this *standalone graphics test*;
 the original media import gate still applies to actual title data. The
 Linux reference image is written by the host suite to
-`out/vita/host-import-screen.ppm.gxm-reference.ppm`. It verifies scene packet
+`out/vita/host-import-screen.ppm.graphics-device.ppm`. It verifies scene packet
 semantics, not the actual Vita GPU output (which needs Vita3K/device testing).
 M6 replaces the initial CPU-only bitmap presentation with an actual GXM
 textured setup-screen draw and normal display queue callback. The status
@@ -334,7 +359,8 @@ also identifies 12 guest variable imports requiring memory patching.
   scheduling, timer/DPC delivery and PCM transport. No preemptive busy-loop
   scheduling, kernel APC rundown, exception unwind, arbitrary new XEX
   modules, STFS/content archive mapping, XMA decode or Xbox graphics API
-  translation. M8 resolves explicitly prelinked modules and callable
+  translation beyond the M10 command transport and independent resource
+  backend. M8 resolves explicitly prelinked modules and callable
   exports, not external executable files.
   File metadata timestamps are unspecified; unopened/unauthorized paths
   return errors. The exported kernel version is the required import ABI
@@ -359,10 +385,34 @@ also identifies 12 guest variable imports requiring memory patching.
   lifecycle require further differential and emulator testing.
 - VFP FPSCR mapping and SIMD shifts compile for ARMv7; floating-point edge
   cases and the full instruction corpus need device validation.
-- Native GXM renders the small validated packet format only. No Xenos GPU
-  emulation, Direct3D API state/resource translation, title shader execution,
-  title XAudio/XMA translation, or fake success stubs. Current GXM texture row alignment
-  is 8 pixels; only RGBA8, U16 indices and clip-space geometry are supported.
+- Native GXM consumes the independent validated frame format only. Textures
+  are expanded to linear U8U8U8U8 with 8-pixel row alignment. The native
+  backend uses U16 indices (the device converts supported U32 ranges).
+  Frame budget: 65,535 vertices, 196,608 indices, 1,024 draws, 64 textures,
+  8 MiB padded texture bytes. Callers must release finished frames promptly
+  to bound retained snapshots. Display queue/scene finish are deliberately
+  synchronous. Native clip/depth/cull parity with the reference renderer
+  remains unverified on hardware/Vita3K. No title shader execution, XMA
+  decoding or fake success stubs. PM4 register/fence handling is not draw
+  lowering or full emulation; unsupported packets do not advance the ring.
+  No complete render-target/EDRAM resolves, GPU interrupts or swap.
+
+### Graphics implementation references
+
+- [VitaSDK GXM headers](https://github.com/vitasdk/vita-headers/blob/master/include/psp2/gxm.h):
+  texture, shader patcher, render-target and per-draw state contracts.
+- [Pinned libvita2d](https://github.com/xerpi/libvita2d/tree/a8f15ab09d5233f0a4e4ad0e8f6ade0da888cbed):
+  linear texture row alignment and independent color/texture shaders.
+- [Vita3K SceGxm](https://github.com/Vita3K/Vita3K/blob/master/vita3k/modules/SceGxm/SceGxm.cpp):
+  emulator texture-mode checks; mirror wrapping restricted to swizzled
+  textures, so the generic linear adapter supports clamp/repeat only.
+- [vitaGL](https://github.com/Rinnegatamante/vitaGL): alternative GL
+  abstraction; its shader-compiler dependency is not needed by this
+  native GXM path.
+- Pinned ReXGlue v0.10.0, `src/graphics/command_processor.cpp` and
+  `include/rex/graphics/xenos.h`: PM4 framing/register and fence semantics.
+  The M10 transport is independently implemented and tests synthetic
+  command streams; no game capture, shader or graphics assets are used.
 
 ## Next milestones
 
@@ -374,10 +424,11 @@ also identifies 12 guest variable imports requiring memory patching.
 2. Remaining imported APIs and three unresolved variable exports. No
    guessed pointers or bypasses: complete graphics/clock/cert monitor
    contracts only where their actual semantics are known.
-3. Build an independent D3D-style resource/state translation layer over the
-   native GXM packet backend. Use synthetic textured indexed/depth/blend
-   fixtures before adding render-target lifetimes, shader lowering,
-   Xenos-specific texture layouts and synchronization. No title shader
+3. Extend the generic PM4 transport with validated vertex/index/texture
+   fetch interpretation, render-target/EDRAM lifetimes, shader lowering,
+   Xenos-specific texture layouts, GPU interrupts and swap. Connect the
+   independently tested M10 resource backend to the command decoder only
+   after defining the corresponding state/fetch contracts. No title shader
    output is distributed.
 4. 960×544 / 60 Hz presentation target; simulation cadence independent
    of frame rate. Optimize after Vita3K/physical device validation.

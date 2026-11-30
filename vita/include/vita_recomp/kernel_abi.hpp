@@ -1,5 +1,6 @@
 #pragma once
 #include "kernel_memory.hpp"
+#include "gpu_ring.hpp"
 #include "kernel_objects.hpp"
 #include "kernel_pool.hpp"
 #include "platform_abi.hpp"
@@ -20,7 +21,7 @@ namespace vita_recomp {
 class KernelAbi {
 public:
     struct Thread { GuestStack stack{}; uint32_t pcr=0,kthread=0,tls=0,dynamic_tls=0,slots=0,state_size=0,id=0; };
-    explicit KernelAbi(GuestMemory& memory):memory_(memory),arena_(memory,0x10000000,0x60000000),physical_(memory),objects_(memory),pool_(memory),platform_(memory),content_(memory,objects_,platform_),module_(memory),rtl_(memory,pool_),format_(memory),deferred_(memory){}
+    explicit KernelAbi(GuestMemory& memory):memory_(memory),arena_(memory,0x10000000,0x60000000),physical_(memory),gpu_(memory,physical_),objects_(memory),pool_(memory),platform_(memory),content_(memory,objects_,platform_),module_(memory),rtl_(memory,pool_),format_(memory),deferred_(memory){}
     ~KernelAbi(){scheduler_.stop();}
     Thread bootstrap(const XexLayout& layout,uint32_t stack_base=0x70000000,
                      uint32_t state_base=0x6f000000);
@@ -46,6 +47,7 @@ public:
     const Thread& thread() const;
     GuestScheduler& scheduler(){return scheduler_;}
     AudioTransport& audio(){return audio_;}
+    GpuRing& gpu(){return gpu_;}
     void checkpoint();
     // Explicit adapter for any independent generated-code execution.
     void thread_runner(std::function<bool(uint32_t)> lookup,
@@ -126,6 +128,7 @@ private:
     GuestMemory& memory_;
     VirtualArena arena_;
     PhysicalArena physical_;
+    GpuRing gpu_;
     KernelObjects objects_;
     KernelPool pool_;
     PlatformAbi platform_;

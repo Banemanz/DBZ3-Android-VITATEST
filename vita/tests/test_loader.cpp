@@ -5,6 +5,7 @@
 #include "vita_recomp/xex_layout.hpp"
 #include "vita_recomp/kernel_abi.hpp"
 #include "vita_recomp/render_core.hpp"
+#include "vita_recomp/graphics_device.hpp"
 #include "vita_recomp/screen.hpp"
 #include <filesystem>
 #include <fstream>
@@ -330,6 +331,108 @@ int main(int argc,char** argv){
         check(k.invoke_xam(0x259,{0,root,rec,4,dispo,license,0,0,0},wide,{},UINT64_MAX)&&wide.value==112,"reject 64-bit allocation hint exceeding available storage");
         fs::create_symlink(dir/"1122334455667788-save_a.files",dir/"0000000000000088-save_c.files");
         check(create(4)!=0,"reject preexisting symlink package folder");
+    }
+    // A real resource-to-frame pipeline, independent of any game data.
+    {
+        using namespace render;
+        GuestMemory m(128*1024);
+        constexpr uint32_t base=0x10000,verts=base,inds=base+0x1000,tex=base+0x2000;
+        m.commit(base,0x4000);
+        auto write_float=[&](uint32_t p,float f){uint32_t bits;std::memcpy(&bits,&f,4);m.store<uint32_t>(p,bits);};
+        const float coords[4][5]={{-1,1,.5f,0,0},{1,1,.5f,1,0},{-1,-1,.5f,0,1},{1,-1,.5f,1,1}};
+        // Nonzero binding offset + ARGB bytes, independent BE field decoding.
+        for(unsigned i=0;i<4;++i){
+            auto p=verts+16+i*28;
+            for(unsigned j=0;j<3;++j)write_float(p+j*4,coords[i][j]);
+            m.store<uint32_t>(p+12,0x80112233);
+            write_float(p+16,coords[i][3]);write_float(p+20,coords[i][4]);
+        }
+        for(unsigned i=0;i<4;++i)m.store<uint32_t>(inds+4*i,65536+i);
+        // 3x2 NPOT BGRA texture, padding at end of first source row.
+        std::array<uint8_t,32> raw{};
+        for(unsigned y=0;y<2;++y)for(unsigned x=0;x<3;++x){
+            auto off=y*16+x*4;raw[off]=uint8_t(10+x);raw[off+1]=uint8_t(20+y);raw[off+2]=200;raw[off+3]=255;
+        }
+        m.write(tex,raw.data(),raw.size());
+        auto image=decode_texture(m,tex,3,2,TextureFormat::bgra8,16);
+        check(image.rgba[0]==0xff0a14c8&&image.rgba[5]==0xff0c15c8&&texture_pitch(3)==8&&texture_storage(image)==64,"pitched BGRA and GXM padded NPOT layout");
+        m.store<uint16_t>(tex,0xf800);m.store<uint16_t>(tex+2,0x07e0);
+        auto rgb=decode_texture(m,tex,2,1,TextureFormat::rgb565_be);
+        check(rgb.rgba[0]==0xff0000ff&&rgb.rgba[1]==0xff00ff00,"big endian RGB565 expansion");
+        uint8_t bc1[]={0x00,0xf8,0xe0,0x07,0xe4,0,0,0};m.write(tex,bc1,sizeof(bc1));
+        auto b1=decode_texture(m,tex,3,2,TextureFormat::bc1);
+        check(b1.rgba.size()==6&&b1.rgba[0]==0xff0000ff&&b1.rgba[1]==0xff00ff00&&b1.rgba[2]==0xff0055aa,"BC1 color endpoints, interpolation, partial block");
+        uint8_t transparent[]={0,0,0xff,0xff,0xff,0xff,0xff,0xff};m.write(tex,transparent,8);
+        check(decode_texture(m,tex,4,4,TextureFormat::bc1).rgba[15]==0,"BC1 transparent mode");
+        uint8_t bc2[]={0x50,0xff,0,0,0,0,0,0,0,0xf8,0xe0,7,0,0,0,0};m.write(tex,bc2,16);
+        auto b2=decode_texture(m,tex,4,4,TextureFormat::bc2);
+        check(b2.rgba[0]==0x000000ff&&b2.rgba[1]==0x550000ff&&b2.rgba[2]==0xff0000ff,"BC2 explicit alpha nibble");
+        uint8_t bc3[]={10,20,0x3e,0,0,0,0,0,0,0xf8,0xe0,7,0,0,0,0};m.write(tex,bc3,16);
+        auto b3=decode_texture(m,tex,4,4,TextureFormat::bc3);
+        check(b3.rgba[0]==0x000000ff&&b3.rgba[1]==0xff0000ff&&b3.rgba[2]==0x0a0000ff,"BC3 alpha endpoints and selector unpack");
+        rejects([&]{decode_texture(m,tex,3,2,TextureFormat::rgba8,4);},"reject texture source pitch");
+        rejects([&]{decode_texture(m,base+0x3fff,8,1,TextureFormat::rgba8);},"reject texture source crossing unmapped page");
+        m.write(tex,raw.data(),raw.size());
+        GraphicsDevice device(m,1024);
+        auto vb=device.create_buffer(BufferKind::vertex,128),ib=device.create_buffer(BufferKind::index,16);
+        device.upload_buffer(vb,0,verts,128);device.upload_buffer(ib,0,inds,16);
+        auto a=device.create_texture(3,2,TextureFormat::bgra8,tex,16);
+        check(device.resource_bytes()==168&&device.resource_count()==3,"GPU resource allocation accounting");
+        rejects([&]{device.create_buffer(BufferKind::vertex,1024);},"GPU resource budget");
+        rejects([&]{device.upload_buffer(vb,120,verts,16);},"reject buffer update outside extent");
+        rejects([&]{device.upload_buffer(vb,0,base+0x3fff,16);},"failed buffer upload leaves original allocation intact");
+        IndexedDraw draw;draw.vertex_buffer=vb;draw.index_buffer=ib;draw.texture=a;
+        draw.vertex_offset=16;draw.count=4;draw.base_vertex=-65536;
+        draw.layout={28,0,12,16,ColorFormat::argb_bytes};
+        draw.index_format=IndexFormat::u32_be;draw.primitive=Primitive::triangle_strip;
+        rejects([&]{device.draw_indexed(draw);},"reject draw outside frame");
+        device.begin(0xff010203);
+        auto invalid=draw;invalid.base_vertex=0;
+        rejects([&]{device.draw_indexed(invalid);},"reject out-of-range rebased indices");
+        invalid=draw;invalid.layout.stride=8;
+        rejects([&]{device.draw_indexed(invalid);},"reject malformed vertex declaration");
+        draw.state.transform=identity;draw.state.transform[0]=.5f;draw.state.transform[12]=-.5f;
+        device.draw_indexed(draw);
+        auto newraw=raw;for(unsigned y=0;y<2;++y)for(unsigned x=0;x<3;++x){newraw[y*16+x*4]=240;newraw[y*16+x*4+2]=0;}
+        m.write(tex,newraw.data(),newraw.size());device.upload_texture(a,TextureFormat::bgra8,tex,16);
+        draw.state.transform[12]=.5f;device.draw_indexed(draw);
+        device.release(a);device.release(vb);device.release(ib);
+        auto f=device.finish();
+        check(device.resource_count()==0&&device.resource_bytes()==0&&f.vertices.size()==8&&f.indices.size()==18&&f.draws.size()==3,
+              "reused geometry and resource release after enqueue");
+        check(f.vertices[4].rgba==0x80332211&&f.indices[6]==4&&f.indices[7]==5&&f.indices[8]==6&&f.indices[9]==6&&f.indices[10]==5&&f.indices[11]==7,
+              "BE ARGB vertex, U32 index rebase and strip winding");
+        check(f.textures.size()==2&&f.textures[0]->rgba[0]==0xff0a14c8&&f.textures[1]->rgba[0]==0xfff01400&&
+              f.draws[1].texture_slot==1&&f.draws[2].texture_slot==2,"texture replacement retains immutable draw snapshots");
+        auto pixels=reference_draw(f,64,32);
+        check((pixels[16*64+12]&255)==200&&(pixels[16*64+50]>>16&255)==240,"actual independent texture draws after resource destruction");
+        rejects([&]{device.release(a);},"reject stale texture handle");
+        device.begin();device.discard();rejects([&]{device.finish();},"discard clears frame state");
+        // Independent homogeneous clipping, depth, filter, and culling checks.
+        Frame p; p.vertices={{-2,.8f,.3f,0xff00ff00,0,0},{.8f,.8f,.3f,0xff00ff00,0,0},{.8f,-.8f,.3f,0xff00ff00,0,0}};
+        p.indices={0,1,2};p.draws={{0,3,Material::color,Blend::opaque,true}};
+        auto clipped=reference_draw(p,40,40);
+        check(std::count(clipped.begin(),clipped.end(),0xff00ff00)>100,"homogeneous clipping retains visible part");
+        p.draws[0].cull=Cull::clockwise;
+        auto culled=reference_draw(p,40,40);
+        check(std::count(culled.begin(),culled.end(),0xff00ff00)==0,"clockwise culling");
+        p.draws[0].cull=Cull::none;p.draws[0].depth=Depth::never;
+        check(reference_draw(p,40,40)==culled,"depth NEVER rejects fragments");
+        p.draws[0].depth=Depth::always;p.draws[0].transform[15]=-1;
+        check(reference_draw(p,40,40)==culled,"negative homogeneous W is clipped");
+        GraphicsFixture fixture;
+        auto scene=fixture.frame(.8f),next=fixture.frame(1.2f);
+        check(scene.vertices.size()==8&&scene.draws.size()==3&&scene.textures.size()==2&&scene.textures[0]==next.textures[0]&&scene.textures[1]==next.textures[1],
+              "resource fixture retains cache identity across frames");
+        auto preview=reference_draw(scene);
+        check(preview.size()==960*544&&preview[270*960+250]!=preview[270*960+700],"544p resource-backed reference frame");
+        check(reference_draw(next)!=preview,"real matrix motion changes frame");
+        if(argc==2){
+            std::ofstream ppm(std::string(argv[1])+".graphics-device.ppm",std::ios::binary);
+            ppm<<"P6\n960 544\n255\n";
+            for(auto c:preview){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}
+            check(bool(ppm),"resource-backed reference image saved");
+        }
     }
     // Host reference consumes the same indexed packet as native GXM.
     {

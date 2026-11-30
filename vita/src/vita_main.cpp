@@ -5,6 +5,7 @@
 #include "vita_recomp/kernel_abi.hpp"
 #ifdef VITA_RECOMP_GXM
 #include "vita_recomp/render_core.hpp"
+#include "vita_recomp/graphics_device.hpp"
 #endif
 #include <memory>
 #include <functional>
@@ -155,10 +156,11 @@ int main() {
         if(pressed&SCE_CTRL_TRIANGLE){
             try{
                 if(graphics){
+                    render::GraphicsFixture fixture;
                     for(unsigned frame=0;;++frame){
                         SceCtrlData p{};sceCtrlPeekBufferPositive(0,&p,1);
                         if(p.buttons&(SCE_CTRL_CIRCLE|SCE_CTRL_START))break;
-                        graphics->draw(render::test_scene(frame*.035f));
+                        graphics->draw(fixture.frame(frame*.035f));
                     }
                 }else render::show_gxm_scene(address);
                 if(log){std::fprintf(log,"GXM SCENE RETURNED\n");std::fflush(log);}

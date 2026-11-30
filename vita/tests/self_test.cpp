@@ -411,6 +411,60 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
             call(0xcf,{ldup});call(0xcf,{listener});
 
         }
+        // Independent command transport fixture, no real title command lists.
+        {
+            auto gm=std::make_unique<GuestMemory>(512*1024);
+            KernelAbi k(*gm);XexLayout l{};l.stack_size=8192;l.tls_slots=64;k.bootstrap(l);
+            auto call=[&](uint16_t id,KernelArgs a){KernelAbi::Result r;
+                if(!k.invoke(id,a,r))throw std::runtime_error("GPU fixture import");
+                return r.value;};
+            auto virt=call(0xba,{0,4096,4,0,0xffffffff,0});
+            auto phys=call(0xbe,{virt});
+            auto& gpu=k.gpu();
+            t.expect("VdInitializeRingBuffer creates actual transport",call(0x1c3,{phys,3})==0&&gpu.active());
+            t.expect("VdEnableRingBufferRPtrWriteBack maps physical word",call(0x1b6,{phys+0x80,2})==0&&gm->load<uint32_t>(virt+0x80)==0);
+            auto type0=[](uint32_t reg,uint32_t n){return ((n-1)<<16)|reg;};
+            auto type3=[](uint32_t op,uint32_t n){return 0xc0000000u|((n-1)<<16)|(op<<8);};
+            auto put=[&](uint32_t offset,std::initializer_list<uint32_t> values){
+                for(auto v:values){gm->store<uint32_t>(virt+(offset++%16)*4,v);}
+            };
+            auto reg=[&](uint32_t index){uint32_t value=0;if(!gpu.read_register(index,value))throw std::logic_error("GPU register not valid");return value;};
+            constexpr uint32_t mmio=GpuRing::mmio_base;
+            t.fault("unknown GPU register read fails rather than invents reset values",FaultCode::mmio,[&]{(void)gm->mm_load<uint32_t>(mmio+4*0x2000);});
+            put(0,{type0(0x2000,2),0x11223344,0xbbccddaa,0x40000000u|(0x151u<<11)|0x150u,0x1234,0x5678,0x80000000u,type3(0x10,1),0});
+            gm->mm_store<uint32_t>(mmio+4*GpuRing::reg_write,9);
+            t.expect("MMIO submission consumes type 0/1/2 and NOP packets",gpu.read_pointer()==9&&reg(0x2000)==0x11223344&&reg(0x2001)==0xbbccddaa&&reg(0x150)==0x1234&&reg(0x151)==0x5678);
+            t.expect("real big endian read pointer writeback and MMIO register",gm->load<uint32_t>(virt+0x80)==9&&gm->mm_load<uint32_t>(mmio+4*GpuRing::reg_read)==9);
+            put(9,{type0(0x2010,2),0xaaaa});gpu.submit(11);
+            uint32_t missing=0;
+            t.expect("incomplete ring packet cannot partially mutate registers",gpu.pump().state==GpuRing::State::incomplete&&gpu.read_pointer()==9&&!gpu.read_register(0x2010,missing));
+            put(11,{0xbbbb});gpu.submit(12);
+            t.expect("completed packet resumes exact cursor",gpu.pump().state==GpuRing::State::idle&&reg(0x2010)==0xaaaa&&reg(0x2011)==0xbbbb&&gpu.read_pointer()==12);
+            put(12,{type3(0x10,2),0,0,type0(0x2020,1),0x76543210});gpu.submit(1);
+            t.expect("ring packet wraps across last dword",gpu.pump().state==GpuRing::State::idle&&gpu.read_pointer()==1&&reg(0x2020)==0x76543210);
+            gm->store<uint32_t>(virt+0x100,1);
+            put(1,{type3(0x3c,5),0x13,(phys+0x100)|2,0x12345678,0xffffffff,0});
+            gpu.submit(7);
+            t.expect("GPU memory WAIT blocks without consuming or spinning",gpu.pump().state==GpuRing::State::blocked&&gpu.read_pointer()==1&&gm->load<uint32_t>(virt+0x80)==1);
+            gm->store<uint32_t>(virt+0x100,0x12345678);k.scheduler().yield();
+            t.expect("scheduler resumes GPU memory WAIT from actual guest value",gpu.read_pointer()==7&&gm->load<uint32_t>(virt+0x80)==7);
+            const uint32_t words[]={type0(0x1030,1),0xabcde123,type3(0x21,3),0x1030,0xff00ffff,0x00550000,
+                                    type3(0x3e,2),0x1030,(phys+0x104)|2};
+            for(unsigned i=0;i<9;++i)gm->store<uint32_t>(virt+0x200+i*4,words[i]);
+            put(7,{type3(0x3f,2),phys+0x200,9});gpu.submit(10);
+            t.expect("indirect buffer suspends parent cursor under command budget",gpu.pump(3).state==GpuRing::State::budget&&gpu.read_pointer()==7);
+            t.expect("indirect register RMW and register-to-memory execute before parent completion",gpu.pump().state==GpuRing::State::idle&&gpu.read_pointer()==10&&
+                reg(0x1030)==0xab55e123&&gm->load<uint32_t>(virt+0x104)==0xab55e123);
+            put(10,{type3(0x3d,3),(phys+0x108),0x11223344,0xaabbccdd});gpu.submit(14);
+            t.expect("GPU memory write endian modes and consecutive dwords",gpu.pump().state==GpuRing::State::idle&&
+                gm->load<uint32_t>(virt+0x108)==0x44332211&&gm->load<uint32_t>(virt+0x10c)==0xddccbbaa);
+            put(14,{type3(0x22,1),0});gpu.submit(0);
+            t.expect("unsupported draw packet remains unacknowledged",gpu.pump().state==GpuRing::State::unsupported&&
+                gpu.read_pointer()==14&&gm->load<uint32_t>(virt+0x80)==14);
+            call(0xbd,{0,virt});
+            bool stale=false;try{gpu.pump();}catch(const std::invalid_argument&){stale=true;}
+            t.expect("freed physical ring backing cannot be consumed",stale);
+        }
         // Reservation and per-thread TLS semantics needed by actual imports.
         auto vm_mem=std::make_unique<GuestMemory>(4*p);
         VirtualArena arena(*vm_mem,0x10000,0x50000);

@@ -428,3 +428,86 @@ commands, exact toolchain/SDK pins, limitations and milestones.
   import wrappers intersect exactly 124 audited names, VPK ZIP integrity
   verified. No game code/content linked. No Vita3K/device execution,
   title entry, or game-render verification; no interim VPK delivered.
+
+## M10 — generic graphics resources, GXM state and bounded PM4 transport
+
+- New `GraphicsDevice` is an independent resource/front-end boundary,
+  not Xbox D3D ABI: persistent vertex/index buffers, immutable texture
+  snapshots, monotonic handles, transactional guest-memory uploads and
+  validation. Default 24 MiB live-resource budget, 1024 resources. Input
+  uses explicit BE position/UV floats and RGBA/ARGB byte attributes,
+  BE U16/U32 indices, signed base-vertex rebasing, and triangle list,
+  strip/fan conversion to native U16. Geometry conversion caches exact
+  range/revision/layout inside a frame. Linear pitched RGBA/BGRA/ARGB,
+  BE RGB565 and little-endian linear BC1/2/3 decode to U8U8U8U8; no
+  Xbox GPU fetch/endian/tiling decoder or arbitrary vertex declaration.
+- `Frame` contains all per-draw state, bounded at 65,535 vertices,
+  196,608 indices, 1,024 draws, 64 textures and 8 MiB padded texture
+  storage. Snapshot ownership permits releasing/updating resources
+  after recording; callers should promptly retire finished frames.
+  Row-vector transforms use D3D clip-depth [0,w]. CPU reference now clips
+  in homogeneous space, perspective-correctly interpolates UV/color,
+  supports depth comparisons, culling, additive/alpha/opaque blends,
+  and point/bilinear clamp/repeat sampling. It is a semantic oracle,
+  not a GPU performance benchmark or a Vita3K capture.
+- Native GXM uses per-frame texture descriptors and persistent mapped
+  texture blocks keyed by shared snapshot identity; 8 MiB cache plus
+  64 pages of allocation rounding, expired weak refs/LRU eviction only
+  after preceding scene finishes. Legacy inline setup texture remains
+  separate (4 MiB). 8-pixel linear texture pitch handles NPOT images.
+  Separate additive shader patch alongside opaque/alpha, per-draw
+  matrix uniform, cull/depth state, texture filters and address modes.
+  Queue drains/scene finish remain synchronous for correctness, no
+  measured 60 FPS claim. Native clip/depth/cull parity still requires
+  Vita3K or real Vita. Triangle now runs independent resource-device
+  fixture with two animated textured planes and guest U32 indices.
+  Host suite writes host-import-screen.ppm.graphics-device.ppm (960x544).
+- New `GpuRing` owned by KernelAbi handles VdInitializeRingBuffer
+  (0x1c3), VdEnableRingBufferRPtrWriteBack (0x1b6), CP_WPTR, CP_RPTR,
+  known control registers at MMIO 0x7fc80000..0x7fc8ffff, and guest BE
+  read-pointer writeback. Physical A-view mapping spans are verified
+  each pump. Ring size 16..262144 dwords, one reserved empty slot;
+  register shadow is allocated lazily, validity tracked (no invented
+  reset values). Type 0/1/2, type 3 NOP, REG_RMW, REG_TO_MEM, MEM_WRITE,
+  WAIT_REG_MEM, INDIRECT_BUFFER(+PFD) supported. Up to 8 nested
+  indirect lists of 65,536 dwords each; no cycles/overlapping active
+  lists, ring/writeback overlap, or writes into command streams.
+  Packet budget and serialized scheduler pump prevent spin, and wait
+  compares actual register/memory values. Incomplete packets do not
+  mutate state; unsupported/predicated commands leave root cursor at
+  first unsupported packet, also retaining the indirect cursor.
+  Parent indirect pointer advances only when child completes. No draw,
+  event, GPU IRQ, shader upload, EDRAM or swap packet execution; keep
+  VdInitializeEngines and VdSwap unresolved rather than no-op.
+- References: pinned ReXGlue v0.10.0 command_processor.cpp and xenos.h
+  (PM4/public register semantics); pinned MIT libvita2d (row padding and
+  four generic shader objects already used); VitaSDK psp2/gxm.h;
+  Vita3K SceGxm.cpp verify_texture_mode and Vulkan sync_state.cpp;
+  vitaGL README (extra shader-compiler dependency avoided). The new
+  code is independent; no title-derived shader or captured draw
+  stream, title binary or AOT is present in repository/package.
+
+### M10 verification
+
+- Linux real SDK context: 209/209 runtime checks, 147/147 loader/render/
+  storage checks, 7/7 Python overlay. ASan/UBSan synthetic: 204/204
+  runtime, 147/147 loader/render/storage, 7/7 overlay; leak detection
+  disabled locally. Both fixtures exercise exact read pointer,
+  partial packet, wrapped ring, blocked memory wait, indirect command
+  budget, endian writes, unsupported draw and stale allocation.
+- Owned-image metadata test: 126/180 function exports supported
+  (+2 from M9); 9/12 variables mapped; read-only code, unchanged
+  7,143,424-byte image and 7,430,144-byte backing. Not execution proof.
+- Next: generic PM4 shader load/constant update, vertex/index/texture
+  fetch descriptors and actual draw lowering to native resources.
+  Implement render-target lifetime/resolve and GPU IRQ/presentation
+  contracts before claiming swap or engine init. Xenos tiled fetch
+  addressing and programmable shader lowering remain major separate
+  work; do not substitute a universal fixed shader and silently
+  acknowledge draws. XMA and exception handling remain pending.
+  ISO importer/receipt unchanged; no interim VPK provided.
+- Final VitaSDK link: ELF32 ARM EABI5 hard-float, archive integrity
+  passed; the native defined-wrapper intersection with the 180 audited
+  unresolved function names is exactly 126 (includes both new Vd
+  handlers). M9 PR-triggered CI completed successfully. Native output
+  has not been executed in Vita3K or on hardware. No game-linked VPK.

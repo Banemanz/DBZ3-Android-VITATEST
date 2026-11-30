@@ -20,27 +20,47 @@ void quad(Frame& f,float x,float y,float w,float h,float z,uint32_t c,Material m
     f.draws.push_back({first,6,m,b,depth});
 }
 }
+uint32_t texture_pitch(uint32_t w){
+    if(!w||w>1024)throw std::invalid_argument("invalid texture width");
+    return (w+7u)&~7u;
+}
+size_t texture_storage(const Texture& t){
+    if(!t.height||t.height>1024||uint64_t(t.width)*t.height!=t.rgba.size())
+        throw std::invalid_argument("invalid texture extent");
+    return size_t(texture_pitch(t.width))*t.height*4;
+}
+const Texture& texture_for(const Frame& f,uint16_t slot){
+    if(!slot)return f.texture;
+    if(slot>f.textures.size()||!f.textures[slot-1])throw std::invalid_argument("invalid frame texture slot");
+    return *f.textures[slot-1];
+}
+void validate_draw(const Draw& d){
+    if(d.blend>Blend::additive||d.material>Material::texture||d.depth>Depth::always||
+       d.cull>Cull::counterclockwise||d.filter>Filter::linear||d.address_u>Address::repeat||d.address_v>Address::repeat)
+        throw std::invalid_argument("invalid draw state");
+    for(float n:d.transform)if(!std::isfinite(n)||std::abs(n)>1e6f)throw std::invalid_argument("invalid draw matrix");
+}
 void validate(const Frame& f){
     if(f.vertices.empty()||f.vertices.size()>max_vertices||f.indices.empty()||
-       f.indices.size()>max_indices||f.draws.empty()||f.draws.size()>1024)
+       f.indices.size()>max_indices||f.draws.empty()||f.draws.size()>max_draws||f.textures.size()>max_frame_textures)
         throw std::invalid_argument("invalid frame packet size");
-    for(const auto& v:f.vertices){
-        for(float a:{v.x,v.y,v.z,v.u,v.v})if(!std::isfinite(a))throw std::invalid_argument("nonfinite vertex");
-        if(std::abs(v.x)>1||std::abs(v.y)>1||v.z<0||v.z>1||v.u<0||v.u>1||v.v<0||v.v>1)
-            throw std::invalid_argument("vertex outside canonical packet");
-    }
+    for(const auto& v:f.vertices)
+        for(float a:{v.x,v.y,v.z,v.u,v.v})if(!std::isfinite(a)||std::abs(a)>1e6f)throw std::invalid_argument("invalid vertex");
     for(auto i:f.indices)if(i>=f.vertices.size())throw std::invalid_argument("vertex index outside packet");
-    bool texture=false;
-    for(auto d:f.draws){
-        if(!d.count||d.count%3||uint64_t(d.first)+d.count>f.indices.size()||
-           (d.blend!=Blend::opaque&&d.blend!=Blend::alpha)||
-           (d.material!=Material::color&&d.material!=Material::texture))
-            throw std::invalid_argument("invalid draw range/state");
-        texture|=d.material==Material::texture;
+    size_t total=0;
+    if(f.texture.width||f.texture.height||!f.texture.rgba.empty())total=texture_storage(f.texture);
+    for(const auto& t:f.textures){
+        if(!t)throw std::invalid_argument("null texture snapshot");
+        total+=texture_storage(*t);
+        if(total>max_texture_bytes)throw std::invalid_argument("frame texture budget");
     }
-    if((texture||f.texture.width||f.texture.height||!f.texture.rgba.empty())&&(!f.texture.width||!f.texture.height||f.texture.width>1024||f.texture.height>1024||
-        uint64_t(f.texture.width)*f.texture.height!=f.texture.rgba.size()))
-        throw std::invalid_argument("invalid texture extent");
+    for(auto d:f.draws){
+        validate_draw(d);
+        if(!d.count||d.count%3||uint64_t(d.first)+d.count>f.indices.size())
+            throw std::invalid_argument("invalid draw range");
+        if(d.material==Material::texture){(void)texture_storage(texture_for(f,d.texture_slot));}
+        else if(d.texture_slot)throw std::invalid_argument("color draw has a texture binding");
+    }
 }
 Frame test_scene(float phase){
     Frame f;
@@ -81,41 +101,103 @@ Frame status_frame(const uint32_t* pixels,uint32_t pitch){
     for(uint32_t y=0;y<height;++y)std::copy_n(pixels+size_t(y)*pitch,width,f.texture.rgba.data()+size_t(y)*width);
     return f;
 }
+namespace {
+struct Clip {float x,y,z,w,u,v;Pixel c;};
+Clip transform(Vertex v,const Matrix& m){
+    return {v.x*m[0]+v.y*m[4]+v.z*m[8]+m[12],
+            v.x*m[1]+v.y*m[5]+v.z*m[9]+m[13],
+            v.x*m[2]+v.y*m[6]+v.z*m[10]+m[14],
+            v.x*m[3]+v.y*m[7]+v.z*m[11]+m[15],v.u,v.v,unpack(v.rgba)};
+}
+Clip lerp(const Clip& a,const Clip& b,float t){
+    auto f=[&](float x,float y){return x+(y-x)*t;};
+    return {f(a.x,b.x),f(a.y,b.y),f(a.z,b.z),f(a.w,b.w),f(a.u,b.u),f(a.v,b.v),
+        {f(a.c.r,b.c.r),f(a.c.g,b.c.g),f(a.c.b,b.c.b),f(a.c.a,b.c.a)}};
+}
+float clip_dist(const Clip& v,unsigned plane){
+    switch(plane){case 0:return v.w-1e-5f;case 1:return v.x+v.w;case 2:return v.w-v.x;
+        case 3:return v.y+v.w;case 4:return v.w-v.y;case 5:return v.z;default:return v.w-v.z;}
+}
+bool passes(Depth f,float a,float b){
+    constexpr float eps=1e-6f;
+    switch(f){case Depth::never:return false;case Depth::less:return a<b-eps;
+        case Depth::equal:return std::abs(a-b)<=eps;case Depth::less_equal:return a<=b+eps;
+        case Depth::greater:return a>b+eps;case Depth::not_equal:return std::abs(a-b)>eps;
+        case Depth::greater_equal:return a>=b-eps;default:return true;}
+}
+int wrapped(int x,int n,Address mode){
+    if(mode==Address::clamp)return std::clamp(x,0,n-1);
+    return (x%n+n)%n;
+}
+Pixel sample(const Texture& t,float u,float v,const Draw& d){
+    // Bound before conversion to int (finite perspective-correct inputs).
+    float x=std::clamp(u,-1e6f,1e6f)*t.width,y=std::clamp(v,-1e6f,1e6f)*t.height;
+    auto tex=[&](int a,int b){return unpack(t.rgba[size_t(wrapped(b,int(t.height),d.address_v))*t.width+wrapped(a,int(t.width),d.address_u)]);};
+    if(d.filter==Filter::point)return tex(int(std::floor(x)),int(std::floor(y)));
+    x-=.5f;y-=.5f;int a=int(std::floor(x)),b=int(std::floor(y));float fx=x-a,fy=y-b;
+    auto p=tex(a,b),q=tex(a+1,b),r=tex(a,b+1),s=tex(a+1,b+1);
+    auto f=[&](float i,float j,float k,float l){return (i+(j-i)*fx)*(1-fy)+(k+(l-k)*fx)*fy;};
+    return {f(p.r,q.r,r.r,s.r),f(p.g,q.g,r.g,s.g),f(p.b,q.b,r.b,s.b),f(p.a,q.a,r.a,s.a)};
+}
+}
 std::vector<uint32_t> reference_draw(const Frame& f,uint32_t w,uint32_t h){
     validate(f);if(!w||!h||w>2048||h>2048)throw std::invalid_argument("invalid reference target");
     std::vector<uint32_t> pixels(size_t(w)*h,0xff000000);
     std::vector<float> depth(pixels.size(),1.f);
-    struct P {float x,y,z,u,v;Pixel c;};
-    auto convert=[&](Vertex v){return P{(v.x+1)*.5f*w,(1-v.y)*.5f*h,v.z,v.u,v.v,unpack(v.rgba)};};
+    struct P {float x,y,z,iw,u,v;Pixel c;};
+    auto convert=[&](const Clip& v){float iw=1/v.w;return P{(v.x*iw+1)*.5f*w,(1-v.y*iw)*.5f*h,v.z*iw,iw,v.u,v.v,v.c};};
     auto edge=[](const P& a,const P& b,float x,float y){return (x-a.x)*(b.y-a.y)-(y-a.y)*(b.x-a.x);};
-    for(auto d:f.draws)for(uint32_t i=d.first;i<d.first+d.count;i+=3){
-        P a=convert(f.vertices[f.indices[i]]),b=convert(f.vertices[f.indices[i+1]]),c=convert(f.vertices[f.indices[i+2]]);
-        float area=edge(a,b,c.x,c.y);if(std::abs(area)<1e-6f)continue;
-        // Top-left fill convention: orient all triangles alike.
+    auto triangle=[&](P a,P b,P c,const Draw& d,const Texture* tex){
+        float area=edge(a,b,c.x,c.y);if(std::abs(area)<1e-6f)return;
+        // Screen-space clockwise gives a negative edge area (Y down).
+        if((d.cull==Cull::clockwise&&area<0)||(d.cull==Cull::counterclockwise&&area>0))return;
         if(area<0){std::swap(b,c);area=-area;}
         auto top_left=[](const P& p,const P& q){return p.y<q.y||(p.y==q.y&&p.x>q.x);};
         auto inside=[&](float e,const P& p,const P& q){return e>0||(e==0&&top_left(p,q));};
-        int minx=std::max(0,int(std::floor(std::min({a.x,b.x,c.x})))),maxx=std::min(int(w)-1,int(std::ceil(std::max({a.x,b.x,c.x}))));
-        int miny=std::max(0,int(std::floor(std::min({a.y,b.y,c.y})))),maxy=std::min(int(h)-1,int(std::ceil(std::max({a.y,b.y,c.y}))));
+        int minx=std::max(0,int(std::floor(std::min({a.x,b.x,c.x})))),
+            maxx=std::min(int(w)-1,int(std::ceil(std::max({a.x,b.x,c.x}))));
+        int miny=std::max(0,int(std::floor(std::min({a.y,b.y,c.y})))),
+            maxy=std::min(int(h)-1,int(std::ceil(std::max({a.y,b.y,c.y}))));
         for(int y=miny;y<=maxy;++y)for(int x=minx;x<=maxx;++x){
             float aa=edge(b,c,x+.5f,y+.5f),bb=edge(c,a,x+.5f,y+.5f),cc=edge(a,b,x+.5f,y+.5f);
             if(!inside(aa,b,c)||!inside(bb,c,a)||!inside(cc,a,b))continue;
             aa/=area;bb/=area;cc/=area;
             float z=aa*a.z+bb*b.z+cc*c.z;size_t at=size_t(y)*w+x;
-            if(z>depth[at]+.000001f)continue;
+            if(!passes(d.depth,z,depth[at]))continue;
+            // Attributes are perspective-correct; depth is post-divide linear.
+            float wa=aa*a.iw,wb=bb*b.iw,wc=cc*c.iw,sum=wa+wb+wc;
+            wa/=sum;wb/=sum;wc/=sum;
             Pixel src;
-            if(d.material==Material::texture){
-                float u=aa*a.u+bb*b.u+cc*c.u,v=aa*a.v+bb*b.v+cc*c.v;
-                auto tx=std::min(f.texture.width-1,uint32_t(std::clamp(u,0.f,1.f)*f.texture.width));
-                auto ty=std::min(f.texture.height-1,uint32_t(std::clamp(v,0.f,1.f)*f.texture.height));
-                src=unpack(f.texture.rgba[ty*f.texture.width+tx]);
-            }else src={aa*a.c.r+bb*b.c.r+cc*c.c.r,aa*a.c.g+bb*b.c.g+cc*c.c.g,
-                       aa*a.c.b+bb*b.c.b+cc*c.c.b,aa*a.c.a+bb*b.c.a+cc*c.c.a};
-            if(d.blend==Blend::alpha){
-                auto dst=unpack(pixels[at]);float a=src.a/255.f,k=1-a;
-                src={src.r*a+dst.r*k,src.g*a+dst.g*k,src.b*a+dst.b*k,src.a*a+dst.a*k};
+            if(tex)src=sample(*tex,wa*a.u+wb*b.u+wc*c.u,wa*a.v+wb*b.v+wc*c.v,d);
+            else src={wa*a.c.r+wb*b.c.r+wc*c.c.r,wa*a.c.g+wb*b.c.g+wc*c.c.g,
+                      wa*a.c.b+wb*b.c.b+wc*c.c.b,wa*a.c.a+wb*b.c.a+wc*c.c.a};
+            if(d.blend!=Blend::opaque){
+                auto dst=unpack(pixels[at]);float alpha=src.a/255.f,k=d.blend==Blend::additive?1:1-alpha;
+                src={src.r*alpha+dst.r*k,src.g*alpha+dst.g*k,src.b*alpha+dst.b*k,src.a*alpha+dst.a*k};
             }
             pixels[at]=pack(src);if(d.depth_write)depth[at]=z;
+        }
+    };
+    for(const auto& d:f.draws){
+        const Texture* tex=d.material==Material::texture?&texture_for(f,d.texture_slot):nullptr;
+        for(uint32_t i=d.first;i<d.first+d.count;i+=3){
+            std::array<Clip,16> a{},b{};size_t n=3;
+            for(unsigned j=0;j<3;++j)a[j]=transform(f.vertices[f.indices[i+j]],d.transform);
+            // Sutherland-Hodgman in clip space, including positive w.
+            for(unsigned plane=0;plane<7&&n;++plane){
+                size_t out=0;
+                for(size_t j=0;j<n;++j){
+                    const auto& p=a[j];const auto& q=a[(j+1)%n];
+                    float dp=clip_dist(p,plane),dq=clip_dist(q,plane);
+                    if(dp>=0)b[out++]=p;
+                    if((dp>=0)!=(dq>=0))b[out++]=lerp(p,q,dp/(dp-dq));
+                }
+                if(out>12)throw std::logic_error("clipping invariant");
+                n=out;std::swap(a,b);
+            }
+            if(n<3)continue;
+            auto p=convert(a[0]);
+            for(size_t j=1;j+1<n;++j)triangle(p,convert(a[j]),convert(a[j+1]),d,tex);
         }
     }
     return pixels;

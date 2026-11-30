@@ -29,6 +29,11 @@ contains no game binary, generated game code, shader bytecode or assets.
   decoder is compiled without the Android runtime for local owned-media tests.
 - Actual upstream generated PCH brought up with native recursive locks,
   timebase, real weak aliases and explicit unresolved-trap errors.
+- Exclusive guest virtual arena with 64 KiB reservation granularity, 4 KiB
+  separate commit/decommit, budgeted backing and rollback. Per-thread TLS
+  slot allocator with generation-based free/reuse. These are internal kernel
+  primitives; full Xbox syscall wrappers and KTHREAD/PCR initialization are
+  still pending.
 - Synthetic host tests and a cross-compiled, independently installable VPK.
 
 ## Build and test
@@ -128,6 +133,35 @@ executable can link. The PCH overlay now provides a minimal timebase, trap
 handling and recursive global lock. Do not build that overlay using the
 unchanged Android CMake.
 
+## Local ARMv7 codegen audit
+
+The existing upstream project intentionally excludes its generated code.
+Use its manifest and ReXGlue v0.10.0 **locally** with your own executable.
+Once the overlay is prepared, the standalone generated init and recomp
+translation units can be audited without the full desktop kernel:
+
+```sh
+VITASDK=/path/to/vita VITA_REXSDK=/path/to/rexglue \
+  bash tools/vita/audit-generated.sh out/vita/generated-us
+VITASDK=/path/to/vita VITA_REXSDK=/path/to/rexglue \
+  bash tools/vita/compile-generated-audit.sh out/vita/generated-us
+```
+
+The second command compiles local objects at -Os, records section sizes
+and unresolved external symbols, and intentionally does not link or package
+the title. Both commands skip the upstream full-kernel registration/DLL
+module glue. Outputs are ignored by git. Increase VITA_AUDIT_JOBS to match
+available CPU/RAM. The actual user-supplied US XEX generated approximately
+47 MiB of C++ and the overlay converted 6,921 recognized raw accesses;
+45/45 standalone generated init/recomp translation units passed Vita GCC's
+frontend. All 45 also compiled to optimized native ARMv7 objects at -Os.
+Object section sizes total 9,273,339 bytes (8.84 MiB), including 9,155,743
+bytes of text. This is pre-link section size, not final process footprint.
+The cross-object symbol audit found 236 unresolved external symbols,
+including 180 actual import-function symbols; the remaining 56 are
+runtime, compiler, libc/libstdc++ or platform references. The XEX metadata
+also identifies 12 guest variable imports requiring memory patching.
+
 ## Runtime contract / known limitations
 
 - `base` in generated functions is an opaque execution token; direct
@@ -152,8 +186,9 @@ unchanged Android CMake.
 
 ## Next milestones
 
-1. Compile a local owner-generated US core with the adapted PCH, audit
-   unresolved imports and implement accurate first-thread kernel services.
+1. Implement accurate first-thread kernel services and the 180 imported
+   functions / 12 variable imports. The local AOT object audit passes; link
+   remains blocked by real imports and full runtime initialization.
    Prioritize VM/physical allocation, TLS, exception handling, synchronization
    and filesystem. The actual import census is now known.
 2. Implement a bounded image/heap loader, native synchronization, clocks,

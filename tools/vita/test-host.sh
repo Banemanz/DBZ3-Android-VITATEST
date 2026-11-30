@@ -19,8 +19,8 @@ if [[ "${SANITIZE:-0}" == 1 ]]; then
 else
     FLAGS+=(-O2)
 fi
-"$CXX" "${FLAGS[@]}" vita/src/guest_memory.cpp vita/src/disc_io.cpp vita/src/image_loader.cpp vita/src/xex_layout.cpp vita/src/data_check.cpp vita/src/media_install.cpp vita/src/screen.cpp vita/tests/self_test.cpp "${EXTRA_SOURCES[@]}" vita/tests/host_main.cpp -o out/vita/host-probe
+"$CXX" "${FLAGS[@]}" vita/src/guest_memory.cpp vita/src/kernel_memory.cpp vita/src/disc_io.cpp vita/src/image_loader.cpp vita/src/xex_layout.cpp vita/src/data_check.cpp vita/src/media_install.cpp vita/src/screen.cpp vita/tests/self_test.cpp "${EXTRA_SOURCES[@]}" vita/tests/host_main.cpp -o out/vita/host-probe
 out/vita/host-probe
-"$CXX" "${FLAGS[@]}" vita/src/guest_memory.cpp vita/src/disc_io.cpp vita/src/image_loader.cpp vita/src/xex_layout.cpp vita/src/data_check.cpp vita/src/media_install.cpp vita/src/screen.cpp vita/tests/test_loader.cpp -o out/vita/host-loader
+"$CXX" "${FLAGS[@]}" vita/src/guest_memory.cpp vita/src/kernel_memory.cpp vita/src/disc_io.cpp vita/src/image_loader.cpp vita/src/xex_layout.cpp vita/src/data_check.cpp vita/src/media_install.cpp vita/src/screen.cpp vita/tests/test_loader.cpp -o out/vita/host-loader
 out/vita/host-loader out/vita/host-import-screen.ppm
 python3 -m unittest discover -s vita/tests -p 'test_*.py' -v

@@ -47,3 +47,31 @@ commands, exact toolchain/SDK pins, limitations and milestones.
   and other APIs with real behavior. Avoid silent success stubs. Later GXM.
 - Vita3K path and build commands: vita/README.md. VPK upgrades keep data
   under ux0:data/vita-recomp-probe/DBZ3; ISO can be removed after extraction.
+
+## Native codegen audit continuation
+
+- Official Linux x64 v0.10.0 SDK release works locally. Upstream B3 manifest
+  and config from novapowers0 master generated the owner's exact US core
+  in about 4.5 s, 95 written files, 47 MiB. Generated code is ignored; the
+  original project's generated README also instructs not to commit it.
+- Full overlay converted 6,921 recognized raw accesses; all 45 static
+  init/recomp translation units passed Vita GCC ARMv7 syntax checks.
+  Register/DLL integration is intentionally not counted. See the two new
+  local audit scripts. Native object compilation audit is separate from
+  game linking. No original executable, generated source or object was
+  uploaded.
+- VirtualArena and TlsSlots model reservation/commit/decommit/release and
+  per-thread slot values for future Xbox kernel ABI wrappers. They do not
+  yet implement the complete Xbox KTHREAD/PCR/import state. Do not confuse
+  internal primitives with a complete kernel.
+
+- Full local ARMv7 object audit completed: **45/45** at -Os; 9,273,339
+  pre-link section bytes (8.84 MiB), 236 unresolved cross-object symbols,
+  180 of which are the actual imported functions. The earlier XEX census
+  identifies 12 additional variable imports. No objects are committed.
+  CPU translation/codegen is viable through native object compilation;
+  linking, kernel ABI, guest thread startup and graphics are not done.
+- Latest tests: host real-context 63/63, loader 24/24, Python 7/7;
+  ASan/UBSan synthetic 58/58 plus 24/24 and 7/7 (detect_leaks=0 due to
+  local environment); native VPK successfully cross-built. M2 VPK already
+  delivered, includes one-time media import and actual image load, not AOT.

@@ -2,6 +2,7 @@
 #include "vita_recomp/bridge.hpp"
 #include "vita_recomp/armv7_fpscr.hpp"
 #include "vita_recomp/arithmetic.hpp"
+#include "vita_recomp/kernel_memory.hpp"
 
 #include <array>
 #include <cstdarg>
@@ -153,6 +154,32 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
         t.expect("generated macro roundtrip",ctx.r3.u64==0x1234567800000002ull&&ctx.last_indirect_target==0x82000400&&m.load<uint32_t>(0x8200000c)==2);
         t.fault("missing indirect function",FaultCode::bad_function,[&]{e->call(0x91000000,ctx);});
         t.expect("string across scattered pages",m.read_string(0x82001ffc,4)==std::string("\xff\xee\xdd\xcc",4));
+        // Reservation and per-thread TLS semantics needed by actual imports.
+        auto vm_mem=std::make_unique<GuestMemory>(4*p);
+        VirtualArena arena(*vm_mem,0x10000,0x50000);
+        auto vm=arena.reserve(1);
+        t.expect("virtual reserve has no backing and 64 KiB granularity",vm==0x10000&&vm_mem->committed_bytes()==0);
+        t.expect("fixed reserve overlap rejected",arena.reserve(65536,vm)==0);
+        auto upper=arena.reserve(4096,0,true);
+        t.expect("top-down reserve",upper==0x40000);
+        t.expect("commit a subset",arena.commit(vm+4096,2*p)&&vm_mem->committed_bytes()==2*p);
+        vm_mem->store<uint32_t>(vm+4096,0x42);
+        t.expect("recommit preserves data",arena.commit(vm+4096,p)&&vm_mem->load<uint32_t>(vm+4096)==0x42);
+        VirtualArena::Query q{};
+        t.expect("query coalesced committed pages",arena.query(vm+4096,q)&&q.bytes==2*p&&q.state==VirtualArena::PageState::read_write);
+        t.expect("commit separate reservation",arena.commit(upper,p,false));
+        t.expect("budget rollback across existing committed ranges",!arena.commit(vm,4*p)&&vm_mem->committed_bytes()==3*p);
+        t.fault("rollback leaves page unmapped",FaultCode::unmapped,[&]{vm_mem->load<uint32_t>(vm);});
+        t.expect("decommit subset",arena.decommit(vm+4096,2*p)&&vm_mem->committed_bytes()==p);
+        t.expect("release reserved region and read-only backing",arena.release(vm)&&arena.release(upper)&&vm_mem->committed_bytes()==0);
+        TlsSlots tls;
+        TlsSlots::Thread a{},b{};
+        auto slot=tls.allocate();
+        t.expect("TLS is guest-thread local",slot==0&&tls.set(a,slot,9)&&tls.set(b,slot,42)&&tls.get(a,slot)==9&&tls.get(b,slot)==42);
+        t.expect("TLS free and reuse invalidates every thread",tls.release(slot)&&tls.allocate()==slot&&tls.get(a,slot)==0&&tls.get(b,slot)==0);
+        bool full=true;
+        for(unsigned j=1;j<64;++j)full &= tls.allocate()==j;
+        t.expect("TLS slot exhaustion",full&&tls.allocate()==TlsSlots::invalid);
         // Randomized deterministic endian/unaligned loads across two pages.
         std::mt19937 rng(20261130);
         bool good=true;

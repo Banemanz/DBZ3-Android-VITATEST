@@ -1,0 +1,50 @@
+#pragma once
+#include "guest_memory.hpp"
+#include <map>
+
+namespace vita_recomp {
+// Reservation bookkeeping for an exclusive guest virtual-address arena.
+// No backing on reserve; commit, decommit, and release are distinct.
+// Not thread-safe: the kernel must lock around all mapping changes.
+class VirtualArena {
+public:
+    enum class PageState : uint8_t { reserved, read_only, read_write };
+    struct Query { uint32_t allocation_base, base, bytes; PageState state; };
+    VirtualArena(GuestMemory& memory,uint32_t begin,uint32_t end);
+    VirtualArena(const VirtualArena&)=delete;
+    VirtualArena& operator=(const VirtualArena&)=delete;
+    uint32_t reserve(uint32_t bytes,uint32_t fixed=0,bool top_down=false);
+    bool commit(uint32_t address,uint32_t bytes,bool writable=true);
+    bool decommit(uint32_t address,uint32_t bytes);
+    bool release(uint32_t allocation_base);
+    bool query(uint32_t address,Query& result) const;
+private:
+    struct Area { std::vector<PageState> pages; };
+    using Areas=std::map<uint32_t,Area>;
+    GuestMemory& memory_;
+    uint32_t begin_,end_;
+    Areas areas_;
+    Areas::iterator containing(uint32_t,uint32_t);
+    Areas::const_iterator containing(uint32_t,uint32_t) const;
+};
+
+// PPC title TLS slot allocation (64 slots are required by the inspected
+// XEX). Values belong to guest threads; generations prevent freed/reused
+// slots from exposing stale values in a different thread.
+class TlsSlots {
+public:
+    static constexpr uint32_t invalid=UINT32_MAX;
+    static constexpr size_t count=64;
+    struct Thread {
+        std::array<uint32_t,count> values{};
+        std::array<uint64_t,count> generations{};
+    };
+    uint32_t allocate();
+    bool release(uint32_t index);
+    bool set(Thread& thread,uint32_t index,uint32_t value) const noexcept;
+    uint32_t get(const Thread& thread,uint32_t index) const noexcept;
+private:
+    struct Slot { bool used=false; uint64_t generation=1; };
+    std::array<Slot,count> slots_{};
+};
+}

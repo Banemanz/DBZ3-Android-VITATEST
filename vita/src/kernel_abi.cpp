@@ -1,4 +1,5 @@
 #include "vita_recomp/kernel_abi.hpp"
+#include "vita_recomp/kernel_hash.hpp"
 #include "vita_recomp/host_services.hpp"
 #include "vita_recomp/render_core.hpp"
 #include "vita_recomp/unicode_upper.hpp"
@@ -22,6 +23,40 @@ void range(uint32_t a,uint64_t n){
     if(uint64_t(a)+n>GuestMemory::address_limit)throw Fault(FaultCode::range,a,size_t(n));
 }
 }
+void KernelAbi::publish_progress(uint32_t phase,uint32_t site,uint32_t mmio){
+    if(!trace_enabled_)return;
+    auto& p=progress_;
+    p.phase.store(phase,std::memory_order_relaxed);
+    p.thread.store(scheduler_.current(),std::memory_order_relaxed);
+    if(site)p.site.store(site,std::memory_order_relaxed);
+    if(mmio)p.mmio.store(mmio,std::memory_order_relaxed);
+    p.gpu_read.store(gpu_.read_pointer(),std::memory_order_relaxed);
+    p.gpu_write.store(gpu_.write_pointer(),std::memory_order_relaxed);
+    p.frames.store(uint32_t(gpu_.presented_frames()),std::memory_order_relaxed);
+    p.sequence.fetch_add(1,std::memory_order_release);
+}
+KernelAbi::ProgressSnapshot KernelAbi::progress_snapshot()const noexcept{
+    auto& p=progress_;ProgressSnapshot s;
+    s.sequence=p.sequence.load(std::memory_order_acquire);
+    s.site=p.site.load(std::memory_order_relaxed);s.thread=p.thread.load(std::memory_order_relaxed);
+    s.lr=p.lr.load(std::memory_order_relaxed);s.phase=p.phase.load(std::memory_order_relaxed);
+    s.mmio=p.mmio.load(std::memory_order_relaxed);s.gpu_read=p.gpu_read.load(std::memory_order_relaxed);
+    s.gpu_write=p.gpu_write.load(std::memory_order_relaxed);s.frames=p.frames.load(std::memory_order_relaxed);
+    s.yields=p.yields.load(std::memory_order_relaxed);s.imports=p.imports.load(std::memory_order_relaxed);
+    s.import=p.import.load(std::memory_order_relaxed);return s;
+}
+bool KernelAbi::mmio_read(uint32_t a,unsigned n,uint64_t& v){
+    if(trace_enabled_)publish_progress(4,0,a);
+    auto ok=xma_.read(a,n,v)||gpu_.mmio_read(a,n,v);
+    if(trace_enabled_)publish_progress(1);
+    return ok;
+}
+bool KernelAbi::mmio_write(uint32_t a,unsigned n,uint64_t v){
+    if(trace_enabled_)publish_progress(4,0,a);
+    auto ok=xma_.write(a,n,v)||gpu_.mmio_write(a,n,v);
+    if(trace_enabled_)publish_progress(1);
+    return ok;
+}
 uint32_t KernelAbi::trace_begin(const char* name,uint32_t lr,const std::array<uint32_t,5>& args){
     uint32_t ticket=0;
     if(trace_enabled_){
@@ -29,6 +64,10 @@ uint32_t KernelAbi::trace_begin(const char* name,uint32_t lr,const std::array<ui
         ticket=trace_sequence_;
         auto& r=import_trace_[(ticket-1)%import_trace_.size()];
         r={name,ticket,lr,scheduler_.current(),0,args,false};
+        progress_.import.store(name,std::memory_order_relaxed);
+        progress_.lr.store(lr,std::memory_order_relaxed);
+        progress_.imports.store(ticket,std::memory_order_relaxed);
+        publish_progress(2);
     }
 #ifndef __vita__
     if(observer_)observer_(name);
@@ -39,6 +78,7 @@ void KernelAbi::trace_end(uint32_t ticket,uint32_t r3)noexcept{
     if(!ticket)return;
     auto& r=import_trace_[(ticket-1)%import_trace_.size()];
     if(r.sequence==ticket){r.result=r3;r.returned=true;}
+    publish_progress(1);
 }
 void KernelAbi::dump_import_trace(FILE* f)const noexcept{
     if(!f||!trace_sequence_)return;
@@ -382,10 +422,29 @@ uint32_t KernelAbi::free(uint32_t bp,uint32_t sp,uint32_t flags,uint32_t debug){
     }
     memory_.store<uint32_t>(bp,base);memory_.store<uint32_t>(sp,size);return 0;
 }
-void KernelAbi::checkpoint(){
+void KernelAbi::checkpoint(uint32_t site){
+    if(trace_enabled_)publish_progress(1,site);
+    const auto now=GuestScheduler::Clock::now();
+    // Backedges cause many more checkpoints than prologues alone. Poll
+    // frequently but avoid thousands of native condition-variable handoffs
+    // per millisecond. Legacy zero-site callers retain their old semantics.
+    if(site&&now-last_yield_<std::chrono::microseconds(500))return;
     module_.refresh_timestamp(uint32_t(guest_timebase()/50000));
-    if(scheduler_.current()&&!guest_global_lock_held()&&memory_.load<uint8_t>(thread().pcr+0x18)<2)
+    if(!scheduler_.current())return;
+    last_yield_=now;
+    if(!guest_global_lock_held()&&memory_.load<uint8_t>(thread().pcr+0x18)<2){
+        if(trace_enabled_)progress_.yields.fetch_add(1,std::memory_order_relaxed);
         scheduler_.yield();
+    }else if(gpu_.pending()){
+        // A real GPU command processor can run even while the Xenon CPU
+        // masks guest interrupts or holds a spinlock. Pump only hardware
+        // work here; never schedule guest callbacks in a critical region.
+        if(trace_enabled_)publish_progress(3);
+        auto result=gpu_.pump();
+        if(result.state==GpuRing::State::unsupported)
+            throw std::runtime_error("unsupported GPU packet "+gpu_.pending_packet());
+        if(trace_enabled_)publish_progress(1);
+    }
 }
 bool KernelAbi::supports(uint16_t id) noexcept {
     switch(id){
@@ -396,6 +455,7 @@ bool KernelAbi::supports(uint16_t id) noexcept {
     }
 }
 GuestScheduler::Deadline KernelAbi::pump_services(){
+    if(trace_enabled_)publish_progress(3);
     module_.refresh_timestamp(uint32_t(guest_timebase()/50000));
     auto earliest=deferred_.pump();
     auto now=GuestScheduler::Clock::now();
@@ -417,7 +477,7 @@ GuestScheduler::Deadline KernelAbi::pump_services(){
         memory_.raw_write(p,28,4);
         memory_.store<uint32_t>(p,q.result);
         memory_.store<uint32_t>(p+4,q.length);
-        memory_.store<uint32_t>(p+24,q.result?0x80070000u|(q.result&0xffff):0);
+        memory_.store<uint32_t>(p+24,q.result&0x80000000u?q.result:q.result?0x80070000u|(q.result&0xffff):0);
         // If the issuer exited, the event still completes; the APC is
         // cancelled. A live thread with a full APC queue is an explicit
         // failure, not silent loss of its callback.
@@ -428,6 +488,7 @@ GuestScheduler::Deadline KernelAbi::pump_services(){
         q.event(true);
         i=overlaps_.erase(i);
     }
+    if(trace_enabled_)publish_progress(1);
     return earliest;
 }
 uint32_t KernelAbi::prepare_overlap(uint32_t p){
@@ -461,7 +522,7 @@ void KernelAbi::publish_overlap(uint32_t p,KernelContent::Outcome result){
     q.at=*GuestScheduler::after_ticks(10000); // defer at least a scheduler turn
 }
 bool KernelAbi::invoke_xam(uint16_t id,const KernelArgs& a,KernelObjects::Result& r,
-                           std::optional<uint64_t> wide_r3,std::optional<uint64_t> wide_r10){
+                           std::optional<uint64_t> wide_r3,std::optional<uint64_t> wide_r10,std::optional<uint64_t> wide_r6){
     if(!PlatformAbi::supports(id))return false;
     r={};
     if(KernelContent::supports(id)){
@@ -477,6 +538,44 @@ bool KernelAbi::invoke_xam(uint16_t id,const KernelArgs& a,KernelObjects::Result
         return true;
     }
     switch(id){
+        case 0x1a9:throw TitleExit{};
+        case 0x1f7:{
+            // Same local application dispatcher as the synchronous entry.
+            // Retain real completion event/APC semantics and preserve HRESULT.
+            uint32_t p=a[2];
+            if(p)if(auto err=prepare_overlap(p)){r.value=err;break;}
+            try{
+                KernelArgs args{a[0],a[1],a[3],a[4]};
+                KernelObjects::Result result;
+                if(!platform_.invoke(0x1f4,args,result))throw std::logic_error("local XAM message dispatcher");
+                if(result.value==1168)result.value=0x80070057;
+                if(p){publish_overlap(p,{result.value,0});r.value=997;}
+                else r.value=result.value;
+            }catch(...){if(p)overlaps_.erase(p);throw;}
+            break;}
+        case 0x2cb:{
+            auto p=a[5];
+            if(p)if(auto err=prepare_overlap(p)){r.value=err;break;}
+            try{
+                auto result=content_.select_device(a[0],a[1],a[2],wide_r6.value_or(a[3]),a[4]);
+                if(p){publish_overlap(p,result);r.value=997;}else r.value=result.status;
+            }catch(...){if(p)overlaps_.erase(p);throw;}
+            break;}
+        case 0x2bc:
+            // Headless local sign-in: acknowledge closing the requested
+            // dialog, but do not invent a profile/account if signed out.
+            if(platform_.offline_id())objects_.post_notification(0x0a,1);
+            objects_.post_notification(0x09,0);
+            r.value=platform_.offline_id()?0:1223;break;
+        case 0x2ee:
+            // Achievement data isn't loaded from the title yet. Report
+            // explicit absence, rather than fabricate a successful list.
+            if(a[1]>=4||!a[5]||!a[6]||!a[7])r.value=87;
+            else {
+                memory_.raw_write(a[6],4,4);memory_.raw_write(a[7],4,4);
+                memory_.store<uint32_t>(a[6],0);memory_.store<uint32_t>(a[7],0);
+                r.value=platform_.offline_id()?1168:1245;
+            }break;
         case 0x28a:r.value=objects_.create_listener(wide_r3.value_or(a[0]),a[1]);break;
         case 0x28b:r.value=objects_.notify_next(a[0],a[1],a[2],a[3]);break;
         case 0x1ea:{
@@ -520,6 +619,20 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
     KernelObjects::Result object_result;
     if(objects_.invoke(id,a,object_result)||rtl_.invoke(id,a,object_result)){r={object_result.value,object_result.writes_r3};return true;}
     switch(id){
+        case 0x103:r.value=objects_.create_symbolic_link(a[0],a[1]);break;
+        case 0x104:r.value=objects_.delete_symbolic_link(a[0]);break;
+        case 0x109:r.value=objects_.is_title_object(a[0]);break;
+        case 0x192:guest_sha1(memory_,a);r.writes_r3=false;break;
+        case 0x6b:
+            // The virtual cache is coherent and cannot pin Xenon L2 lines.
+            // Retain balanced ownership for the paired hardware operation.
+            if(l2_owner_&&l2_owner_!=cur.kthread){r.value=0xc00000aa;break;}
+            if(l2_depth_==UINT32_MAX)throw std::runtime_error("L2 lock depth overflow");
+            l2_owner_=cur.kthread;++l2_depth_;break;
+        case 0x6c:
+            if(l2_owner_!=cur.kthread||!l2_depth_)throw std::runtime_error("unbalanced L2 unlock");
+            if(--l2_depth_==0)l2_owner_=0;
+            r.writes_r3=false;break;
         case 0x224:{
             if(!a[0]){r.value=invalid;break;}
             memory_.raw_write(a[0],4,4);

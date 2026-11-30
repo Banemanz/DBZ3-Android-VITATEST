@@ -1032,3 +1032,78 @@ M19 native link/package passed: ELF32 ARM, 45 local AOT objects,
 `ff_xmaframes_decoder` in the linked ELF. VPK CRC passed; 5,213,720 bytes.
 SHA-256: `20697e3f3e83968e4d71a32bdca23b2a8bd4c3a75faa18a3f3b00efbbd728cbd`.
 Only generic source and build scripts belong in Git.
+
+## M20 — whole-program scheduling and batch ABI audit, 2026-11-30
+
+**M19 emulator feedback:** media verified, AOT entry succeeded, no new fault
+and screen remained LAUNCHING LOCAL AOT at a reported 1 FPS. The log had
+only the entry line; there was no evidence of a presented game frame.
+A static compiler gap was found: only generated function entries had
+cooperative checkpoints, so a single-function backward-branch polling
+loop could indefinitely starve audio/video/other CPU workers. The
+compiler-level fix applies to all such branches, not just an observed
+function.
+
+**New pipeline:** `tools/vita/instrument_codegen.py` processes the local
+memory-overlay output, rejects unresolved local goto targets, replaces
+entry prologues with address-tagged checkpoints and instruments every
+backward-target label. 11,626 function bodies and entry sites, 66,714
+goto edges, 8,996 backward edges, 7,702 unique loop sites, 32 explicit
+MMIO instruction sites. All 45 ARMv7 AOT translation units recompiled.
+Checkpoint quantum remains 256; marked sites throttle guest handoffs
+to 500 us. While a guest critical region prevents a CPU switch, pending
+GPU hardware commands can still retire (no guest interrupt callback
+executed under the lock). Existing zero-site prologue ABI remains
+supported.
+
+**Batch import prioritization:** `audit_aot_coverage.py` combines actual
+compiled undefined symbols, kernel/xam exports and static call counts.
+`audit_aot_graph.py` constructs direct-call reachability from entry
+0x8221ddb0. There are 180 linked imports: 163 have runtime declarations,
+17 retain explicit traps (previously 28). Direct static reachability
+covers 1,936 of 11,626 functions and includes 539 indirect call sites.
+Only RtlRaiseException (2 direct reachable callers) and
+XamShowMessageBoxUIEx (1) of the remaining unresolved imports have a
+direct path in that graph. This is a prioritization heuristic, not a
+complete proof: indirect sites, callback addresses, conditional paths,
+data-dependent GPU streams and actual media reads still require runtime
+execution. Remaining trap categories: 9 driver/filesystem, 4 exception
+handling, 3 crypto/key service, 1 XAM UI. No key/signature success
+fabrication.
+
+**New services:** ObCreateSymbolicLink/ObDeleteSymbolicLink scoped to
+already mounted canonical paths (CdRom0 resolves only to the verified
+read-only game mount); ObIsTitleObject actual known object membership;
+KeLockL2/KeUnlockL2 balanced virtual-cache ownership; XeCryptSha actual
+streaming hash; XMsgStartIORequest reuses local XAM dispatch plus
+overlapped event/APC completion; XamShowDeviceSelectorUI verifies
+capacity in actual local save storage; XamShowSigninUI closes headless
+UI preserving signed-out state and reports cancellation if no profile;
+XamUserCreateAchievementEnumerator reports offline/no-data status rather
+than fabricated achievements; XamLoaderTerminateTitle unwinds to
+local launcher. No native OS account sign-in or full exception unwind.
+
+**Hang visibility:** local AOT watchdog samples only atomic progress
+values from the guest execution token, logging every ~2s:
+sequence, stalled seconds, phase, guest task, last sampled guest PC,
+last import/LR and count, last MMIO address, GPU ring cursors, frames,
+scheduler yields. No forced termination or dummy rendering. Phase
+1 guest, 2 import, 3 scheduler/GPU pump, 4 MMIO. It reports last sampled
+phase rather than definitive blocked-thread attribution.
+
+**Tests:** 255/255 runtime; 265/265 loader/graphics; 11/11 codegen/audit;
+124,584 arithmetic cases from the full M20 host suite. Includes actual
+polling loop without further function calls, GPU WAIT progress under
+a guest global lock, namespace alias traversal rejection, actual SHA-1
+vectors, offline XAM status. Native ELF32 ARM, all 45 recompiled AOT
+objects, 17 unresolved traps; VPK CRC verified. No original ISO locally,
+no Vita3K result yet. No additional native graphics feature claims.
+
+**Private M20 VPK:** 5,343,217 bytes, SHA-256
+`55697ab2a76a388f794ba316256979463b6666fb488f05b4929b6384a1d45791`.
+Install over VRTP00001. Preserve existing verified import and disc at
+`ux0:data/vita-recomp-probe/disc.iso`. Launch Square; if no visible
+progress after 10–15s, copy recent AOT HEARTBEAT lines and any final
+AOT STOPPED message from `ux0:data/vita-recomp-probe/probe.log`.
+The next pass should prioritize the actual blocked phase/PC over
+remaining unreachable-by-direct-graph APIs.

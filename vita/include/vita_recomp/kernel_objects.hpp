@@ -33,6 +33,9 @@ public:
     void mount_save(const std::string& prefix,const std::string& root);
     bool unmount_save(const std::string& prefix,const std::string& root);
     bool mount_available(const std::string& prefix)const;
+    uint32_t create_symbolic_link(uint32_t name,uint32_t target);
+    uint32_t delete_symbolic_link(uint32_t name);
+    bool is_title_object(uint32_t value)const;
     // Special XAM handles share NtClose/duplicate/wait lifetime rules.
     uint32_t create_enumerator(size_t record_size,uint32_t per_call,std::vector<uint8_t> records);
     uint32_t enumerate(uint32_t handle,uint32_t buffer,uint32_t capacity,uint32_t& count);
@@ -74,7 +77,7 @@ private:
     std::map<std::string,std::string> files_;
     std::map<std::string,std::vector<Entry>> directories_;
     std::map<std::string,uint64_t> volumes_;
-    std::map<std::string,std::string> save_roots_;
+    std::map<std::string,std::string> save_roots_,links_;
     std::map<uint32_t,std::pair<Ptr,uint32_t>> references_;
     uint32_t thread_type_=0,event_type_=0,semaphore_type_=0;
     std::map<uint32_t,Ptr> threads_;
@@ -97,6 +100,7 @@ private:
     uint32_t directory_info(const KernelArgs&);
     uint32_t volume_info(const KernelArgs&);
     std::string ansi_name(uint32_t)const;
+    std::string resolve_path(std::string)const;
     void network_info(uint32_t address,uint64_t size);
     uint32_t file_info(const KernelArgs&,bool set);
     uint32_t iosb(uint32_t address,uint32_t status,uint32_t bytes);

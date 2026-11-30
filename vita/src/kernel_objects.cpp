@@ -76,7 +76,7 @@ void KernelObjects::mount_read_only(const std::string& prefix,const std::string&
                                      const std::vector<std::string>& paths){
     auto p=normalize(prefix,false);
     if(p.empty()||p.back()!=':'||p.find('/')!=std::string::npos)throw std::invalid_argument("invalid mount prefix");
-    if(volumes_.count(p)||save_roots_.count(p))throw std::invalid_argument("duplicate mount prefix");
+    if(volumes_.count(p)||save_roots_.count(p)||links_.count(p))throw std::invalid_argument("duplicate mount prefix");
     std::map<std::string,std::string> pending;
     std::map<std::string,std::map<std::string,Entry>> dirs;
     dirs[p];uint64_t total=0;
@@ -114,7 +114,7 @@ void KernelObjects::mount_read_only(const std::string& prefix,const std::string&
 }
 void KernelObjects::mount_save(const std::string& prefix,const std::string& root){
     auto p=normalize(prefix,false);
-    if(p.empty()||p.back()!=':'||p.find('/')!=std::string::npos||volumes_.count(p)||save_roots_.count(p))
+    if(p.empty()||p.back()!=':'||p.find('/')!=std::string::npos||volumes_.count(p)||save_roots_.count(p)||links_.count(p))
         throw std::invalid_argument("invalid save mount");
     if(!SaveFile::prepare_root(root))throw std::runtime_error("cannot prepare separate save folder");
     save_roots_[p]=root;
@@ -122,14 +122,64 @@ void KernelObjects::mount_save(const std::string& prefix,const std::string& root
 bool KernelObjects::mount_available(const std::string& prefix)const{
     try{
         auto p=normalize(prefix,false);
-        return !p.empty()&&p.back()==':'&&p.find('/')==std::string::npos&&!volumes_.count(p)&&!save_roots_.count(p);
+        return !p.empty()&&p.back()==':'&&p.find('/')==std::string::npos&&!volumes_.count(p)&&!save_roots_.count(p)&&!links_.count(p);
     }catch(const std::invalid_argument&){return false;}
+}
+std::string KernelObjects::resolve_path(std::string path)const{
+    if(path.rfind("\\??\\",0)==0)path.erase(0,4);
+    // Only the virtual CD device is exposed: it maps to the verified
+    // read-only mount, never a host absolute device/path.
+    for(auto& c:path){if(c=='\\')c='/';if(c>='A'&&c<='Z')c+=32;}
+    constexpr const char* cd="/device/cdrom0";
+    constexpr size_t cdlen=14;
+    if(path.compare(0,cdlen,cd)==0&&(path.size()==cdlen||path[cdlen]=='/')){
+        if(!volumes_.count("game:"))throw std::invalid_argument("disc not mounted");
+        path="game:"+path.substr(cdlen);
+    }
+    auto value=normalize(path,true);
+    if(value.size()>1&&value.back()=='/')value.pop_back();
+    auto slash=value.find('/');
+    auto link=links_.find(value.substr(0,slash));
+    if(link!=links_.end())value=link->second+(slash==std::string::npos?"":value.substr(slash));
+    return value;
+}
+uint32_t KernelObjects::create_symbolic_link(uint32_t name,uint32_t target){
+    try{
+        auto alias=ansi_name(name);
+        if(alias.rfind("\\??\\",0)==0)alias.erase(0,4);
+        alias=normalize(alias,false);
+        if(alias.empty()||alias.size()>32||alias.back()!=':'||alias.find_first_of("/\\")!=std::string::npos||
+           alias.find(':')!=alias.size()-1||!mount_available(alias))return invalid;
+        auto dest=resolve_path(ansi_name(target));
+        auto prefix=dest.substr(0,dest.find('/'));
+        // Flatten to the real mounted path at creation, preventing alias
+        // cycles, arbitrary host namespace access or mutable link chains.
+        if(!volumes_.count(prefix)&&!save_roots_.count(prefix))return not_found;
+        if(volumes_.count(prefix)&&!directories_.count(dest)&&!files_.count(dest))return not_found;
+        if(links_.size()>=64)return no_memory;
+        links_.emplace(alias,dest);return success;
+    }catch(const std::invalid_argument&){return invalid;}
+}
+uint32_t KernelObjects::delete_symbolic_link(uint32_t name){
+    try{
+        auto alias=ansi_name(name);
+        if(alias.rfind("\\??\\",0)==0)alias.erase(0,4);
+        return links_.erase(normalize(alias,false))?success:not_found;
+    }catch(const std::invalid_argument&){return invalid;}
+}
+bool KernelObjects::is_title_object(uint32_t value)const{
+    if(lookup(value))return true;
+    auto i=guest_objects_.find(value);return i!=guest_objects_.end()&&!i->second.expired();
 }
 bool KernelObjects::unmount_save(const std::string& prefix,const std::string& root){
     auto p=normalize(prefix,false);auto it=save_roots_.find(p);
     if(it==save_roots_.end()||it->second!=root)return false;
     // A caller must close its files before removing the package namespace.
     for(auto& h:handles_)if(h.second->save&&h.second->path.rfind(p+"/",0)==0)return false;
+    // Retain no aliases into an unmounted save package.
+    for(auto i=links_.begin();i!=links_.end();){
+        if(i->second==p||i->second.rfind(p+"/",0)==0)i=links_.erase(i);else ++i;
+    }
     save_roots_.erase(it);return true;
 }
 uint32_t KernelObjects::create_enumerator(size_t width,uint32_t per_call,std::vector<uint8_t> records){
@@ -248,10 +298,7 @@ std::string KernelObjects::object_name(uint32_t attrs,bool path) const {
     auto desc=memory_.load<uint32_t>(attrs+4);
     if(!desc)return {};
     auto name=ansi_name(desc);
-    if(path&&name.rfind("\\??\\",0)==0)name.erase(0,4);
-    auto value=normalize(name,path);
-    if(path&&value.size()>1&&value.back()=='/')value.pop_back();
-    return value;
+    return path?resolve_path(std::move(name)):normalize(name,false);
 }
 std::string KernelObjects::ansi_name(uint32_t desc)const{
     if(!desc)return {};

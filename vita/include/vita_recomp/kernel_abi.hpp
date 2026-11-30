@@ -16,6 +16,7 @@
 #include <deque>
 #include <set>
 #include <cstdio>
+#include <atomic>
 
 namespace vita_recomp {
 // Guest kernel with a serialized cooperative execution scheduler.
@@ -25,8 +26,8 @@ public:
     struct Thread { GuestStack stack{}; uint32_t pcr=0,kthread=0,tls=0,dynamic_tls=0,slots=0,state_size=0,id=0,active_cpu=0; };
     explicit KernelAbi(GuestMemory& memory):memory_(memory),arena_(memory,0x10000000,0x40000000),large_arena_(memory,0x40000000,0x60000000,65536),physical_(memory),gpu_(memory,physical_),xma_(memory,physical_),objects_(memory),pool_(memory),platform_(memory),content_(memory,objects_,platform_),module_(memory),rtl_(memory,pool_),format_(memory),deferred_(memory){
         memory_.set_mmio({this,
-            [](void* p,uint32_t a,unsigned n,uint64_t& v){auto& k=*static_cast<KernelAbi*>(p);return k.xma_.read(a,n,v)||k.gpu_.mmio_read(a,n,v);},
-            [](void* p,uint32_t a,unsigned n,uint64_t v){auto& k=*static_cast<KernelAbi*>(p);return k.xma_.write(a,n,v)||k.gpu_.mmio_write(a,n,v);}});
+            [](void* p,uint32_t a,unsigned n,uint64_t& v){auto& k=*static_cast<KernelAbi*>(p);return k.mmio_read(a,n,v);},
+            [](void* p,uint32_t a,unsigned n,uint64_t v){auto& k=*static_cast<KernelAbi*>(p);return k.mmio_write(a,n,v);}});
     }
     ~KernelAbi(){scheduler_.stop();memory_.set_mmio({});}
     Thread bootstrap(const XexLayout& layout,uint32_t stack_base=0x70000000,
@@ -55,7 +56,15 @@ public:
     AudioTransport& audio(){return audio_;}
     GpuRing& gpu(){return gpu_;}
     XmaDevice& xma(){return xma_;}
-    void checkpoint();
+    void checkpoint(uint32_t site=0);
+    // Read-only atomic snapshots for an independent host watchdog. Never
+    // inspect live guest RAM or scheduler maps from the watchdog thread.
+    struct ProgressSnapshot {
+        uint32_t sequence=0,site=0,thread=0,lr=0,phase=0,mmio=0;
+        uint32_t gpu_read=0,gpu_write=0,frames=0,yields=0,imports=0;
+        const char* import=nullptr;
+    };
+    ProgressSnapshot progress_snapshot() const noexcept;
     // Bounded pre-failure import history. Enabled only during private AOT
     // bring-up; no per-call disk writes or fabricated success returns.
     void trace_imports(bool enabled) noexcept {trace_enabled_=enabled;}
@@ -83,6 +92,7 @@ public:
         if(&execution.memory!=&memory_)throw std::logic_error("kernel attached to wrong memory");
         execution.kernel=this;
         execution.set_checkpoint([](KernelAbi& k){k.checkpoint();});
+        execution.set_site_checkpoint([](KernelAbi& k,uint32_t pc){k.checkpoint(pc);});
         apc_call_=[&execution](uint32_t routine,void* context){
             execution.call(routine,*static_cast<C*>(context));
         };
@@ -97,9 +107,11 @@ public:
     // false WITHOUT mutating inputs or fabricating a success status.
     static bool supports(uint16_t ordinal) noexcept;
     struct Result { uint32_t value=0; bool writes_r3=true; };
+    struct TitleExit:std::exception {const char* what()const noexcept override{return "TITLE REQUESTED EXIT";}};
     bool invoke(uint16_t ordinal,const KernelArgs& args,Result& result,std::optional<uint64_t> wide_r4={},std::optional<double> f1={});
     bool invoke_xam(uint16_t,const KernelArgs&,KernelObjects::Result&,
-                    std::optional<uint64_t> wide_r3={},std::optional<uint64_t> wide_r10={});
+                    std::optional<uint64_t> wide_r3={},std::optional<uint64_t> wide_r10={},
+                    std::optional<uint64_t> wide_r6={});
     template<class C> bool dispatch_xam(uint16_t ordinal,C& c) {
         KernelObjects::Result r;
         KernelArgs args{uint32_t(c.r3.u64),uint32_t(c.r4.u64),uint32_t(c.r5.u64),uint32_t(c.r6.u64),uint32_t(c.r7.u64),uint32_t(c.r8.u64),uint32_t(c.r9.u64),uint32_t(c.r10.u64),0};
@@ -108,7 +120,7 @@ public:
             if(slot+4>GuestMemory::address_limit)throw Fault(FaultCode::range,uint32_t(slot),4);
             args[8]=memory_.load<uint32_t>(uint32_t(slot));
         }
-        if(!invoke_xam(ordinal,args,r,c.r3.u64,c.r10.u64))return false;
+        if(!invoke_xam(ordinal,args,r,c.r3.u64,c.r10.u64,c.r6.u64))return false;
         if(r.writes_r3)c.r3.u64=r.value;
         return true;
     }
@@ -156,6 +168,15 @@ private:
     };
     std::array<ImportRecord,32> import_trace_{};
     uint32_t trace_sequence_=0;
+    struct AtomicProgress {
+        std::atomic<uint32_t> sequence{0},site{0},thread{0},lr{0},phase{0},mmio{0};
+        std::atomic<uint32_t> gpu_read{0},gpu_write{0},frames{0},yields{0},imports{0};
+        std::atomic<const char*> import{nullptr};
+    } progress_;
+    std::chrono::steady_clock::time_point last_yield_{};
+    void publish_progress(uint32_t phase,uint32_t site=0,uint32_t mmio=0);
+    bool mmio_read(uint32_t,unsigned,uint64_t&);
+    bool mmio_write(uint32_t,unsigned,uint64_t);
     bool trace_enabled_=false;
 #ifndef __vita__
     std::function<void(const char*)> observer_;
@@ -182,6 +203,7 @@ private:
     std::vector<std::pair<uint32_t,uint32_t>> title_notifications_;
 
     uint32_t video_irq_=0,video_irq_data_=0,video_irq_pending_=0;
+    uint32_t l2_owner_=0,l2_depth_=0;
     void graphics_interrupt(uint32_t routine,uint32_t data);
     Thread thread_{};
     GuestScheduler scheduler_;

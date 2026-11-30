@@ -60,8 +60,14 @@ public:
     using Checkpoint=void (*)(KernelAbi&);
     static constexpr unsigned quantum=256;
     void set_checkpoint(Checkpoint hook) noexcept { checkpoint_=hook; }
-    void checkpoint() {
-        if(checkpoint_&&++calls_>=quantum){calls_=0;checkpoint_(*kernel);}
+    using SiteCheckpoint=void (*)(KernelAbi&,uint32_t);
+    void set_site_checkpoint(SiteCheckpoint hook) noexcept {site_checkpoint_=hook;}
+    void checkpoint(uint32_t site=0) {
+        if(checkpoint_&&++calls_>=quantum){
+            calls_=0;
+            if(site_checkpoint_)site_checkpoint_(*kernel,site);
+            else checkpoint_(*kernel);
+        }
     }
     void call(uint32_t a, Context& ctx) {
         auto f = lookup(a);
@@ -72,6 +78,7 @@ private:
     std::vector<Mapping> functions_;
     Checkpoint checkpoint_=nullptr;
     unsigned calls_=0;
+    SiteCheckpoint site_checkpoint_=nullptr;
 };
 
 // v0.10 Xbox physical views: A/C mirror the same physical offset; E starts

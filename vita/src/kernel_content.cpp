@@ -243,6 +243,16 @@ KernelContent::Outcome KernelContent::create_enum(const KernelArgs& a){
     auto h=objects_.create_enumerator(record_size,a[4],std::move(records));if(!h)return {memory_error,0};
     memory_.store<uint32_t>(a[6],h);if(a[5])memory_.store<uint32_t>(a[5],a[4]*record_size);return {};
 }
+KernelContent::Outcome KernelContent::select_device(uint32_t user,uint32_t type,uint32_t flags,uint64_t bytes,uint32_t out){
+    uint64_t xuid,total,free;
+    // One actual local save volume, no online/USB/cloud device fabrication.
+    // Content type 0 = unspecified, 1 = saved game.
+    if(!out||!profile(user,xuid)||(type!=0&&type!=1)||flags)return {bad,0};
+    memory_.raw_write(out,4,4);
+    if(!capacity(total,free))return {not_connected,0};
+    if(bytes>free)return {disk_full,0};
+    memory_.store<uint32_t>(out,device_id);return {0,4};
+}
 bool KernelContent::supports(uint16_t id) noexcept{
     switch(id){case 0x250:case 0x259:case 0x25a:case 0x25c:case 0x25e:case 0x262:case 0x265:return true;default:return false;}
 }

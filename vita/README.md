@@ -708,3 +708,49 @@ Cross-buffer starvation, end-of-stream carry, loop/subframe behavior and
 actual compressed game audio require real-media validation. Unknown
 device registers remain fail-closed. No claim of first frame or verified
 in-game audio.
+
+## M20 — batch AOT control-flow and import audit
+
+A generated function-entry-only scheduling quantum cannot service a guest
+polling loop inside a single compiled function. The local CFG instrumentation
+pass detects backward branches in ReXGlue's goto-based output, inserts
+safe points at their target blocks, and tags every generated entry with its
+guest address. It preserves branch instructions, conditions, registers and
+memory operations. Each 256 sites it polls the cooperative runtime; a
+500-us host-time throttle bounds native handoffs. GPU command processing
+continues during guest critical regions without switching guest CPU threads.
+
+For a local generated core, the repeatable batch pipeline is:
+
+```sh
+python3 tools/vita/prepare_codegen.py /path/to/generated out/vita/armv7-generated
+python3 tools/vita/instrument_codegen.py out/vita/armv7-generated \
+    out/vita/armv7-scheduled --report out/vita/cfg.json
+VITA_AUDIT_OUT="$(pwd)/out/vita/scheduled-objects" \
+    bash tools/vita/compile-generated-audit.sh out/vita/armv7-scheduled
+python3 tools/vita/audit_aot_coverage.py out/vita/cfg.json \
+    out/vita/scheduled-objects/unresolved.txt --json out/vita/coverage.json
+python3 tools/vita/audit_aot_graph.py out/vita/armv7-scheduled \
+    out/vita/scheduled-objects/unresolved.txt --entry 0x8221ddb0 \
+    --json out/vita/reachability.json
+```
+
+The comparison uses real undefined import symbols from the compiled object
+set, implemented export declarations, static call sites, and direct reachability
+from the linked entry. Indirect calls, callbacks, runtime branches and
+GPU packets built from asset data cannot be solved by this static analysis;
+an absent direct path is not evidence of unreachability.
+
+M20 implements virtual filesystem aliases confined to mounted storage,
+title-object membership, SHA-1, balanced virtual L2 locking, local XAM
+message completion, real local device capacity selection, title exit, and
+honest offline sign-in/achievement results. No additions alter the ISO/XEX
+verification requirement. Remaining unsupported APIs still stop explicitly.
+
+A local AOT build records a heartbeat roughly every two seconds, showing
+the last sampled guest site, active task, last import and LR, MMIO address,
+GPU ring read/write positions, presented-frame count and scheduler yields.
+The watchdog reads only atomics from a separate host thread; it does not
+inspect guest RAM or force a timeout. Phase 1 = guest, 2 = import, 3 =
+scheduler/GPU pump, 4 = MMIO; a sample may be taken between updates.
+No game-specific generated code or audit inventory is committed.

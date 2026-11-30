@@ -7,8 +7,44 @@
 #include "vita_recomp/owned_image.hpp"
 #include "vita_recomp/edram.hpp"
 #include <memory>
+#include <atomic>
+#include <thread>
+#include <chrono>
 extern const rex::PPCImageInfo PPCImageConfig;
 namespace vita_recomp {
+namespace {
+class AotWatchdog {
+    KernelAbi& kernel_;FILE* log_;std::atomic<bool> stopping_{false};std::thread thread_;
+public:
+    AotWatchdog(KernelAbi& k,FILE* f):kernel_(k),log_(f){
+        if(!log_)return;
+        // Host-only reader. Atomic snapshots make this safe even while a
+        // guest worker is blocked inside a native GPU/audio/IO call.
+        try{thread_=std::thread([this]{
+            using namespace std::chrono;
+            auto next=steady_clock::now()+seconds(2);
+            uint32_t previous=0,unchanged=0;
+            while(!stopping_.load(std::memory_order_relaxed)){
+                std::this_thread::sleep_for(milliseconds(100));
+                auto now=steady_clock::now();
+                if(now<next||stopping_.load(std::memory_order_relaxed))continue;
+                next=now+seconds(2);
+                auto s=kernel_.progress_snapshot();
+                unchanged=s.sequence==previous?unchanged+1:0;previous=s.sequence;
+                // Report first stall promptly, then every ~10s while
+                // unchanged. Avoid flooding logs during slow emulation.
+                if(unchanged>1&&unchanged%5)continue;
+                std::fprintf(log_,
+                    "AOT HEARTBEAT seq=%u stalled=%us phase=%u T%08x pc=%08x lr=%08x import=%s imports=%u mmio=%08x gpu=%u/%u frames=%u yields=%u\n",
+                    s.sequence,unchanged*2,s.phase,s.thread,s.site,s.lr,s.import?s.import:"-",
+                    s.imports,s.mmio,s.gpu_read,s.gpu_write,s.frames,s.yields);
+                std::fflush(log_);
+            }
+        });}catch(...){std::fprintf(log_,"AOT WATCHDOG unavailable\n");std::fflush(log_);}
+    }
+    ~AotWatchdog(){stopping_.store(true,std::memory_order_relaxed);if(thread_.joinable())thread_.join();}
+};
+}
 void run_local_aot(const std::string& root,const std::string& destination,render::TargetRenderer& backend,FILE* log){
     // Never execute on mere extracted-file presence; retain importer receipt
     // validation and the exact executable hash in load_verified_owned_image.
@@ -52,7 +88,9 @@ void run_local_aot(const std::string& root,const std::string& destination,render
         std::fflush(log);
     }
     PPCContext ctx{};kernel.bind(ctx);kernel.trace_imports(log!=nullptr);
+    AotWatchdog watchdog(kernel,log);
     try{call_entry(*exec,layout.image,thread.stack,ctx);}
+    catch(const KernelAbi::TitleExit&){if(log){std::fprintf(log,"AOT TITLE REQUESTED EXIT\n");std::fflush(log);}return;}
     catch(...){kernel.dump_import_trace(log);throw;}
     if(log){std::fprintf(log,"AOT ENTRY RETURNED %08x\n",uint32_t(ctx.r3.u64));std::fflush(log);}
 }

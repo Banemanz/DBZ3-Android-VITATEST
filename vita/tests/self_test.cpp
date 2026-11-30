@@ -297,6 +297,20 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
             for(unsigned i=0;i<Exec::quantum;++i)sched->checkpoint();
             t.expect("function entry quantum schedules guest worker",mem.load<uint32_t>(scratch+100)==1);
             call(0xcf,{quantum_handle});
+            // Simulate an intra-function generated polling loop: there
+            // are no calls to another generated function during the wait.
+            mem.store<uint32_t>(scratch+100,0);
+            call(0xd,{scratch,0,0,0,0x82001000,scratch+100,0});
+            auto loop_handle=mem.load<uint32_t>(scratch);
+            k.trace_imports(true);
+            auto end=std::chrono::steady_clock::now()+std::chrono::milliseconds(250);
+            while(!mem.load<uint32_t>(scratch+100)&&std::chrono::steady_clock::now()<end)
+                sched->checkpoint(0x82001004);
+            auto snapshot=k.progress_snapshot();
+            t.expect("generated loop safe point allows worker progress without function calls",
+                mem.load<uint32_t>(scratch+100)==1&&snapshot.site==0x82001004&&snapshot.yields>0);
+            k.trace_imports(false);
+            call(0xcf,{loop_handle});
 
             const uint32_t timer=scratch+128,dpc=scratch+192,dpc_result=scratch+256,event_ptr=dpc_result+16;
             auto set_timer=[&](uint16_t ordinal,uint32_t ptr,uint64_t due,uint32_t period_or_dpc,uint32_t dpc_ptr=0){
@@ -411,6 +425,38 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
             call(0xcf,{ldup});call(0xcf,{listener});
 
         }
+        {
+            auto gm=std::make_unique<GuestMemory>(512*1024);KernelAbi k(*gm);
+            XexLayout l{};l.stack_size=8192;l.tls_slots=64;k.bootstrap(l);
+            auto call=[&](uint16_t id,KernelArgs a){KernelAbi::Result r;
+                if(!k.invoke(id,a,r))throw std::runtime_error("batch ABI fixture import");
+                return r.value;};
+            auto data=call(0xba,{0,8192,4,0,0xffffffff,0});
+            gm->write(data+4095,"abc",3);
+            call(0x192,{data+4095,2,data+4097,1,0,0,data+32,20});
+            const uint8_t sha_abc[20]={0xa9,0x99,0x3e,0x36,0x47,0x06,0x81,0x6a,0xba,0x3e,0x25,0x71,0x78,0x50,0xc2,0x6c,0x9c,0xd0,0xd8,0x9d};
+            t.expect("XeCryptSha actual SHA-1 spans page boundary and buffers",
+                !std::memcmp(gm->raw_read(data+32,20),sha_abc,20));
+            call(0x192,{0,0,0,0,0,0,data+32,20});
+            const uint8_t sha_empty[20]={0xda,0x39,0xa3,0xee,0x5e,0x6b,0x4b,0x0d,0x32,0x55,0xbf,0xef,0x95,0x60,0x18,0x90,0xaf,0xd8,0x07,0x09};
+            t.expect("XeCryptSha empty input",!std::memcmp(gm->raw_read(data+32,20),sha_empty,20));
+            t.expect("virtual L2 balanced recursive ownership",call(0x6b,{})==0&&call(0x6b,{})==0);
+            call(0x6c,{});call(0x6c,{});
+            bool unlock_fault=false;try{call(0x6c,{});}catch(const std::runtime_error&){unlock_fault=true;}
+            t.expect("virtual L2 rejects unbalanced release",unlock_fault);
+            t.expect("title object checks existing object only",call(0x109,{k.thread().kthread})==1&&call(0x109,{0x12345678})==0);
+            KernelObjects::Result result;
+            t.expect("asynchronous XAM message has real local dispatcher",
+                k.invoke_xam(0x1f7,{0xfc,0x58004,0,data+64,4},result)&&result.value==0&&gm->load<uint32_t>(data+64)==1);
+            t.expect("XAM unknown app reports invalid argument",
+                k.invoke_xam(0x1f7,{0xf0,0x58004,0,data+64,4},result)&&result.value==0x80070057);
+            t.expect("headless sign-in preserves actual signed-out state",
+                k.invoke_xam(0x2bc,{0,0},result)&&result.value==1223&&k.platform().offline_id()==0);
+            t.expect("achievement query reports signed-out absence",
+                k.invoke_xam(0x2ee,{0,0,0,0,0,1,data+68,data+72},result)&&result.value==1245);
+            bool exit=false;try{k.invoke_xam(0x1a9,{},result);}catch(const KernelAbi::TitleExit&){exit=true;}
+            t.expect("title exit is explicit nonreturning transition",exit);
+        }
         // XMA and Xenos coexist even before graphics initialization.
         {
             auto gm=std::make_unique<GuestMemory>(512*1024);
@@ -497,8 +543,15 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
             put(1,{type3(0x3c,5),0x13,(phys+0x100)|2,0x12345678,0xffffffff,0});
             gpu.submit(7);
             t.expect("GPU memory WAIT blocks without consuming or spinning",gpu.pump().state==GpuRing::State::blocked&&gpu.read_pointer()==1&&gm->load<uint32_t>(virt+0x80)==1);
-            gm->store<uint32_t>(virt+0x100,0x12345678);k.scheduler().yield();
-            t.expect("scheduler resumes GPU memory WAIT from actual guest value",gpu.read_pointer()==7&&gm->load<uint32_t>(virt+0x80)==7);
+            gm->store<uint32_t>(virt+0x100,0x12345678);
+            {
+                auto hold=rex::thread::global_critical_region::AcquireDirect();
+                k.checkpoint();
+                t.expect("GPU hardware progresses during a guest critical region without guest switch",
+                    gpu.read_pointer()==7&&gm->load<uint32_t>(virt+0x80)==7);
+            }
+            k.scheduler().yield();
+            t.expect("scheduler respects completed GPU memory WAIT",gpu.read_pointer()==7&&gm->load<uint32_t>(virt+0x80)==7);
             const uint32_t words[]={type0(0x1030,1),0xabcde123,type3(0x21,3),0x1030,0xff00ffff,0x00550000,
                                     type3(0x3e,2),0x1030,(phys+0x104)|2};
             for(unsigned i=0;i<9;++i)gm->store<uint32_t>(virt+0x200+i*4,words[i]);

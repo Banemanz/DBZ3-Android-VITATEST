@@ -218,6 +218,26 @@ int main(int argc,char** argv){
             m.store<uint32_t>(attrs,0);m.store<uint32_t>(attrs+4,desc);
         };
         auto call=[&](uint16_t id,KernelArgs args){KernelObjects::Result r;if(!obj.invoke(id,args,r))throw std::runtime_error("missing object handler");return r.value;};
+        // Guest DOS-device links may only target already mounted storage.
+        path("\\??\\disc:");
+        auto target_desc=base+64,target_name=base+320;
+        auto target=[&](const std::string& text){
+            m.write(target_name,text.data(),text.size());
+            m.store<uint16_t>(target_desc,uint16_t(text.size()));
+            m.store<uint16_t>(target_desc+2,uint16_t(text.size()));
+            m.store<uint32_t>(target_desc+4,target_name);
+        };
+        target("\\Device\\CdRom0");
+        check(obj.create_symbolic_link(desc,target_desc)==0,"guest disc symbolic link resolves verified mount");
+        path("disc:/first.bin");
+        check(call(0xe7,{attrs,base+512})==0&&m.load<uint64_t>(base+552)==3,"symbolic link lookup uses actual mounted file");
+        path("disc:/../disc.iso");
+        check(call(0xdf,{base+12,0x80000000,attrs,ios,0})==0xc000000d,"alias cannot bypass guest path traversal");
+        path("evil:");target("\\Device\\Harddisk0");
+        check(obj.create_symbolic_link(desc,target_desc)!=0,"unsupported absolute device cannot escape mount");
+        path("\\??\\disc:");check(obj.delete_symbolic_link(desc)==0,"delete guest alias");
+        path("disc:/first.bin");
+        check(call(0xdf,{base+12,0x80000000,attrs,ios,0})==0xc0000034,"deleted alias no longer exposed");
         path("GAME:\\FIRST.BIN");
         check(call(0xdf,{base,0x80000000,attrs,ios,0x20})==0&&m.load<uint32_t>(ios+4)==1,"NtOpenFile case-insensitive registered path");
         auto h=m.load<uint32_t>(base);

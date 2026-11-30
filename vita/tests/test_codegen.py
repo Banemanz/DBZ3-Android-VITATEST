@@ -88,5 +88,58 @@ memset((void*)REX_RAW_ADDR(ea), 0, 128);
                 cg.prepare(src,dst)
             self.assertFalse(dst.exists())
 
+
+class SchedulingTests(unittest.TestCase):
+    def test_loop_headers_with_forward_and_backward_edges(self):
+        from instrument_codegen import instrument
+        body = """DEFINE_REX_FUNC(sub_82001234) {
+    REX_FUNC_PROLOGUE();
+    if (cr0.eq) goto loc_82001250;
+loc_82001240:
+    if (cr0.eq) goto loc_82001240;
+    goto loc_82001250;
+loc_82001250:
+    if (!cr0.eq) goto loc_82001240;
+    return;
+}
+DEFINE_REX_FUNC(other) {
+    REX_FUNC_PROLOGUE();
+    // goto loc_82001240;
+    const char* s = "goto loc_82001240;";
+}
+"""
+        result,stats,imports=instrument(body,{"other":0x82002000},"fixture.cpp")
+        self.assertEqual(stats["functions"],2)
+        self.assertEqual(stats["entry_sites"],2)
+        self.assertEqual(stats["backward_edges"],2)
+        self.assertEqual(stats["loop_sites"],1)
+        self.assertIn("loc_82001240:\n\tVITA_REX_EXEC(base).checkpoint(0x82001240u);",result)
+        self.assertIn("checkpoint(0x82002000u)",result)
+        self.assertIn("if (cr0.eq) goto loc_82001240;",result)
+        self.assertNotIn("checkpoint(0x82001250u)",result)
+        self.assertFalse(imports)
+
+    def test_unresolved_branch_rejected(self):
+        from instrument_codegen import instrument
+        with self.assertRaises(ValueError):
+            instrument("DEFINE_REX_FUNC(sub_82001234) {\nREX_FUNC_PROLOGUE();\ngoto loc_82001250;\n}",{},"bad.cpp")
+
+class CoverageTests(unittest.TestCase):
+    def test_import_audit_distinguishes_direct_and_indirect(self):
+        from audit_aot_coverage import compare
+        r=compare({"stats":{"functions":2},"import_call_sites":{"IoCompleteRequest":3,"XamAlloc":2}},
+                  ["__imp__IoCompleteRequest","__imp__XamAlloc","__imp__XeKeysGetKey"],{"XamAlloc"})
+        self.assertEqual(r["linked_imports"],3)
+        self.assertEqual(r["runtime_imports"],1)
+        self.assertEqual(r["unresolved_imports"],2)
+        self.assertEqual(r["groups"]["object/filesystem/driver"][0]["direct_calls"],3)
+
+    def test_direct_graph_uses_only_reachable_edges(self):
+        from audit_aot_graph import reachable,shortest_path
+        nodes={"entry":{"a","unknown"},"a":{"b"},"b":{"entry"},"unreachable":set()}
+        parents=reachable(nodes,["entry"])
+        self.assertEqual(set(parents),{"entry","a","b"})
+        self.assertEqual(shortest_path("b",parents),["entry","a","b"])
+
 if __name__=="__main__":
     unittest.main()

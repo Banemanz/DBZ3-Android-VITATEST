@@ -12,6 +12,7 @@ public:
     KernelContent(GuestMemory& m,KernelObjects& o,PlatformAbi& p):memory_(m),objects_(o),platform_(p){}
     void mount(const std::string& root);
     static bool supports(uint16_t id) noexcept;
+    Outcome select_device(uint32_t user,uint32_t type,uint32_t flags,uint64_t bytes,uint32_t out);
     static uint32_t overlapped(uint16_t id,const KernelArgs&);
     Outcome invoke(uint16_t id,const KernelArgs&,uint64_t content_size);
 private:

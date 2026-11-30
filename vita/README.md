@@ -4,7 +4,7 @@ This target is independent of the Android build. It is an early native media ins
 recompilation on a 32-bit ARMv7 host, not a playable game. The VPK
 contains no game binary, generated game code, shader bytecode or assets.
 
-## Status (M1/M2)
+## Status (M1–M4)
 
 - Sparse 32-bit guest address space with a 4 KiB-page two-level table; handles
   endian scalar loads/stores, unaligned accesses, non-contiguous page crossings
@@ -31,9 +31,26 @@ contains no game binary, generated game code, shader bytecode or assets.
   timebase, real weak aliases and explicit unresolved-trap errors.
 - Exclusive guest virtual arena with 64 KiB reservation granularity, 4 KiB
   separate commit/decommit, budgeted backing and rollback. Per-thread TLS
-  slot allocator with generation-based free/reuse. These are internal kernel
-  primitives; full Xbox syscall wrappers and KTHREAD/PCR initialization are
-  still pending.
+  slot allocator with generation-based free/reuse.
+- M4 adds single-thread PCR/KTHREAD and static/dynamic TLS initialization,
+  including actual guest r13/r1 binding and the guest-facing TLS block.
+  Thread state deliberately excludes scheduler/process objects and host pointers.
+- Native kernel ABI: 22 implemented API entry points (virtual reservation,
+  commit/decommit/release/query, physical allocation/free/translation,
+  allocation size/protection, TLS, clock, basic RTL string/memory routines).
+  Native C-linkage `__imp__` wrappers use the real SDK context and can be
+  registered at thunk addresses; unsupported APIs remain unresolved.
+- Physical allocator shares one backing across A/C/E with 4 KiB, 64 KiB,
+  16 MiB views, explicit physical range/alignment constraints, budget and
+  protection. Cache flags are recorded, not actual GPU cache synchronization.
+- XEX metadata parser records TLS info and import-library descriptors; it
+  validates and pairs original value/thunk records by ordinal. Variable
+  relocator requires actual mapped guest export addresses, rejects missing
+  or duplicate slots, and restores security-descriptor page protection.
+  The 12 title variable exports still need concrete kernel objects/state.
+- Original ISO is required for a fresh import, producing the completion
+  receipt only after transactional extraction. Legacy extraction requires
+  byte-for-byte revalidation against the ISO; no file overwrite.
 - Synthetic host tests and a cross-compiled, independently installable VPK.
 
 ## Build and test
@@ -78,12 +95,15 @@ The VPK is intentionally not checked into the repository.
    to the ISO (write failures leave no completed install).
 5. Completed files live under `ux0:data/vita-recomp-probe/DBZ3`.
    You can remove the ISO manually after successful import. Upgrading the VPK
-   leaves the data directory in place. If a forced process kill leaves
+   leaves the data directory in place. M2/M3 installs without a receipt
+   must revalidate once with the original ISO (Cross); existing data is
+   checked byte-for-byte, not overwritten. If a forced process kill leaves
    `DBZ3.importing`, remove that incomplete directory manually before
    retrying; the importer never overwrites prior files automatically.
 6. On a successful import, the SDK-enabled build verifies the executable
    hash, uses the existing project decoder, maps the actual image using
-   XEX security descriptors and allocates the initial stack. A displayed
+   XEX security descriptors and allocates the initial guest stack, PCR,
+   KTHREAD and TLS. A displayed
    "EXECUTABLE IMAGE MAPPED" means exactly that, not game execution.
    There is no linked title AOT core yet. Start exits. Logs are at
    `ux0:data/vita-recomp-probe/probe.log`.
@@ -106,6 +126,7 @@ The supplied US B3 XEX was tested on Linux: 7,143,424-byte image; 262,144-byte
 stack; 64 TLS slots; 372 import records (192 distinct exports: 160 xboxkrnl,
 32 XAM; 12 variables). This exercises the existing decoder and the actual
 memory-mapping path. No assembly, game data or executable output enters git.
+The M4 boot path also pairs all 192 imports and builds guest thread state.
 The standalone PE loader is for synthetic/ordinary mapped PE input; real XEX
 uses the security descriptor table because PE sections may share 4 KiB pages
 and PE SizeOfImage is smaller than the XEX allocation.
@@ -168,6 +189,13 @@ also identifies 12 guest variable imports requiring memory patching.
   `base + guest_address` anywhere in hooks, SDK or Renut must be migrated.
   The current adapter audits generated C++ only, not external SDK/hook files.
   `raw_read/write` pointers become invalid when their final backing is freed.
+- KernelAbi is single-threaded. No process object, handles, waits/APCs,
+  filesystem kernel calls, exception unwinding, XAM, or graphics yet.
+  Memory APIs support the ordinary read-only/read-write cases and subset
+  of guest heaps; unimplemented allocation flags fail rather than lying.
+  The disc receipt is a local progress/version marker, not cryptographic
+  proof of ownership or a DRM system. The exact executable hash is still
+  checked at every startup.
 - Mapping mutation and function table setup require all guest/render workers
   to be quiescent. The allocator is not yet a concurrent Xbox kernel heap.
   Partial decommit of a backing block does not release the allocation until
@@ -186,11 +214,10 @@ also identifies 12 guest variable imports requiring memory patching.
 
 ## Next milestones
 
-1. Implement accurate first-thread kernel services and the 180 imported
-   functions / 12 variable imports. The local AOT object audit passes; link
-   remains blocked by real imports and full runtime initialization.
-   Prioritize VM/physical allocation, TLS, exception handling, synchronization
-   and filesystem. The actual import census is now known.
+1. Extend first-thread kernel services beyond M4. Implement the remaining
+   import functions and all 12 variable objects, process/handle/synchronization
+   and filesystem services. The local AOT object audit passes; link remains
+   blocked by remaining imports and full runtime initialization.
 2. Implement a bounded image/heap loader, native synchronization, clocks,
    filesystem, audio/input and explicit import dispatch for headless boot.
    Test original code only from the owner's local disc files.
@@ -199,8 +226,9 @@ also identifies 12 guest variable imports requiring memory patching.
    Renut Vulkan/Plume is not assumed to run on Vita. Translate only the used
    shaders offline from the owner's local files and validate render-target
    and texture lifetimes; never ship original assets.
-4. Profile real hardware at conservative dynamic resolutions, preserve the
-   original simulation cadence, and add effects with measured GPU budgets.
+4. Target Vita native 960×544 at 60 Hz display output; keep simulation cadence
+   independent of rendering and profile before promising 60 FPS. Effects
+   such as bloom/specular highlights follow measured GPU and RAM budgets.
 
 For reference, the fork's Renut hook census identifies 27 mapped hooks out of
 29 in the source reference, and 108 unique shader containers for B3 (34 VS,

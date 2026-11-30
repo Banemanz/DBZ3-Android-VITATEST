@@ -75,3 +75,40 @@ commands, exact toolchain/SDK pins, limitations and milestones.
   ASan/UBSan synthetic 58/58 plus 24/24 and 7/7 (detect_leaks=0 due to
   local environment); native VPK successfully cross-built. M2 VPK already
   delivered, includes one-time media import and actual image load, not AOT.
+
+
+## M4 bootstrap and kernel ABI
+
+- Native 960×544 display remains the target, with 60 Hz output cadence (not
+  a verified 60 FPS game). Quad Cortex-A9, 512 MiB system RAM / 128 MiB VRAM
+  are hardware totals, not a guarantee of application-available RAM.
+- XEX TLS metadata now includes raw/template addresses and lengths, and
+  import descriptors are decoded from mapped big-endian words. Pair
+  ordinals and detect malformed/duplicate records. Guest variable binder
+  preflights all supplied mappings and restores read-only page protection;
+  actual export objects are not yet implemented.
+- KernelAbi creates a single guest bootstrap stack, PCR, KTHREAD and
+  static/dynamic TLS. The real context binding sets r1/r13; test fixture
+  calls native exports directly and through a synthetic thunk.
+- Kernel export definitions are public ABI-only: 22 functions, dispatch
+  using r3–r8 and SDK-compatible C linkage. Physical allocations select
+  A/C/E address view with a single backing, alignment/range checks, and
+  release all aliases. No GPU synchronization yet. Virtual allocation and
+  query are a supported subset, not a complete Xbox NT heap.
+- Media import now requires an original ISO; fresh staging publishes
+  disc-import-v1.txt together with the files. Older extracted installs
+  must revalidate every selected file against disc bytes before receipt
+  creation. The receipt isn't a cryptographic ownership proof.
+- No AOT code, artifacts or copyrighted game files are pushed or packaged.
+  Follow PR #1, Android unchanged. Next high-value work: process/handle
+  objects, actual variable imports, Rtl critical sections, sync/wait and
+  filesystem API, then title-independent GXM render tests. Do not execute
+  game entry until required kernel services, exceptions and graphics
+  hooks are valid; no fake successful stubs.
+- Verification: final real-context Linux 83/83; loader 34/34; ASan/UBSan
+  synthetic 78/78 plus loader 34/34; Python 7/7 in both suites. Real
+  local US XEX: 192 imports, 19 supported function imports, 12 variable
+  imports, 7,417,856 bytes of unique guest backing at bootstrap. The native
+  ELF32 ARM build defines the 19 corresponding previously unresolved AOT
+  symbols, without linking the AOT objects. VPK archive verified locally.
+  This is still a compatibility probe, not a playable port.

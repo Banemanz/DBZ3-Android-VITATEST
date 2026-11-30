@@ -69,6 +69,14 @@ int main(int argc,char** argv){
     const auto cancellation=tmp.dir/"cancel";
     rejects([&]{extract_disc_files(d,plan,cancellation.string(),[](void*,const char*,uint64_t,uint64_t){throw std::runtime_error("cancel");});},"cancel failed extraction");
     check(!fs::exists(cancellation)&&!fs::exists(cancellation.string()+".importing"),"failed extraction cleanup");
+    check(!has_import_receipt(dest.string(),"verified"),"legacy extracted directory has no import receipt");
+    rejects([&]{revalidate_disc_files(d,{{files[1],"first.bin"}},dest.string(),"verified");},"legacy import rejects changed data");
+    check(!has_import_receipt(dest.string(),"verified"),"failed validation never publishes receipt");
+    revalidate_disc_files(d,plan,dest.string(),"verified");
+    check(has_import_receipt(dest.string(),"verified"),"original disc revalidation publishes receipt");
+    auto fresh=tmp.dir/"fresh";
+    extract_disc_files(d,plan,fresh.string(),nullptr,nullptr,"verified");
+    check(has_import_receipt(fresh.string(),"verified"),"new receipt published with transactional extraction");
     auto modified=disc;w16(modified,34*S+32,8);write(tmp.dir/"cycle.iso",modified);
     rejects([&]{read_xdvdfs(ReadOnlyDisc((tmp.dir/"cycle.iso").string()));},"cyclic tree rejected");
     modified=disc;w32(modified,34*S+4,0xffffffffu);write(tmp.dir/"bounds.iso",modified);
@@ -117,6 +125,22 @@ int main(int argc,char** argv){
     auto mapped=map_xex_image(layout,pe.data(),pe.size(),page_mem);
     check(mapped.entry==0x82001000&&layout.stack_size==0x2000&&page_mem.load<uint32_t>(0x82002000)==42,"security descriptor mapping");
     rejects([&]{page_mem.store<uint32_t>(0x82001000,0);},"XEX security code page read-only");
+    // Import pairing and all-or-nothing variable relocation, including
+    // read-only slots in the mapped image.
+    auto import_layout=layout;
+    import_layout.libraries={{"test.exe",{0x82002010,0x82001010,0x82001014}}};
+    page_mem.store<uint32_t>(0x82002010,0x00000042);
+    page_mem.protect(0x82001000,4096,true);
+    page_mem.store<uint32_t>(0x82001014,0x00000043);
+    page_mem.store<uint32_t>(0x82001010,0x01000042);
+    page_mem.protect(0x82001000,4096,false);
+    auto imports=read_xex_imports(import_layout,page_mem);
+    check(imports.size()==2&&imports[0].thunk_address==0x82001010&&!imports[1].thunk_address,"import pairing by ordinal");
+    rejects([&]{bind_xex_variables(import_layout,imports,{},page_mem);},"missing variable import fails closed");
+    check(page_mem.load<uint32_t>(0x82001014)==0x43,"missing variable leaves original unchanged");
+    bind_xex_variables(import_layout,imports,{{"test.exe",0x43,0x82002000}},page_mem);
+    check(page_mem.load<uint32_t>(0x82001014)==0x82002000&&page_mem.load<uint32_t>(0x82002010)==0x42,"guest variable relocation");
+    rejects([&]{page_mem.store<uint32_t>(0x82001014,0);},"import relocation restores code page protection");
     b32(xex,0x80+0x184+48,0x22);
     rejects([&]{read_xex_layout(xex.data(),xex.size());},"XEX descriptor extent mismatch");
     rejects([&]{read_xex_layout(xex.data(),32);},"truncated XEX headers");

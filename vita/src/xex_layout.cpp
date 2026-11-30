@@ -1,6 +1,8 @@
 #include "vita_recomp/xex_layout.hpp"
 #include <cstring>
 #include <stdexcept>
+#include <map>
+#include <set>
 namespace vita_recomp {
 namespace {
 uint32_t be(const uint8_t* p){return uint32_t(p[0])<<24|uint32_t(p[1])<<16|uint32_t(p[2])<<8|p[3];}
@@ -32,11 +34,25 @@ XexLayout read_xex_layout(const uint8_t* data,size_t n) {
         auto key=be(data+24+8*i),value=be(data+28+8*i);
         if(key==0x10100)out.image.entry=value;
         else if(key==0x20200)out.stack_size=value;
-        else if(key==0x20104){need(inside(value,16),"TRUNCATED XEX TLS");out.tls_slots=be(data+value);}
+        else if(key==0x20104){need(inside(value,16),"TRUNCATED XEX TLS");out.tls_slots=be(data+value);
+            out.tls_raw_address=be(data+value+4);out.tls_data_size=be(data+value+8);out.tls_raw_size=be(data+value+12);
+            need(out.tls_raw_size<=out.tls_data_size,"INVALID TLS DATA SIZE");}
         else if(key==0x103ff){
             need(inside(value,12),"TRUNCATED XEX IMPORT TABLE");
             const auto size=be(data+value),strings=be(data+value+4);
             need(size>=12&&inside(value,size)&&strings<=size-12,"INVALID IMPORT TABLE SIZE");
+            const auto string_count=be(data+value+8);
+            need(string_count<=strings&&!(strings&3),"INVALID IMPORT STRING TABLE");
+            std::vector<std::string> names;
+            uint32_t pos=0;
+            for(uint32_t j=0;j<string_count;++j){
+                need(pos<strings,"TRUNCATED IMPORT NAME");
+                const auto* start=data+value+12+pos;
+                const auto* end=static_cast<const uint8_t*>(std::memchr(start,0,strings-pos));
+                need(end&&end>start,"INVALID IMPORT NAME");
+                names.emplace_back(reinterpret_cast<const char*>(start),size_t(end-start));
+                pos=(pos+uint32_t(end-start)+4)&~3u;
+            }
             uint32_t off=12+strings;
             while(off<size){
                 need(size-off>=40,"TRUNCATED IMPORT LIBRARY");
@@ -44,6 +60,16 @@ XexLayout read_xex_layout(const uint8_t* data,size_t n) {
                 const auto records=be16(data+value+off+38);
                 need(sz>=40&&sz<=size-off&&uint64_t(records)*4<=sz-40,"INVALID IMPORT LIBRARY");
                 need(out.import_records<=UINT32_MAX-records,"IMPORT COUNT OVERFLOW");
+                const auto index=be16(data+value+off+36)&0xff;
+                need(size_t(index)<names.size(),"INVALID IMPORT LIBRARY NAME INDEX");
+                XexImportLibrary library{names[index],{}};
+                for(uint32_t j=0;j<records;++j){
+                    auto a=be(data+value+off+40+4*j);
+                    need(!a||(!(a&3)&&a>=out.image.base&&uint64_t(a)+4<=uint64_t(out.image.base)+out.image.size),
+                         "IMPORT RECORD OUTSIDE IMAGE");
+                    library.records.push_back(a);
+                }
+                out.libraries.push_back(std::move(library));
                 out.import_records+=records;off+=sz;
             }
         }
@@ -53,6 +79,66 @@ XexLayout read_xex_layout(const uint8_t* data,size_t n) {
     uint64_t offset=out.image.entry-out.image.base;
     for(auto r:out.ranges){if(offset<r.size){need(r.type==1,"ENTRY NOT IN CODE PAGES");break;}offset-=r.size;}
     return out;
+}
+std::vector<XexImport> read_xex_imports(const XexLayout& layout,const GuestMemory& mem){
+    std::vector<XexImport> result;
+    std::set<uint32_t> addresses;
+    std::set<std::string> libraries;
+    for(const auto& lib:layout.libraries){
+        need(libraries.insert(lib.name).second,"DUPLICATE IMPORT LIBRARY");
+        std::map<uint16_t,XexImport> pairs;
+        for(uint32_t address:lib.records){
+            if(!address)continue;
+            need(!(address&3)&&address>=layout.image.base&&
+                 uint64_t(address)+4<=uint64_t(layout.image.base)+layout.image.size&&addresses.insert(address).second,
+                 "INVALID OR DUPLICATE IMPORT RECORD");
+            uint32_t value=mem.load<uint32_t>(address);
+            uint16_t ordinal=uint16_t(value);
+            auto& p=pairs.try_emplace(ordinal,XexImport{lib.name,ordinal,0,0}).first->second;
+            uint32_t type=value>>24;
+            if(type==0){need(!p.value_address,"DUPLICATE IMPORT VALUE");p.value_address=address;}
+            else if(type==1){need(!p.thunk_address,"DUPLICATE IMPORT THUNK");p.thunk_address=address;}
+            else need(false,"UNKNOWN IMPORT RECORD TYPE");
+        }
+        for(auto& kv:pairs){need(kv.second.value_address,"MISSING IMPORT VALUE RECORD");result.push_back(std::move(kv.second));}
+    }
+    return result;
+}
+void bind_xex_variables(const XexLayout& l,const std::vector<XexImport>& imports,
+                        const std::vector<VariableImport>& variables,GuestMemory& mem){
+    using Key=std::pair<std::string,uint16_t>;
+    std::map<Key,uint32_t> exports;
+    for(const auto& v:variables){
+        need(v.guest_address&&!(v.guest_address&3)&&exports.emplace(Key{v.library,v.ordinal},v.guest_address).second,
+             "INVALID VARIABLE EXPORT");
+        mem.raw_read(v.guest_address,4,4);
+    }
+    // Validate every patch and target before making any modification.
+    struct Patch{uint32_t addr,target;bool writable;};
+    std::vector<Patch> patches;
+    std::set<uint32_t> addresses;
+    for(const auto& i:imports)if(!i.thunk_address){
+        auto v=exports.find({i.library,i.ordinal});
+        need(v!=exports.end(),"UNRESOLVED VARIABLE IMPORT");
+        need(i.value_address>=l.image.base&&!(i.value_address&3)&&
+             uint64_t(i.value_address)+4<=uint64_t(l.image.base)+l.image.size&&addresses.insert(i.value_address).second,
+             "INVALID VARIABLE SLOT");
+        need(mem.load<uint32_t>(i.value_address)>>24==0&&
+             uint16_t(mem.load<uint32_t>(i.value_address))==i.ordinal,"VARIABLE SLOT NO LONGER ORIGINAL");
+        uint64_t off=i.value_address-l.image.base;
+        bool found=false;
+        for(auto r:l.ranges){
+            if(off<r.size){patches.push_back({i.value_address,v->second,r.type==2});found=true;break;}
+            off-=r.size;
+        }
+        need(found,"VARIABLE SLOT OUTSIDE SECURITY PAGES");
+    }
+    for(const auto& p:patches){
+        uint32_t page=p.addr&~uint32_t(GuestMemory::page_size-1);
+        need(mem.protect(page,GuestMemory::page_size,true),"CANNOT WRITE IMPORT SLOT");
+        mem.store<uint32_t>(p.addr,p.target);
+        need(mem.protect(page,GuestMemory::page_size,p.writable),"CANNOT RESTORE IMPORT PROTECTION");
+    }
 }
 LoadedImage map_xex_image(const XexLayout& layout,const uint8_t* image,size_t len,GuestMemory& mem) {
     const auto i=layout.image;

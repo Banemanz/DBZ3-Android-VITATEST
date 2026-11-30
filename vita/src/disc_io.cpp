@@ -231,7 +231,7 @@ std::string sha256_range(const ReadOnlyDisc& disc,uint64_t offset,uint64_t lengt
     return sha.finish();
 }
 void extract_disc_files(const ReadOnlyDisc& disc,const std::vector<ImportFile>& files,
-                        const std::string& dest,Progress cb,void* ud) {
+                        const std::string& dest,Progress cb,void* ud,const std::string& receipt) {
     if(files.empty()||dest.empty())fail("EMPTY IMPORT");
     uint64_t total=0,done=0;
     std::set<std::string> names;
@@ -244,6 +244,7 @@ void extract_disc_files(const ReadOnlyDisc& disc,const std::vector<ImportFile>& 
           f.source.size>disc.size()-f.source.offset || total>UINT64_MAX-f.source.size) fail("INVALID IMPORT PLAN");
         total+=f.source.size;
     }
+    if(names.count("disc-import-v1.txt"))fail("IMPORT PLAN COLLIDES WITH RECEIPT");
     const auto temp=dest+".importing";
     if(exists(dest)||!mkdir_new(temp)) fail("DESTINATION OR INCOMPLETE IMPORT ALREADY EXISTS");
     std::vector<std::string> created,dirs;
@@ -273,11 +274,62 @@ void extract_disc_files(const ReadOnlyDisc& disc,const std::vector<ImportFile>& 
             }
             if(std::fclose(out.release()))fail("OUTPUT CLOSE FAILED");
         }
+        if(!receipt.empty()){
+            auto path=temp+"/disc-import-v1.txt";
+            created.push_back(path);
+            FILE* f=std::fopen(path.c_str(),"wb");
+            if(!f)fail("CANNOT CREATE IMPORT RECEIPT");
+            bool wrote=std::fwrite(receipt.data(),1,receipt.size(),f)==receipt.size();
+            if(std::fclose(f)||!wrote)fail("CANNOT WRITE IMPORT RECEIPT");
+        }
         if(exists(dest)||std::rename(temp.c_str(),dest.c_str()))fail("CANNOT PUBLISH IMPORT");
     } catch(...) {
         for(const auto& p:created)std::remove(p.c_str());
         for(auto it=dirs.rbegin();it!=dirs.rend();++it)remove_dir(*it);
         remove_dir(temp);throw;
+    }
+}
+bool has_import_receipt(const std::string& dest,const std::string& expected){
+    if(expected.empty())return false;
+    try{
+        ReadOnlyDisc file(dest+"/disc-import-v1.txt");
+        if(file.size()!=expected.size())return false;
+        std::string text(expected.size(),'\0');file.read(0,text.data(),text.size());
+        return text==expected;
+    }catch(...){return false;}
+}
+void revalidate_disc_files(const ReadOnlyDisc& disc,const std::vector<ImportFile>& files,
+                           const std::string& dest,const std::string& receipt,Progress cb,void* ud){
+    if(files.empty()||receipt.empty())fail("EMPTY REVALIDATION");
+    uint64_t total=0,done=0;
+    std::set<std::string> names;
+    for(const auto& f:files){
+        const auto& name=f.relative_path;auto slash=name.find('/');
+        if(slash==std::string::npos ? !safe_name(name):
+           !safe_name(name.substr(0,slash))||!safe_name(name.substr(slash+1)))fail("UNSAFE REVALIDATION PATH");
+        if(!names.insert(lower(name)).second||lower(name)=="disc-import-v1.txt"||
+           f.source.offset>disc.size()||f.source.size>disc.size()-f.source.offset||
+           total>UINT64_MAX-f.source.size)fail("INVALID REVALIDATION PLAN");
+        total+=f.source.size;
+    }
+    std::vector<uint8_t> a(chunk),b(chunk);
+    for(const auto& f:files){
+        ReadOnlyDisc installed(dest+"/"+f.relative_path);
+        if(installed.size()!=f.source.size)fail("INSTALLED DATA SIZE MISMATCH: "+f.relative_path);
+        for(uint64_t at=0;at<f.source.size;){
+            auto n=size_t(std::min<uint64_t>(chunk,f.source.size-at));
+            disc.read(f.source.offset+at,a.data(),n);installed.read(at,b.data(),n);
+            if(std::memcmp(a.data(),b.data(),n))fail("INSTALLED DATA DIFFERS FROM DISC: "+f.relative_path);
+            at+=n;done+=n;if(cb)cb(ud,f.relative_path.c_str(),done,total);
+        }
+    }
+    const auto path=dest+"/disc-import-v1.txt",temp=path+".pending";
+    if(exists(path)||exists(temp))fail("IMPORT RECEIPT OR PENDING FILE ALREADY EXISTS");
+    FILE* f=std::fopen(temp.c_str(),"wb");
+    if(!f)fail("CANNOT CREATE IMPORT RECEIPT");
+    bool wrote=std::fwrite(receipt.data(),1,receipt.size(),f)==receipt.size();
+    if(std::fclose(f)||!wrote||exists(path)||std::rename(temp.c_str(),path.c_str())){
+        std::remove(temp.c_str());fail("CANNOT PUBLISH IMPORT RECEIPT");
     }
 }
 } // namespace vita_recomp

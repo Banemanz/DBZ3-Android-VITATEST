@@ -1,5 +1,6 @@
 // Local test only; no executable or extracted image is published to CI.
 #include "vita_recomp/owned_image.hpp"
+#include "vita_recomp/kernel_abi.hpp"
 #include <cstdio>
 #include <memory>
 int main(int argc,char** argv) {
@@ -7,7 +8,16 @@ int main(int argc,char** argv) {
     try {
         auto m=std::make_unique<vita_recomp::GuestMemory>(32*1024*1024);
         auto layout=vita_recomp::load_verified_owned_image(argv[1],*m);
-        auto stack=vita_recomp::allocate_guest_stack(*m,0x70000000,layout.stack_size);
+        vita_recomp::KernelAbi kernel(*m);
+        auto thread=kernel.bootstrap(layout);
+        auto stack=thread.stack;
+        auto imports=vita_recomp::read_xex_imports(layout,*m);
+        unsigned supported=0,variables=0;
+        for(const auto& i:imports){
+            if(!i.thunk_address)++variables;
+            else if(i.library=="xboxkrnl.exe"&&vita_recomp::KernelAbi::supports(i.ordinal))++supported;
+        }
+        std::printf("BOOTSTRAP pcr=%08x kthread=%08x dynamic_tls=%08x imports=%zu supported=%u variables=%u\n",thread.pcr,thread.kthread,thread.dynamic_tls,imports.size(),supported,variables);
         std::printf("MAPPED base=%08x image_bytes=%u entry=%08x stack=%u sp=%08x tls=%u imports=%u\n",
                     layout.image.base,layout.image.size,layout.image.entry,layout.stack_size,stack.sp,layout.tls_slots,layout.import_records);
         std::printf("MEM backing=%zu pages=%zu\n",m->committed_bytes(),m->mapped_pages());

@@ -3,6 +3,7 @@
 #include "vita_recomp/armv7_fpscr.hpp"
 #include "vita_recomp/arithmetic.hpp"
 #include "vita_recomp/kernel_memory.hpp"
+#include "vita_recomp/kernel_abi.hpp"
 
 #include <array>
 #include <cstdarg>
@@ -19,7 +20,7 @@
 #else
 struct PPCContext {
     uint32_t last_indirect_target = 0;
-    struct { uint64_t u64=0; } r3;
+    struct { uint64_t u64=0; } r1,r3,r4,r5,r6,r7,r8,r13;
 };
 #endif
 #include "vita_recomp/codegen_adapter.hpp"
@@ -172,6 +173,66 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
         t.fault("rollback leaves page unmapped",FaultCode::unmapped,[&]{vm_mem->load<uint32_t>(vm);});
         t.expect("decommit subset",arena.decommit(vm+4096,2*p)&&vm_mem->committed_bytes()==p);
         t.expect("release reserved region and read-only backing",arena.release(vm)&&arena.release(upper)&&vm_mem->committed_bytes()==0);
+        {
+            auto km=std::make_unique<GuestMemory>(256*p);
+            const uint32_t scratch=0x82000000;
+            km->commit(scratch,p);
+            km->store<uint32_t>(scratch,0xabcdef01);
+            XexLayout layout{};
+            layout.image.entry=0x82001000;layout.stack_size=2*p;layout.tls_slots=64;
+            layout.tls_raw_address=scratch;layout.tls_raw_size=4;layout.tls_data_size=16;
+            KernelAbi kernel(*km);
+            auto th=kernel.bootstrap(layout);
+            PPCContext kc{};kernel.bind(kc);
+            t.expect("PPC r13 PCR and stack binding",kc.r13.u64==th.pcr&&kc.r1.u64==th.stack.sp&&!(kc.r1.u64&15));
+            t.expect("PCR and KTHREAD guest pointers",km->load<uint32_t>(th.pcr)==th.tls&&
+                km->load<uint32_t>(th.pcr+0x100)==th.kthread&&km->load<uint32_t>(th.kthread+0x68)==th.dynamic_tls&&
+                km->load<uint32_t>(th.kthread+0x150)==layout.image.entry);
+            t.expect("static TLS initialization",km->load<uint32_t>(th.tls)==0xabcdef01&&
+                km->load<uint32_t>(th.tls+4)==0&&th.dynamic_tls==th.tls+16);
+            t.expect("host pointers not exposed",km->load<uint64_t>(th.pcr+0x38)==0);
+            auto call=[&](uint16_t id,uint32_t a=0,uint32_t b=0,uint32_t c=0,uint32_t d=0,uint32_t e=0,uint32_t f=0){
+                kc.r3.u64=a;kc.r4.u64=b;kc.r5.u64=c;kc.r6.u64=d;kc.r7.u64=e;kc.r8.u64=f;
+                if(!kernel.dispatch(id,kc))throw std::runtime_error("unexpected unimplemented test ordinal");
+                return uint32_t(kc.r3.u64);
+            };
+            t.expect("unknown import does not mutate PPC context",!kernel.dispatch(0xffff,kc)&&kc.r13.u64==th.pcr);
+            t.expect("guest TLS allocate and set",call(0x152)==0&&call(0x155,0,0x12345678)==1&&
+                km->load<uint32_t>(th.dynamic_tls)==0x12345678&&call(0x154,0)==0x12345678);
+            t.expect("guest TLS free and reuse",call(0x153,0)==1&&call(0x152)==0&&call(0x154,0)==0&&call(0x155,64,1)==0);
+            t.expect("native system time and frequency",call(0x83)==50000000&&call(0x84,scratch+16)==scratch+16&&
+                km->load<uint64_t>(scratch+16)>116444736000000000ull);
+            uint32_t bp=scratch+32,sp=scratch+36;
+            km->store<uint32_t>(bp,0);km->store<uint32_t>(sp,4096);
+            size_t before=km->committed_bytes();
+            t.expect("NtAllocateVirtualMemory reserve only",call(0xcc,bp,sp,0x2000,4)==0&&km->committed_bytes()==before&&
+                km->load<uint32_t>(sp)==65536);
+            uint32_t va=km->load<uint32_t>(bp);
+            km->store<uint32_t>(sp,p);
+            t.expect("NtAllocateVirtualMemory fixed commit",call(0xcc,bp,sp,0x1000,4)==0&&km->committed_bytes()==before+p);
+            t.expect("NtQueryVirtualMemory reports committed extent",call(0xee,va,scratch+64,0)==0&&
+                km->load<uint32_t>(scratch+64)==va&&km->load<uint32_t>(scratch+80)==0x1000&&km->load<uint32_t>(scratch+76)==p);
+            call(0x126,va,16,0x11223344);
+            t.expect("RtlFillMemoryUlong endian and compare",km->load<uint32_t>(va+12)==0x11223344&&call(0x11b,va,16,0x11223344)==4);
+            km->store<uint32_t>(sp,p);
+            t.expect("NtFreeVirtualMemory decommit",call(0xdc,bp,sp,0x4000)==0&&km->committed_bytes()==before);
+            km->store<uint32_t>(sp,0);
+            t.expect("NtFreeVirtualMemory release",call(0xdc,bp,sp,0x8000)==0&&km->load<uint32_t>(sp)==65536);
+            uint32_t pa=call(0xba,0,p,4,0,0xffffffff,0);
+            uint32_t phys=call(0xbe,pa);
+            t.expect("MmAllocatePhysicalMemoryEx physical translation",pa>=0xe0000000&&phys==pa-0xe0000000+4096&&call(0xc5,pa)==p);
+            km->store<uint32_t>(pa,0x55667788);
+            t.expect("physical allocations share A C E backing",km->load<uint32_t>(0xa0000000+phys)==0x55667788&&
+                km->load<uint32_t>(0xc0000000+phys)==0x55667788&&km->committed_bytes()==before+p);
+            uint32_t large=call(0xba,0,p,0x20000002,0x10000,0x2ffff,65536);
+            t.expect("physical 64 KiB constrained readonly allocation",large>=0xa0010000&&large<=0xa0020000&&call(0xc4,large)==2);
+            t.fault("readonly physical aliases",FaultCode::protection,[&]{km->store<uint32_t>(0xc0000000+call(0xbe,large),1);});
+            call(0xbd,0,pa);call(0xbd,0,large);
+            t.expect("physical release invalidates all views",km->committed_bytes()==before&&call(0xbe,pa)==0);
+            km->write(scratch+128,"abc",4);call(0x12c,scratch+144,scratch+128);
+            t.expect("RtlInitAnsiString guest descriptor",km->load<uint16_t>(scratch+144)==3&&
+                km->load<uint16_t>(scratch+146)==4&&km->load<uint32_t>(scratch+148)==scratch+128);
+        }
         TlsSlots tls;
         TlsSlots::Thread a{},b{};
         auto slot=tls.allocate();

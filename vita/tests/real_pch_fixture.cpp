@@ -1,6 +1,14 @@
 // Asset-free functions using the real upstream generated PCH and weak alias ABI.
 #include "fixture_pch.h"
+#include "vita_recomp/kernel_exports.hpp"
 
+DEFINE_REX_FUNC(fixture_kernel_call) {
+    REX_FUNC_PROLOGUE();
+    REX_CALL_FUNC(__imp__KeTlsAlloc);
+    ctx.r4.u64=0x12345678;
+    REX_CALL_FUNC(__imp__KeTlsSetValue);
+    REX_CALL_INDIRECT_FUNC(0x82000100);
+}
 DEFINE_REX_FUNC(fixture_child) {
     REX_FUNC_PROLOGUE();
     ctx.r3.u64=REX_LOAD_U32(0x82000000)+1;
@@ -27,5 +35,14 @@ bool upstream_pch_fixture() {
     if(!exec->install(entries,2))return false;
     PPCContext ctx{};
     exec->call(0x82000000,ctx);
-    return ctx.r3.u64==42&&ctx.r5.u64==1&&REX_QUERY_TIMEBASE()>=ctx.r4.u64;
+    if(ctx.r3.u64!=42||ctx.r5.u64!=1||REX_QUERY_TIMEBASE()<ctx.r4.u64)return false;
+    auto boot=std::make_unique<Exec>(64*4096);
+    vita_recomp::KernelAbi kernel(boot->memory);
+    vita_recomp::XexLayout layout{};layout.stack_size=8192;layout.tls_slots=64;
+    auto th=kernel.bootstrap(layout);kernel.attach(*boot);kernel.bind(ctx);
+    const Exec::Mapping import_entries[]={{0x82000000,fixture_kernel_call},
+        {0x82000100,vita_recomp::kernel_export(0x83)}};
+    if(!boot->install(import_entries,2)||vita_recomp::kernel_export(0xffff))return false;
+    boot->call(0x82000000,ctx);
+    return ctx.r3.u64==50000000&&boot->memory.load<uint32_t>(th.dynamic_tls)==0x12345678;
 }

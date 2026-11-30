@@ -9,6 +9,7 @@ constexpr uint32_t known_size=4890624;
 // BaseRom.XEX_SHA_US in the Android source. Match the exact version rather
 // than loosening this check or treating an arbitrary XEX as compatible.
 constexpr char known_sha[]="b40bba40cfd6c90cb269ebf5020818924f43109bcc86827a3cc37124c052a26b";
+const std::string receipt=std::string("vita-recomp-disc-import-v1\n")+known_sha+"\n";
 constexpr char executable[]="yae3_xenon.xex";
 constexpr const char* required[]={"data_cmn.afs","data_yah.afs","adx_usa.afs","lang_usa.afs"};
 constexpr const char* optional[]={"data_eng.afs","data_usi.afs","data_fra.afs","data_ger.afs",
@@ -35,6 +36,7 @@ bool installed_media_ready(const std::string& dir,std::string& detail) {
         if(!has_file(dir+"/us/data_eng.afs")&&!has_file(dir+"/us/data_usi.afs")){
             detail="MISSING ENGLISH DATA";return false;
         }
+        if(!has_import_receipt(dir,receipt)){detail="ORIGINAL ISO REQUIRED TO VALIDATE THIS INSTALL";return false;}
         detail="US EXECUTABLE VERIFIED - REQUIRED DATA PRESENT";
         return true;
     } catch(const std::exception& e){detail=e.what();return false;}
@@ -63,6 +65,7 @@ void import_owned_media(const std::string& iso,const std::string& dest,Progress 
         if(std::string(name)=="data_eng.afs"||std::string(name)=="data_usi.afs")english|=present;
     }
     if(!english)throw std::runtime_error("MISSING ENGLISH DATA");
-    extract_disc_files(disc,plan,dest,cb,ud);
+    if(has_file(dest+"/"+executable))revalidate_disc_files(disc,plan,dest,receipt,cb,ud);
+    else extract_disc_files(disc,plan,dest,cb,ud,receipt);
 }
 } // namespace vita_recomp

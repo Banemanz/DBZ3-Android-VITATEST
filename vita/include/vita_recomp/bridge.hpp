@@ -4,6 +4,7 @@
 #include <algorithm>
 
 namespace vita_recomp {
+class KernelAbi;
 
 // One execution instance, shared by all guest threads. Preserve the v0.10.0
 // generated function signature; its 'base' parameter becomes an opaque token.
@@ -16,6 +17,9 @@ public:
     Execution(const Execution&) = delete;
     Execution& operator=(const Execution&) = delete;
     GuestMemory memory;
+    // Non-owning kernel connection. The bootstrap owner must keep the
+    // kernel alive through all generated calls.
+    KernelAbi* kernel=nullptr;
 
     uint8_t* token() noexcept { return reinterpret_cast<uint8_t*>(this); }
     static Execution& from(uint8_t* token) noexcept {

@@ -26,5 +26,12 @@ using Progress = void(*)(void*,const char*,uint64_t,uint64_t);
 void extract_disc_files(const ReadOnlyDisc& disc,
                         const std::vector<ImportFile>& files,
                         const std::string& destination,
-                        Progress progress=nullptr, void* userdata=nullptr);
+                        Progress progress=nullptr, void* userdata=nullptr,
+                        const std::string& receipt={});
+// Revalidate an existing extraction against original disc bytes before
+// publishing the receipt. No original or installed data is overwritten.
+void revalidate_disc_files(const ReadOnlyDisc&,const std::vector<ImportFile>&,
+                           const std::string& destination,const std::string& receipt,
+                           Progress progress=nullptr,void* userdata=nullptr);
+bool has_import_receipt(const std::string& destination,const std::string& expected);
 } // namespace vita_recomp

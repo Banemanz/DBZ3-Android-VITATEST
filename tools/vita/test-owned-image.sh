@@ -10,6 +10,6 @@ cc -O2 -w -c "$MSPACK/lzxd.c" -I"$MSPACK" -o "$OUT/lzxd-host.o"
 c++ -O2 -std=c++20 -w -c app/src/main/cpp/loader/xex_image.cpp \
     -I"$VITA_REXSDK/thirdparty" -I"$MSPACK" -o "$OUT/xex-image-host.o"
 c++ -O2 -std=c++20 -Wall -Wextra -Werror -DVITA_RECOMP_OWNED_IMAGE -I vita/include -I app/src/main/cpp/loader \
-    vita/src/disc_io.cpp vita/src/guest_memory.cpp vita/src/image_loader.cpp vita/src/xex_layout.cpp vita/src/owned_image.cpp \
+    vita/src/disc_io.cpp vita/src/guest_memory.cpp vita/src/kernel_memory.cpp vita/src/kernel_abi.cpp vita/src/image_loader.cpp vita/src/xex_layout.cpp vita/src/owned_image.cpp \
     vita/tests/owned_image_main.cpp "$OUT/lzxd-host.o" "$OUT/xex-image-host.o" -o "$OUT/test-owned-image"
 "$OUT/test-owned-image" "$1"

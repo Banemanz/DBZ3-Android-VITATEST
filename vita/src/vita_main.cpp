@@ -2,6 +2,7 @@
 #include "vita_recomp/screen.hpp"
 #include "vita_recomp/media_install.hpp"
 #include "vita_recomp/owned_image.hpp"
+#include "vita_recomp/kernel_abi.hpp"
 #include <memory>
 #include <psp2/ctrl.h>
 #include <psp2/display.h>
@@ -66,10 +67,18 @@ int main() {
             try {
                 auto memory=std::make_unique<GuestMemory>(32*1024*1024);
                 const auto layout=load_verified_owned_image(std::string(destination)+"/yae3_xenon.xex",*memory);
-                auto stack=allocate_guest_stack(*memory,0x70000000,layout.stack_size);
+                KernelAbi kernel(*memory);
+                auto thread=kernel.bootstrap(layout);
+                auto imports=read_xex_imports(layout,*memory);
+                unsigned supported=0,variables=0;
+                for(const auto& i:imports) {
+                    if(!i.thunk_address)++variables;
+                    else if(i.library=="xboxkrnl.exe"&&KernelAbi::supports(i.ordinal))++supported;
+                }
                 if(log) {
                     std::fprintf(log,"IMAGE %08x size=%u entry=%08x stack=%08x imports=%u tls=%u\n",
-                                 layout.image.base,layout.image.size,layout.image.entry,stack.sp,layout.import_records,layout.tls_slots);
+                                 layout.image.base,layout.image.size,layout.image.entry,thread.stack.sp,layout.import_records,layout.tls_slots);
+                    std::fprintf(log,"BOOTSTRAP pcr=%08x kthread=%08x tls=%08x dynamic=%08x supported=%u variables=%u\n",thread.pcr,thread.kthread,thread.tls,thread.dynamic_tls,supported,variables);
                     std::fflush(log);
                 }
                 screen.message("EXECUTABLE IMAGE MAPPED",

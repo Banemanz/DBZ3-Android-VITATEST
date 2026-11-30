@@ -531,7 +531,10 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
             };
             auto reg=[&](uint32_t index){uint32_t value=0;if(!gpu.read_register(index,value))throw std::logic_error("GPU register not valid");return value;};
             constexpr uint32_t mmio=GpuRing::mmio_base;
-            t.fault("unknown GPU register read fails rather than invents reset values",FaultCode::mmio,[&]{(void)gm->mm_load<uint32_t>(mmio+4*0x2000);});
+            uint32_t missing_reset=0;
+            t.expect("CPU reads reset register bank without marking draw state initialized",
+                gm->mm_load<uint32_t>(mmio+4*0x2000)==0&&!gpu.read_register(0x2000,missing_reset));
+            t.fault("outside GPU register aperture rejected",FaultCode::mmio,[&]{(void)gm->mm_load<uint32_t>(mmio+0x10000);});
             put(0,{type0(0x2000,2),0x11223344,0xbbccddaa,0x40000000u|(0x151u<<11)|0x150u,0x1234,0x5678,0x80000000u,type3(0x10,1),0});
             gm->mm_store<uint32_t>(mmio+4*GpuRing::reg_write,9);
             t.expect("MMIO submission consumes type 0/1/2 and NOP packets",gpu.read_pointer()==9&&reg(0x2000)==0x11223344&&reg(0x2001)==0xbbccddaa&&reg(0x150)==0x1234&&reg(0x151)==0x5678);

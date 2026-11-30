@@ -1369,6 +1369,139 @@ int main(int argc,char** argv){
         }
     }
     {
+        // M31: table-driven CP conformance. Independent register-bank
+        // oracle, no game command lists, no title-dependent patches.
+        auto mem=std::make_unique<GuestMemory>(256*1024);
+        PhysicalArena physical(*mem);GpuRing ring(*mem,physical);
+        uint32_t v=physical.allocate(0x10000,4,0,0xffffffff,4096),p=physical.physical_address(v);
+        ring.initialize(p,5);ring.enable_writeback(p+0x1000,2);
+        uint32_t at=0;
+        auto emit=[&](std::initializer_list<uint32_t> words){
+            for(auto word:words){mem->store<uint32_t>(v+4*at,word);at=(at+1)%64;}
+            ring.submit(at);
+        };
+        auto r=[&](uint32_t reg){
+            uint64_t data=0;
+            if(!ring.mmio_read(GpuRing::mmio_base+4*reg,4,data))throw std::runtime_error("CP read");
+            return uint32_t(data);
+        };
+        auto drain=[&]{return ring.pump().state==GpuRing::State::idle&&ring.read_pointer()==at&&mem->load<uint32_t>(v+0x1000)==at;};
+        // Display-controller startup shape from the failure, but finish the
+        // truncated log with an independently authored lock operation.
+        emit({0xc0022100,0x1841,0xfffff8ff,0,
+              0x00001930,0,0x00001844,0x1fcc0000,
+              0x00001838,1});
+        check(drain()&&r(0x1841)==0&&r(0x1930)==0&&r(0x1844)==0x1fcc0000&&r(0x1838)==1,
+              "M31 display-control sequence retires on reset register bank");
+        uint32_t uninitialized=0;
+        check(!ring.read_register(0x1842,uninitialized)&&r(0x1842)==0,
+              "M31 CP register reset is distinct from explicit renderer state");
+        ring.initialize(p,5);ring.enable_writeback(p+0x1000,2);at=0;
+        // Sweep every ordinary 13-bit REG_RMW destination and every
+        // immediate/register source combination; side-effect registers
+        // and dynamic status are covered separately by focused tests.
+        constexpr uint32_t maskreg=0x17fe,orreg=0x17ff;
+        constexpr uint32_t and_mask=0xa55a3cc3,or_mask=0x12004801;
+        emit({maskreg,and_mask,orreg,or_mask});bool rmw_ok=drain();uint32_t cases=0;
+        for(uint32_t reg=0;reg<0x2000;++reg){
+            if((reg>=0x1c0&&reg<=0x1c7)||reg==0x1dc||reg==0x1dd||
+               (reg>=0x578&&reg<=0x57f)||reg==0xa31||reg==0x44b||
+               reg==0xf00||reg==0xf01||reg==0x194c||reg==0x1951||reg==0x1961||
+               reg==maskreg||reg==orreg)continue;
+            // Reset-only RMW must succeed before a type-0 write.
+            emit({0xc0022100,reg,0xffffffff,0x31415926});
+            rmw_ok &= drain()&&r(reg)==0x31415926;++cases;
+            for(uint32_t flags=0;flags<4;++flags){
+                uint32_t initial=0xcafebabeu^(reg*0x10203u+flags*0x10001u);
+                // Single-register type-0 header 0x8000 is nonzero even
+                // for register index 0, unlike literal zero padding.
+                emit({0x8000u|reg,initial,
+                      0xc0022100,reg|(flags<<30),flags&2?maskreg:and_mask,flags&1?orreg:or_mask});
+                rmw_ok &= drain()&&r(reg)==((initial&and_mask)|or_mask);++cases;
+            }
+        }
+        std::cout<<"M31 register-bank differential cases="<<cases<<"\n";
+        check(rmw_ok&&cases>40000,"M31 exhaustive reset and four-source RMW differential matrix");
+        // Zero-filled command padding in all positions, including wrap.
+        ring.initialize(p,5);ring.enable_writeback(p+0x1000,2);at=0;
+        for(unsigned i=0;i<62;++i){emit({0});rmw_ok&=drain();}
+        emit({0,0,0x00001844,0x12345000,0,0x80000000});
+        check(rmw_ok&&drain()&&r(0x1844)==0x12345000,"M31 zero header padding never swallows next packet across wrap");
+        // Compare all eight predicate functions against an independent
+        // boolean oracle, multiple values, four endian encodings.
+        bool comparisons=true;uint32_t compare_cases=0;
+        constexpr uint32_t testword=0x12345678;
+        constexpr uint32_t bigendian[]={0x78563412,0x56781234,0x12345678,0x34127856};
+        for(unsigned endian=0;endian<4;++endian){
+            auto address=(p+0x2000)|endian;
+            emit({0xc0013d00,address,testword});
+            comparisons &= drain()&&mem->load<uint32_t>(v+0x2000)==bigendian[endian];
+            for(uint32_t ref:{0x12345677u,0x12345678u,0x12345679u}){
+                const bool expected[]={false,testword<ref,testword<=ref,testword==ref,testword!=ref,testword>=ref,testword>ref,true};
+                for(unsigned cmp=0;cmp<8;++cmp){
+                    emit({0x00001850,0,
+                          0xc0054500,0x10u|cmp,address,ref,0xffffffff,0x1850,0xabcdef});
+                    comparisons &= drain()&&r(0x1850)==(expected[cmp]?0xabcdefu:0u);++compare_cases;
+                }
+            }
+            // WAIT reads the identical endian-decoded value.
+            emit({0xc0043c00,0x13,address,testword,0xffffffff,0});
+            comparisons &= drain();
+        }
+        std::cout<<"M31 compare/endianness cases="<<compare_cases<<"\n";
+        check(comparisons&&compare_cases==96,"M31 conditional write and WAIT all memory endian modes and comparisons");
+        // Fresh register-backed operand reads in REG_TO_MEM / COND_WRITE.
+        emit({0xc0013e00,0x1860,(p+0x2100)|2,
+              0xc0054500,3,0x1861,0,0xffffffff,0x1862,123,
+              0xc0043c00,3,0x1863,0,0xffffffff,0});
+        check(drain()&&mem->load<uint32_t>(v+0x2100)==0&&r(0x1862)==123,
+              "M31 all register-reading packet families handle reset operands");
+        struct Sink final:GpuRing::DrawSink{
+            bool done=false;
+            bool draw(const GpuRing&,const GpuRing::DrawPacket&)override{return false;}
+            bool complete()const noexcept override{return done;}
+        } sink;
+        ring.set_draw_sink(&sink);
+        bool barriers=true;
+        for(uint32_t event:{2u,3u,4u,20u,27u}){
+            sink.done=false;uint32_t start=at;
+            mem->store<uint32_t>(v+0x2200,0);
+            emit({0xc0025800,event,(p+0x2200)|2,0xaabb0000|event});
+            barriers &= ring.pump().state==GpuRing::State::blocked&&ring.read_pointer()==start&&mem->load<uint32_t>(v+0x2200)==0;
+            sink.done=true;
+            barriers &= drain()&&r(0x21f9)==event&&mem->load<uint32_t>(v+0x2200)==(0xaabb0000|event);
+        }
+        check(barriers,"M31 all documented shader/cache/fetch timestamp events retire in order");
+        sink.done=false;uint32_t start=at;
+        emit({0xc0013d00,(p+0x2204)|2,0x87654321,0xc0002600,0x12345678});
+        check(ring.pump().state==GpuRing::State::blocked&&ring.read_pointer()==start&&mem->load<uint32_t>(v+0x2204)==0,
+              "M31 memory fence cannot publish ahead of pending renderer work");
+        sink.done=true;
+        check(drain()&&mem->load<uint32_t>(v+0x2204)==0x87654321,
+              "M31 WAIT_FOR_IDLE accepts opaque control word and retires");
+        // Fake monotonic clock, no guest interrupt callback. A real
+        // producer-independent hardware wait must release at the blank.
+        uint64_t microseconds=100000;
+        ring.set_display_clock([&]{return microseconds;});
+        emit({0xc0043c00,3,0x1951,1,1,0,
+              0xc0025800,0x80000004,(p+0x2208)|2,0});
+        start=ring.read_pointer();
+        check(ring.pump().state==GpuRing::State::blocked&&ring.read_pointer()==start&&r(0x1951)==0,
+              "M31 display wait genuinely blocks before monotonic vblank");
+        microseconds+=16667;
+        check(drain()&&r(0x1951)==1&&mem->load<uint32_t>(v+0x2208)==1,
+              "M31 independent 60Hz clock releases display WAIT without guest IRQ");
+        // ISR assertion does not introduce duplicate clock increments.
+        ring.set_vblank(true);ring.set_vblank(false);
+        microseconds+=16667*3+2000;
+        emit({0xc0025800,0x80000014,(p+0x2208)|2,0});
+        check(drain()&&r(0x1951)==0&&mem->load<uint32_t>(v+0x2208)==4,
+              "M31 vblank counter advances with elapsed time, not scheduler activity");
+        start=at;emit({0xc0022100,0x1c5,0,1});
+        check(ring.pump().state==GpuRing::State::unsupported&&ring.read_pointer()==start,
+              "M31 RMW cannot mutate ring transport pointer");
+    }
+    {
         using namespace render;
         auto mem=std::make_unique<GuestMemory>(256*1024);
         PhysicalArena physical(*mem);GpuRing ring(*mem,physical);

@@ -102,6 +102,10 @@ void run_local_aot(const std::string& root,const std::string& destination,render
     auto thread=kernel.bootstrap(layout);
     kernel.load_module(layout,"yae3_xenon.xex");
     kernel.attach(*exec);kernel.gpu().set_draw_sink(&bridge);
+    kernel.gpu().set_display_clock([]{
+        using namespace std::chrono;
+        return uint64_t(duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
+    });
     install_runtime_exports(*exec,kernel);
     kernel.objects().mount_read_only("game:",destination,installed_media_paths(destination));
     kernel.objects().mount_save("save:",root+"/save");

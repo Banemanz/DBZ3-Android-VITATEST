@@ -7,6 +7,7 @@ CXX="${CXX:-g++}"
 FLAGS=(-pthread -Wall -Wextra -Wpedantic -Werror -I vita/include -I vita/tests)
 EXTRA_SOURCES=()
 if [[ -n "${VITA_REXSDK:-}" ]]; then
+    python3 tools/vita/audit-pm4.py "$VITA_REXSDK"
     python3 tools/vita/prepare_sdk_headers.py "$VITA_REXSDK" "$OUT/sdk-headers"
     test -f "$VITA_REXSDK/thirdparty/simde/simde/x86/sse2.h"
     python3 tools/vita/prepare_test_pch.py "$VITA_REXSDK" "$OUT/fixture_pch.h"

@@ -1603,3 +1603,43 @@ Final ARMv7 hard-float build out/vita/m30-release: 45 local AOT objects,
 VitaRecomp-M30-Local-AOT.vpk, 5421231 bytes, SHA256
 b60aad803ec7d0f527076da7c2554e931927474db02ec597eff79b7903acc5fd.
 Install over VRTP00001 and preserve the existing verified media.
+
+## M31 — display RMW / predictive PM4 conformance
+
+M30 runtime advances to unsupported `c0022100 00001841 fffff8ff
+00000000`, followed by display register writes 0x1930 / 0x1844 /
+0x1838. ReXGlue's CP has a zero-initialized register bank, whereas Vita
+previously required a written bitmap before any read. M31 splits the
+CP/MMIO reset reads from strict renderer reads, fixes zero PM4 header
+padding, broadens ordered timestamp completion events, and synchronizes
+memory fence publication. AOT virtual display clock advances at 60 Hz
+independently of callback delivery; blocked scheduler pump is re-polled
+on a bounded deadline. No game data, title patches or ISO gate changes.
+
+`tools/vita/audit-pm4.py ../rex-sdk` checks the dispatcher against pinned
+ReXGlue xenos.h and command_processor.cpp. 30/33 reference opcode handlers
+present; remaining VIZ_QUERY, EVENT_WRITE_EXT and EVENT_WRITE_ZPD require
+real raster feedback. Do not confuse handler coverage with every
+operand/format or shader being implemented. Query results still fail
+closed, graphics remains programmable CPU fallback plus GXM scanout.
+
+The independent M31 host fixtures cover 40,825 RMW cases across all
+ordinary 13-bit destination registers/four source modes, 96
+conditional/endian combinations, the display-control packet prefix,
+zero padding, reset reads, timestamp events, memory fences and injected
+display clock progression while guest IRQ is absent. The final build
+includes the already supplied local AOT objects; no disc assets in VPK
+or repository. See vita/README.md M31 for details and references.
+
+Final Linux tests: 293/293 runtime, 387/387 loader and graphics,
+11 tooling, 124584 rounding cases, native backing shim, dispatcher
+inventory. `out/vita/m31-final-host.log` is the complete host result.
+Synthetic 544p scanout screenshot `../VitaRecomp-M31-Reference.png`
+is not gameplay. No original game disc or Vita3K present in the host
+test environment, so emulator boot remains to be verified by the owner.
+Final ARMv7 hard-float AOT VPK (45 owner-local objects, 17 explicit
+fail-closed imports): `../VitaRecomp-M31-Local-AOT.vpk`, 5411507 bytes,
+SHA256 82853fc1d972f2e128d19f54c4c474aa0880c7ea87166da2df0fc80fdbc97cb2.
+Build log `out/vita/m31-final-release.log`. Verified archive and linked
+PPCFuncMappings, CP reset and new clock symbols. Install over the
+existing VRTP00001 with the verified ISO extraction preserved.

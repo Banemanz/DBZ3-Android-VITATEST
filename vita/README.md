@@ -1303,3 +1303,69 @@ The final nested-ring test verifies parent cursor 34/67 through the
 scratch/coherency/vblank sequence and exactly once retirement to 67.
 Final ARMv7 hard-float AOT link (45 owner-local objects, 17 explicit
 fail-closed imports) and VPK archive validated. Media gate unchanged.
+
+## M31 — command-processor register bank and conformance sweep
+
+M30's emulator log now reaches the display controller command
+`c0022100 00001841 fffff8ff 00000000` (PM4 REG_RMW on
+D1GRPH_CONTROL), then shows writes to DC_LUTA_CONTROL (0x1930),
+D1GRPH_PRIMARY_SURFACE_ADDRESS (0x1844), and D1MODE_MASTER_UPDATE_LOCK
+(0x1838). The RMW rejected an unwritten register, although the pinned
+ReXGlue RegisterFile constructor initializes the bank to zero. This was
+a general CP reset contract problem, not a missing unique title shader.
+
+* Separate CPU/MMIO and CP register reads from renderer state validation.
+  Unwritten in-range shadow registers read as reset zero for RMW,
+  register-backed conditional writes, WAIT_REG_MEM and REG_TO_MEM.
+  Renderer reads still require explicit state, so absent fetch/target
+  descriptors cannot silently become valid. Invalid aperture and protected
+  ring transport destinations remain rejected.
+* Treat a literal zero packet header as one padding dword as upstream
+  ExecutePacket does, not as a type-0 packet with a payload. Correct across
+  ring wrap and nested buffers. Retain the full bounded ME_INIT payload;
+  WAIT_FOR_IDLE accepts its opaque one-word control operand.
+* SHD timestamp events now accept documented VS/PS, cache flush,
+  cache flush-and-invalidate and VS fetch completion, ordered behind
+  the backend. REG_TO_MEM, MEM_WRITE and memory COND_WRITE cannot publish
+  a fence ahead of prior accepted work. Do not fake query data.
+* AOT installs an independent monotonic virtual display clock. The
+  60 Hz counter and short blank window advance even if the guest IRQ
+  worker is delayed or absent, with existing serialized IRQ assertion
+  retained. Counter updates are elapsed-time based rather than counting
+  guest callback invocations. The 1.5 ms blank window is a compatibility
+  approximation, not a hardware scanline cycle model. Blocked transport
+  gets a bounded 1 ms re-poll deadline even if guest threads all wait.
+* Add an upstream dispatcher inventory tool:
+  `python3 tools/vita/audit-pm4.py /path/to/rex-sdk`. It parses the
+  pinned upstream Xenos enum and reference implementation, then compares
+  the Vita dispatcher. It explicitly tracks gaps and fails if the gap
+  list drifts. Currently 30/33 upstream-dispatched opcodes have a local
+  handler; 14 enum-only opcodes lack an upstream handler as well. This
+  is handler coverage only, not support for every operand/state variant.
+  Remaining reference handlers: VIZ_QUERY, EVENT_WRITE_EXT and
+  EVENT_WRITE_ZPD, which require visibility, extent and sample-count
+  feedback from an actual renderer. No fabricated result/forced skip.
+* Host regression includes the observed display-control shape (the
+  truncated final register write's payload is independently constructed),
+  40,825 independent RMW reset/source-mode cases across ordinary 13-bit
+  register destinations; 96 comparison/endian combinations; fresh
+  register read variants, zero padding, ordered memory and timestamp
+  fences, clock-controlled WAIT without a guest IRQ and counter
+  progression. Special state such as scratch, coherency and ring control
+  has dedicated prior tests rather than random invalid side effects.
+
+Public source references: ReXGlue v0.10.0
+f5337cdc947ff6d4c4196737e2c807a48f2a1fc2, RegisterFile constructor,
+ReadRegisterValue, ExecutePacket, ExecutePacketType3_REG_RMW,
+ExecutePacketType3_EVENT_WRITE_SHD, ExecutePacketType3_WAIT_FOR_IDLE,
+graphics register_table.inc and xenos.h Event/Type3Opcode.
+Xenia's command processor is the parallel upstream reference; Mesa
+Freedreno's adreno_pm4.xml helps corroborate related PM4 packet layouts,
+but is not an Xbox 360 register map (different chips/semantics).
+The Vita target remains 960x544; original media verification unchanged.
+
+M31 final host validation: runtime 293/293, loader/graphics 387/387,
+11 tooling checks, 124,584 ARM math cases, native backing shim, and
+automated opcode inventory passed. Synthetic PM4 → EDRAM → 544p
+resolve/scanout image matches the guest reference across ring wraps.
+This does not constitute a real Vita3K game boot.

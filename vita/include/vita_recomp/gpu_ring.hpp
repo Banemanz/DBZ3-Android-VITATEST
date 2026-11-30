@@ -59,7 +59,10 @@ public:
                                          uint32_t format,uint32_t colorspace,uint32_t w,uint32_t h)const;
     bool has_sink()const noexcept{return sink_!=nullptr;}
     uint64_t presented_frames()const noexcept{return presented_frames_;}
-    void set_vblank(bool active)noexcept{if(active&&!vblank_)++vblank_counter_;vblank_=active;}
+    // Optional monotonic microsecond clock for asynchronous hardware
+    // display timing. A deterministic clock can be injected by host tests.
+    void set_display_clock(std::function<uint64_t()> clock);
+    void set_vblank(bool active)noexcept{if(active&&!vblank_&&!display_clock_)++vblank_counter_;vblank_=active;}
     struct WaitStatus {uint32_t header=0,address=0,value=0,reference=0,mask=0,info=0; State state=State::idle;};
     WaitStatus wait_status()const noexcept{return wait_status_;}
     void shutdown();
@@ -93,6 +96,10 @@ private:
     bool installed_=false,vblank_=false,draw_failed_=false;
     uint64_t presented_frames_=0;
     uint32_t vblank_counter_=0;
+    bool timed_vblank_=false;
+    uint64_t display_epoch_=0;
+    std::function<uint64_t()> display_clock_;
+    void refresh_display_clock();
     WaitStatus wait_status_{};
     Scaler scaler_{};
     // Xenos CP bin predicate state. It spans nested indirect buffers.
@@ -102,6 +109,9 @@ private:
     uint32_t word(uint32_t offset)const;
     void advance(uint32_t words);
     void store_register(uint32_t index,uint32_t value);
+    // CP/MMIO see the zero-initialized register file. Renderer reads still
+    // distinguish explicitly defined state from reset-only values.
+    bool read_cp_register(uint32_t index,uint32_t& value)const;
     // Validate all side effects in a register packet before publishing any.
     template<typename Index,typename Value> State register_writes(uint32_t count,Index index,Value value);
     State cohere();

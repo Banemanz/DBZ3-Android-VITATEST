@@ -531,7 +531,10 @@ GuestScheduler::Deadline KernelAbi::pump_services(){
         auto progress=gpu_.pump();
         if(progress.state==GpuRing::State::unsupported)
             throw std::runtime_error("unsupported GPU packet "+gpu_.pending_packet());
-        if(progress.state==GpuRing::State::budget){
+        if(progress.state==GpuRing::State::budget||progress.state==GpuRing::State::blocked){
+            // A blocked hardware condition may change independently of
+            // the guest threads. Re-poll on a bounded host deadline even
+            // when every guest thread is waiting and IRQs are masked.
             auto next=now+std::chrono::milliseconds(1);
             if(!earliest||next<*earliest)earliest=next;
         }

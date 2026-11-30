@@ -44,6 +44,10 @@ struct TargetSpec {
     }
 };
 constexpr size_t max_targets=4;
+enum class ColorSlot:uint8_t {vacant,reusable,pinned};
+// Select a writable color slot. Restoring previous pixels excludes the
+// current source; pinned destinations require new storage (copy-on-write).
+unsigned choose_color_slot(const std::array<ColorSlot,3>& slots,unsigned current,bool restore);
 uint32_t target_tiles(const TargetSpec&);
 bool targets_overlap(const TargetSpec&,const TargetSpec&);
 void validate_target(const TargetSpec&);
@@ -53,6 +57,12 @@ public:
     virtual ~TargetRenderer()=default;
     virtual void submit(const TargetSpec&,const Frame&,bool preserve)=0;
     virtual Texture snapshot(const TargetSpec&)=0;
+    // Optional backend association with the immutable captured CPU image.
+    // Guest-visible bytes remain authoritative; backends may discard the
+    // association and fall back to uploading the CPU image at any time.
+    virtual std::shared_ptr<const Texture> capture(const TargetSpec& spec){
+        return std::make_shared<const Texture>(snapshot(spec));
+    }
 };
 struct ReferenceSurface {
     Texture color;
@@ -82,11 +92,15 @@ public:
     void draw(const Frame&);
     void submit(const TargetSpec&,const Frame&,bool preserve) override;
     Texture snapshot(const TargetSpec&) override;
+    std::shared_ptr<const Texture> capture(const TargetSpec&) override;
     void present_target(const TargetSpec&);
+    size_t native_resolve_samples() const noexcept;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
-void show_gxm_scene(void* restore_framebuffer);
+struct GxmSceneStats {size_t frames,submits,resolves,resolve_hits,native_samples;};
+GxmSceneStats show_gxm_scene(GxmBackend&);
+GxmSceneStats show_gxm_scene(void* restore_framebuffer);
 #endif
 }

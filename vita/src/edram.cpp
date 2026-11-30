@@ -137,15 +137,23 @@ bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
     // Validate the entire writable backing before retiring or modifying it.
     auto out=r.physical_write(base,span);
     synchronize();
-    Texture image;
-    try{image=backend_.snapshot(spec);}
+    const bool rb_swap=(info&(1u<<24))!=0;
+    const bool identity=!rb_swap&&!rect.x0&&!rect.y0&&rect.x1==spec.width&&rect.y1==spec.height&&
+                        pitch==spec.width&&h==spec.height;
+    std::shared_ptr<const Texture> captured;
+    Texture fallback;
+    try{
+        if(identity)captured=backend_.capture(spec);
+        else fallback=backend_.snapshot(spec);
+    }
     catch(const std::exception& e){throw std::runtime_error(std::string("target readback: ")+e.what());}
+    if(identity&&!captured)throw std::logic_error("missing captured image");
+    const auto& image=identity?*captured:fallback;
     if(image.width!=spec.width||image.height!=spec.height||image.rgba.size()!=size_t(spec.width)*spec.height)
         throw std::runtime_error("invalid resolved target snapshot");
     // 8-pixel resolve alignment guarantees four-pixel contiguous segments.
     // One tiled-address calculation per 16 bytes; common 8-in-32 mode
     // becomes four word byte swaps, with no per-byte scattered stores.
-    const bool rb_swap=(info&(1u<<24))!=0;
     for(uint32_t y=rect.y0;y<rect.y1;++y)for(uint32_t x=rect.x0;x<rect.x1;x+=4){
         uint32_t at=xenos_tiled_offset(x,y,pitch,4);
         if(at>span-16)throw std::logic_error("resolve tile extent invariant");
@@ -173,6 +181,7 @@ bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
         }
 #endif
     }
+    if(identity)pending_.remember_resolve(dest,out,span,std::move(captured));
     ++resolves_;
     if(flags){
         try{backend_.submit(spec,clear_frame(clear),false);}

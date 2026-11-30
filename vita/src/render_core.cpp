@@ -20,6 +20,16 @@ void quad(Frame& f,float x,float y,float w,float h,float z,uint32_t c,Material m
     f.draws.push_back({first,6,m,b,depth});
 }
 }
+unsigned choose_color_slot(const std::array<ColorSlot,3>& slots,unsigned current,bool restore){
+    if(current>=slots.size()||slots[current]==ColorSlot::vacant)
+        throw std::invalid_argument("current color slot");
+    if(!restore&&slots[current]==ColorSlot::reusable)return current;
+    for(auto state:{ColorSlot::reusable,ColorSlot::vacant})
+        for(unsigned i=0;i<slots.size();++i)
+            if((!restore||i!=current)&&slots[i]==state)return i;
+    // Copy-on-write while retaining all previously captured backing.
+    return (current+1)%slots.size();
+}
 uint32_t target_tiles(const TargetSpec& t){
     if(!t.width||!t.height||t.width>1024||t.height>1024||t.pitch<t.width||t.pitch>1024)
         throw std::invalid_argument("invalid target dimensions");

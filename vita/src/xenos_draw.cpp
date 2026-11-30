@@ -61,20 +61,41 @@ std::shared_ptr<const Texture> XenosDrawBridge::cached_texture(const GpuRing& r,
     auto bytes=r.physical_read(desc.physical,extent);
     for(auto it=textures_.begin();it!=textures_.end();++it){
         if(same_texture(it->desc,desc)&&it->bytes.size()==extent&&!std::memcmp(bytes,it->bytes.data(),extent)){
+            if(it->resolved)++resolve_hits_;
             auto hit=std::move(*it);textures_.erase(it);textures_.push_back(std::move(hit));
             return textures_.back().texture;
         }
     }
     auto tex=std::make_shared<const Texture>(read_texture(r,desc));++decodes_;
+    cache_texture(desc,bytes,extent,tex,false);
+    return tex;
+}
+void XenosDrawBridge::cache_texture(const TextureFetch& desc,const uint8_t* bytes,uint32_t extent,
+                                  std::shared_ptr<const Texture> tex,bool resolved){
     size_t add=extent+texture_storage(*tex);
     constexpr size_t cache_budget=12*1024*1024;
     if(add>cache_budget)throw std::invalid_argument("texture cache budget");
+    // Superseded resolve captures should stop pinning native surfaces.
+    // Preserve the ordinary multi-version CPU texture cache for workloads
+    // that alternate unchanged images at the same address. Any already
+    // recorded draw still owns its immutable snapshot.
+    for(auto it=textures_.begin();it!=textures_.end();){
+        if(same_texture(it->desc,desc)&&(resolved||it->resolved)){
+            texture_bytes_-=it->bytes.size()+texture_storage(*it->texture);it=textures_.erase(it);
+        }else ++it;
+    }
     while(!textures_.empty()&&(texture_bytes_+add>cache_budget||textures_.size()>=16)){
         texture_bytes_-=textures_.front().bytes.size()+texture_storage(*textures_.front().texture);
         textures_.erase(textures_.begin());
     }
-    textures_.push_back({desc,std::vector<uint8_t>(bytes,bytes+extent),tex});texture_bytes_+=add;
-    return tex;
+    textures_.push_back({desc,std::vector<uint8_t>(bytes,bytes+extent),std::move(tex),resolved});texture_bytes_+=add;
+}
+void XenosDrawBridge::remember_resolve(const TextureFetch& desc,const uint8_t* bytes,uint32_t extent,
+                                     std::shared_ptr<const Texture> tex){
+    if(!tex||!bytes||desc.format!=TextureFormat::rgba8||!desc.tiled||desc.swizzle!=0x688||
+       tex->width!=desc.width||tex->height!=desc.height||texture_extent(desc)!=extent)
+        throw std::logic_error("invalid resolve cache registration");
+    cache_texture(desc,bytes,extent,std::move(tex),true);
 }
 const std::optional<NativeShaderPlan>& XenosDrawBridge::cached_plan(const GpuRing::Shader& vs,const GpuRing::Shader& ps){
     auto same=[](const auto& a,const auto& b){return a==b||(a&&b&&*a==*b);};
@@ -380,6 +401,16 @@ Texture EdramFixture::frame(float phase){render(phase);return backend_.snapshot(
 Texture EdramFixture::resolved_texture()const{
     TextureFetch f{};f.physical=base_+0x8000;f.width=128;f.height=96;f.pitch=128;f.endian=2;
     f.swizzle=0x688;f.tiled=true;return read_texture(ring_,f);
+}
+Texture EdramFixture::resample_resolve(bool overwrite){
+    // Current registers are those of the final composition draw. Write via
+    // a guest alias to prove that the exact byte check rejects stale images.
+    if(overwrite){
+        memory_.store<uint32_t>(0xc0000000u+base_+0x8000+xenos_tiled_offset(0,0,128,4),0xffc0ffeeu);
+    }
+    packet(commands_,0x36,{(4u<<16)|6u|(2u<<6)});
+    packet(commands_,0x26,{0});
+    execute();return backend_.snapshot(big_target);
 }
 uint32_t EdramFixture::fence_value()const{return memory_.load<uint32_t>(virt_+0x1010);}
 void EdramFixture::partial_commands(uint32_t dest){

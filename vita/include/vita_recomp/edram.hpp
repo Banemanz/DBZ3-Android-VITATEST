@@ -25,6 +25,7 @@ public:
     size_t target_count()const noexcept{return targets_.size();}
     size_t shader_translations()const noexcept{return pending_.shader_translations();}
     size_t texture_decodes()const noexcept{return pending_.texture_decodes();}
+    size_t resolved_texture_hits()const noexcept{return pending_.resolved_texture_hits();}
 private:
     struct Entry {TargetSpec spec;bool initialized=false;};
     TargetRenderer& backend_;
@@ -44,6 +45,7 @@ public:
     void render(float phase);
     Texture frame(float phase);
     Texture resolved_texture()const;
+    Texture resample_resolve(bool overwrite);
     uint32_t fence_value()const;
     Texture partial_resolve();
     bool reject_overlapping_resolve();

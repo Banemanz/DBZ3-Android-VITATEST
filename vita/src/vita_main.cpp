@@ -156,15 +156,12 @@ int main() {
 #ifdef VITA_RECOMP_GXM
         if(pressed&SCE_CTRL_TRIANGLE){
             try{
-                if(graphics){
-                    render::Pm4Fixture fixture;
-                    for(unsigned frame=0;;++frame){
-                        SceCtrlData p{};sceCtrlPeekBufferPositive(0,&p,1);
-                        if(p.buttons&(SCE_CTRL_CIRCLE|SCE_CTRL_START))break;
-                        graphics->draw(fixture.frame(frame*.035f));fixture.retire();
-                    }
-                }else render::show_gxm_scene(address);
-                if(log){std::fprintf(log,"GXM SCENE RETURNED\n");std::fflush(log);}
+                const auto stats=graphics?render::show_gxm_scene(*graphics):render::show_gxm_scene(address);
+                if(log){
+                    std::fprintf(log,"GXM EDRAM frames=%zu submits=%zu resolves=%zu cache_hits=%zu native_samples=%zu\n",
+                        stats.frames,stats.submits,stats.resolves,stats.resolve_hits,stats.native_samples);
+                    std::fprintf(log,"GXM SCENE RETURNED\n");std::fflush(log);
+                }
                 refresh();
             }catch(const std::exception& e){
                 if(log){std::fprintf(log,"GXM FAILED %s\n",e.what());std::fflush(log);}

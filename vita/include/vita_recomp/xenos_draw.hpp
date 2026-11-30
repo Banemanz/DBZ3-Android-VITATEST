@@ -13,8 +13,11 @@ public:
     bool complete()const noexcept override{return !in_flight_&&frame_.draws.empty();}
     size_t shader_translations()const noexcept{return translations_;}
     size_t texture_decodes()const noexcept{return decodes_;}
+    size_t resolved_texture_hits()const noexcept{return resolve_hits_;}
+    // Register exact guest bytes after an identity full-surface resolve.
+    void remember_resolve(const TextureFetch&,const uint8_t*,uint32_t,std::shared_ptr<const Texture>);
 private:
-    struct TextureCache {TextureFetch desc;std::vector<uint8_t> bytes;std::shared_ptr<const Texture> texture;};
+    struct TextureCache {TextureFetch desc;std::vector<uint8_t> bytes;std::shared_ptr<const Texture> texture;bool resolved=false;};
     Frame frame_;
     bool recording_=false,in_flight_=false;
     uint32_t width_=width,height_=height;
@@ -22,7 +25,8 @@ private:
     std::vector<PlanCache> plans_;
     const std::optional<NativeShaderPlan>& cached_plan(const GpuRing::Shader&,const GpuRing::Shader&);
     std::vector<TextureCache> textures_;
-    size_t texture_bytes_=0,frame_bytes_=0,translations_=0,decodes_=0;
+    size_t texture_bytes_=0,frame_bytes_=0,translations_=0,decodes_=0,resolve_hits_=0;
+    void cache_texture(const TextureFetch&,const uint8_t*,uint32_t,std::shared_ptr<const Texture>,bool resolved);
     std::shared_ptr<const Texture> cached_texture(const GpuRing&,const TextureFetch&);
 };
 // Original command stream and shader microcode fixture. No title data.

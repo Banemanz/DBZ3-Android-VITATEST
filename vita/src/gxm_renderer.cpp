@@ -77,28 +77,33 @@ struct NativeTarget {
     TargetSpec spec;
     uint32_t pitch=0;
     SceGxmRenderTarget* rt=nullptr;
-    std::array<std::unique_ptr<Block>,2> storage;
-    std::array<SceGxmColorSurface,2> color{};
-    std::array<SceGxmTexture,2> image{};
+    std::array<std::shared_ptr<Block>,3> storage;
+    std::array<SceGxmColorSurface,3> color{};
+    std::array<SceGxmTexture,3> image{};
     std::unique_ptr<Block> d,s;
     SceGxmDepthStencilSurface depth{};
     unsigned current=0;
     bool valid=false;
     explicit NativeTarget(TargetSpec t):spec(t){}
     ~NativeTarget(){if(rt)sceGxmDestroyRenderTarget(rt);}
+    void allocate_color(unsigned i){
+        // Construct the new descriptor before dropping the prior storage;
+        // exported immutable images may still own that backing.
+        auto block=std::make_shared<Block>(pitch*spec.height*4,SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::data,SCE_GXM_MEMORY_ATTRIB_RW);
+        SceGxmColorSurface output{};SceGxmTexture texture{};
+        check(sceGxmColorSurfaceInit(&output,SCE_GXM_COLOR_FORMAT_A8B8G8R8,SCE_GXM_COLOR_SURFACE_LINEAR,
+            SCE_GXM_COLOR_SURFACE_SCALE_NONE,SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT,spec.width,spec.height,pitch,block->data),"offscreen color");
+        check(sceGxmTextureInitLinear(&texture,block->data,SCE_GXM_TEXTURE_FORMAT_A8B8G8R8,spec.width,spec.height,0),"offscreen texture");
+        check(sceGxmTextureSetMinFilter(&texture,SCE_GXM_TEXTURE_FILTER_POINT),"offscreen min");
+        check(sceGxmTextureSetMagFilter(&texture,SCE_GXM_TEXTURE_FILTER_POINT),"offscreen mag");
+        check(sceGxmTextureSetUAddrMode(&texture,SCE_GXM_TEXTURE_ADDR_CLAMP),"offscreen U");
+        check(sceGxmTextureSetVAddrMode(&texture,SCE_GXM_TEXTURE_ADDR_CLAMP),"offscreen V");
+        storage[i]=std::move(block);color[i]=output;image[i]=texture;
+    }
     void init(){
         validate_target(spec);
         pitch=texture_pitch(spec.width);
-        for(unsigned i=0;i<2;++i){
-            storage[i]=std::make_unique<Block>(pitch*spec.height*4,SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::data,SCE_GXM_MEMORY_ATTRIB_RW);
-            check(sceGxmColorSurfaceInit(&color[i],SCE_GXM_COLOR_FORMAT_A8B8G8R8,SCE_GXM_COLOR_SURFACE_LINEAR,
-                SCE_GXM_COLOR_SURFACE_SCALE_NONE,SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT,spec.width,spec.height,pitch,storage[i]->data),"offscreen color");
-            check(sceGxmTextureInitLinear(&image[i],storage[i]->data,SCE_GXM_TEXTURE_FORMAT_A8B8G8R8,spec.width,spec.height,0),"offscreen texture");
-            check(sceGxmTextureSetMinFilter(&image[i],SCE_GXM_TEXTURE_FILTER_POINT),"offscreen min");
-            check(sceGxmTextureSetMagFilter(&image[i],SCE_GXM_TEXTURE_FILTER_POINT),"offscreen mag");
-            check(sceGxmTextureSetUAddrMode(&image[i],SCE_GXM_TEXTURE_ADDR_CLAMP),"offscreen U");
-            check(sceGxmTextureSetVAddrMode(&image[i],SCE_GXM_TEXTURE_ADDR_CLAMP),"offscreen V");
-        }
+        for(unsigned i=0;i<2;++i)allocate_color(i);
         uint32_t dw=(spec.width+SCE_GXM_TILE_SIZEX-1)&~(SCE_GXM_TILE_SIZEX-1);
         uint32_t dh=(spec.height+SCE_GXM_TILE_SIZEY-1)&~(SCE_GXM_TILE_SIZEY-1);
         d=std::make_unique<Block>(dw*dh*4,SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::data,SCE_GXM_MEMORY_ATTRIB_RW);
@@ -129,6 +134,29 @@ class Renderer {
         SceGxmTexture texture{};
         uint64_t touched=0;
     };
+    struct NativeAlias {
+        std::weak_ptr<const Texture> source;
+        std::shared_ptr<Block> storage;
+        SceGxmTexture texture;
+    };
+    // Alias lifetime stays entirely inside this renderer/context. A CPU
+    // Texture can outlive it and always remains usable by the upload path.
+    std::vector<NativeAlias> aliases;
+    size_t alias_bytes=0,alias_samples=0;
+    static constexpr size_t alias_budget=8*1024*1024;
+    void forget_alias(size_t i){
+        alias_bytes-=aliases[i].storage->bytes;
+        aliases.erase(aliases.begin()+i);
+    }
+    void prune_aliases(){
+        for(size_t i=0;i<aliases.size();){
+            if(aliases[i].source.expired())forget_alias(i);else ++i;
+        }
+    }
+    const SceGxmTexture* find_alias(const std::shared_ptr<const Texture>& image){
+        for(auto& a:aliases)if(a.source.lock()==image)return &a.texture;
+        return nullptr;
+    }
     std::vector<CachedTexture> cache;
     size_t cache_bytes=0;
     uint64_t frame_number=0;
@@ -147,7 +175,7 @@ class Renderer {
         check(sceGxmTextureInitLinear(&t,b.data,SCE_GXM_TEXTURE_FORMAT_A8B8G8R8,image.width,image.height,0),"texture init");
     }
     void prepare_textures(const Frame& frame,std::vector<SceGxmTexture>& descriptors){
-        ++frame_number;
+        ++frame_number;prune_aliases();
         descriptors.resize(frame.textures.size()+1);
         if(!frame.texture.rgba.empty())upload_texture(*texels,descriptors[0],frame.texture);
         // Mark every image used in this scene before evicting any old cache
@@ -158,6 +186,7 @@ class Renderer {
         }
         for(size_t i=0;i<frame.textures.size();++i){
             const auto& image=frame.textures[i];
+            if(auto native=find_alias(image)){descriptors[i+1]=*native;++alias_samples;continue;}
             auto found=std::find_if(cache.begin(),cache.end(),[&](const auto& t){return t.source.lock()==image;});
             if(found!=cache.end()){descriptors[i+1]=found->texture;continue;}
             size_t bytes=allocation_size(*image);
@@ -234,7 +263,7 @@ public:
             sceGxmShaderPatcherDestroy(patcher);
         }
         for(auto s:sync)if(s)sceGxmSyncObjectDestroy(s);
-        targets.clear();
+        aliases.clear();targets.clear();
         if(target)sceGxmDestroyRenderTarget(target);
         if(ctx)sceGxmDestroyContext(ctx);
         cache.clear();blocks.clear();
@@ -390,12 +419,18 @@ public:
         auto t=std::make_unique<NativeTarget>(spec);t->init();auto ptr=t.get();targets.push_back(std::move(t));return *ptr;
     }
     void submit(const TargetSpec& spec,const Frame& f,bool preserve){
+        prune_aliases();
         auto& t=ensure(spec,preserve);
         if(preserve&&!t.valid)throw std::logic_error("native target has no prior contents");
         // If the first draw is proven full coverage and opaque, no color
         // reload or ping-pong is necessary. Depth preservation is independent.
         bool seed=!fully_overwrites_target(f);
-        unsigned next=t.valid?(seed&&preserve?t.current^1:t.current):0;
+        const bool restore=seed&&preserve;
+        std::array<ColorSlot,3> slots{};
+        for(unsigned i=0;i<slots.size();++i)
+            slots[i]=!t.storage[i]?ColorSlot::vacant:t.storage[i].use_count()==1?ColorSlot::reusable:ColorSlot::pinned;
+        unsigned next=choose_color_slot(slots,t.current,restore);
+        if(slots[next]!=ColorSlot::reusable)t.allocate_color(next);
         sceGxmDepthStencilSurfaceSetForceLoadMode(&t.depth,preserve?SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED:SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
         scene(&f,t.rt,&t.color[next],&t.depth,nullptr,spec.width,spec.height,seed,seed&&preserve?&t.image[t.current]:nullptr);
         t.current=next;t.valid=true;
@@ -409,6 +444,19 @@ public:
             std::copy_n(src+size_t(y)*t->pitch,spec.width,result.rgba.data()+size_t(y)*spec.width);
         return result;
     }
+    std::shared_ptr<const Texture> capture(const TargetSpec& spec){
+        auto result=std::make_shared<const Texture>(snapshot(spec));
+        auto& t=*find(spec);
+        auto& storage=t.storage[t.current];
+        prune_aliases();
+        if(storage->bytes<=alias_budget){
+            while(aliases.size()>=max_frame_textures||alias_bytes+storage->bytes>alias_budget)forget_alias(0);
+            aliases.push_back({result,storage,t.image[t.current]});
+            alias_bytes+=storage->bytes;
+        }
+        return result;
+    }
+    size_t native_resolve_samples()const noexcept{return alias_samples;}
     void present_target(const TargetSpec& spec){
         auto t=find(spec);
         if(!t||!t->valid)throw std::invalid_argument("unknown present target");
@@ -427,14 +475,23 @@ GxmBackend::~GxmBackend()=default;
 void GxmBackend::draw(const Frame& frame){impl_->renderer.draw(frame);}
 void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve){impl_->renderer.submit(spec,frame,preserve);}
 Texture GxmBackend::snapshot(const TargetSpec& spec){return impl_->renderer.snapshot(spec);}
+std::shared_ptr<const Texture> GxmBackend::capture(const TargetSpec& spec){return impl_->renderer.capture(spec);}
 void GxmBackend::present_target(const TargetSpec& spec){impl_->renderer.present_target(spec);}
-void show_gxm_scene(void* restore){
-    GxmBackend backend(restore);
+size_t GxmBackend::native_resolve_samples()const noexcept{return impl_->renderer.native_resolve_samples();}
+GxmSceneStats show_gxm_scene(GxmBackend& backend){
     EdramFixture fixture(backend);
-    for(unsigned frame=0;;++frame){
+    const size_t initial=backend.native_resolve_samples();
+    size_t frame=0;
+    for(;;++frame){
         SceCtrlData pad{};sceCtrlPeekBufferPositive(0,&pad,1);
         if(pad.buttons&(SCE_CTRL_CIRCLE|SCE_CTRL_START))break;
-        fixture.render(frame*.035f);backend.present_target(EdramFixture::big_target);
+        fixture.render(float(frame)*.035f);backend.present_target(EdramFixture::big_target);
     }
+    auto& bridge=fixture.bridge();
+    return {frame,bridge.submissions(),bridge.resolves(),bridge.resolved_texture_hits(),backend.native_resolve_samples()-initial};
+}
+GxmSceneStats show_gxm_scene(void* restore){
+    GxmBackend backend(restore);
+    return show_gxm_scene(backend);
 }
 }

@@ -4,7 +4,7 @@ This target is independent of the Android build. It is an early native media ins
 recompilation on a 32-bit ARMv7 host, not a playable game. The VPK
 contains no game binary, generated game code, game-derived shaders or assets.
 
-## Status (M1–M13)
+## Status (M1–M14)
 
 - Sparse 32-bit guest address space with a 4 KiB-page two-level table; handles
   endian scalar loads/stores, unaligned accesses, non-contiguous page crossings
@@ -271,9 +271,21 @@ contains no game binary, generated game code, game-derived shaders or assets.
   resolve and decode calculate one tiled address per up-to-four-pixel
   segment and use word endian transforms rather than scattered individual
   bytes. Native final presentation samples the GXM target directly.
-  Explicit guest-visible resolves still use synchronized CPU readback,
-  retiling and subsequent texture upload; GPU-resident resolve aliasing,
-  deferred writeback and broader EDRAM formats remain future work.
+  Explicit guest-visible resolves still use synchronized CPU readback and
+  retiling. M14 removes the subsequent decode and GPU upload for supported
+  full identity resolves: the backend captures the immutable source image
+  before clear, and the fetch cache associates it with exact guest bytes
+  and descriptor identity. Guest writes through any physical alias,
+  descriptor/format differences and partial or channel-swapped resolves
+  fall back to the ordinary decoder.
+- M14 native texture association owns the retired GXM color backing
+  inside the renderer, not in the guest-facing CPU image. A bounded 8 MiB /
+  64-entry association cache can be evicted transparently to CPU upload;
+  the CPU image remains independently valid. Two color slots plus a lazy
+  third slot avoid allocating every frame in the common render/resolve/
+  clear loop. Pinned slots are never overwritten, including when all three
+  are pinned (allocate new backing). No deferred guest memory writes:
+  existing raw memory span APIs make untracked lazy coherence unsafe.
 
 ## Build and test
 
@@ -373,12 +385,17 @@ until validated in a real/emulated Vita execution environment.
 
 ### Native GXM test
 
-Press Triangle from the setup screen to enter the native GXM path. M13
+Press Triangle from the setup screen to enter the native GXM path. M14
 submits original synthetic PM4 packets for a 128×96 offscreen target,
 then WAIT_FOR_IDLE and shader memory event, resumes depth-tested
 rendering, performs a rectangle resolve to guest tiled RGBA8, clears
 the smaller target, samples the resolve in a 960×544 target, and directly
-presents the latter native surface. Circle returns to setup. No original
+presents the latter native surface. The normal and fallback setup paths
+both use this fixture (M13's normal path still selected the single-target
+fixture). Circle returns to setup; `probe.log` records scene count, resolves,
+exact-byte cache hits and native surface samples. For the fixture expect
+one resolve, one hit and one native surface sample per rendered frame, and
+four target submissions. No original
 disc is required for this standalone test; the media import gate still
 applies to actual title data. Linux output:
 `out/vita/host-import-screen.ppm.edram-target.ppm` and
@@ -523,7 +540,7 @@ also identifies 12 guest variable imports requiring memory patching.
   packets do not advance the ring. The bridge is connected to independent
   PM4 fixtures only, not a title execution context. Target aliasing,
   format reinterpretation, MSAA, depth resolves, partial/independent
-  clears, arbitrary viewport/scissor, native resolve fast-path, GPU IRQ
+  clears, arbitrary viewport/scissor, deferred guest-visible resolve, GPU IRQ
   and guest swap remain outstanding.
 
 ### Graphics implementation references
@@ -551,8 +568,8 @@ also identifies 12 guest variable imports requiring memory patching.
   independent example of measured per-core performance, avoiding repeated
   shader patching, and keeping native geometry work on GPU. Different
   hardware/guest workload, not a performance prediction for this runtime.
-  These are protocol/architecture references; the M11–M13 fixtures are
-  original and contains no title capture, shaders, data or AOT.
+  These are protocol/architecture references; the M11–M14 fixtures are
+  original and contain no title capture, shaders, data or AOT.
 
 ## Next milestones
 
@@ -568,7 +585,7 @@ also identifies 12 guest variable imports requiring memory patching.
    general vertex ALU/constant operations, additional fetch formats,
    varying interpolation, and pixel operations. Extend the M13 bounded
    target/resolve path to aliasing, more formats and depth/MSAA, reduce
-   synchronization with safe deferred GPU-resident copies and implement
+   synchronization and remaining readback with safe deferred GPU-resident copies and implement
    GPU IRQ and guest swap. Do not silently substitute a universal shader
    or acknowledge asynchronous events before actual scene retirement.
 4. 960×544 / 60 Hz presentation target; simulation cadence independent

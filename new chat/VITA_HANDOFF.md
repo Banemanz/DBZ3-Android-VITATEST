@@ -762,3 +762,57 @@ commands, exact toolchain/SDK pins, limitations and milestones.
   wider shader/texture/state coverage, guest GPU IRQ/swap/vblank.
   No title execution proof; mandatory disc installer unchanged.
 - Final cross-compile: VitaSDK ARMv7 hard-float EABI5 ELF and synthetic probe VPK archive verified; the latter is kept as an internal build check, not an in-game playable package.
+
+
+## M14 — immutable native resolve reuse and actual Triangle dispatch
+
+- Continue PR #1 / `vita/armv7-runtime` from M13 `ed64e3a`.
+  This is a generic compatibility path using independent synthetic PM4
+  streams only, not title execution.
+- Full, exact-size tiled RGBA8 resolve with identity channels (any
+  supported word endian mode) calls TargetRenderer::capture before
+  clear. The capture is an immutable shared CPU Texture. Guest RAM is
+  still written synchronously and exactly as M13. XenosDrawBridge caches
+  that image keyed by complete fetch descriptor + exact backing bytes;
+  subsequent sampling skips untile/decode. Ordinary multi-version
+  texture caching is retained; replacing resolve captures releases old
+  cache references, while recorded draws retain their snapshots.
+- The GXM renderer associates the captured CPU image identity (weak
+  reference) with the actual shared native color Block and descriptor.
+  prepare_textures prefers these descriptors over creating/uploading a
+  texture. Association cache is bounded at 8 MiB and 64 entries; expired
+  entries are pruned, capacity evictions transparently fall back to CPU
+  image upload. No native ownership escapes the GXM context.
+- Render targets retain two color slots and lazily allocate a third
+  when needed. choose_color_slot selects reusable current for full
+  overwrite, distinct reusable for restore, then vacant; all pinned
+  slots use copy-on-write. Native alias storage is never overwritten
+  while reachable. Scene submission stays synchronous.
+- Exact guest RAM comparison, including padding, deliberately keeps
+  CPU visibility correct for raw span access and alternate A/C/E views.
+  No claim of fully GPU-only resolve; CPU readback/retiling and memcmp
+  are still required. Partial/RB-swapped copies retain fallback.
+- Corrected vita_main Triangle selection: the normal initialized GXM
+  path now uses EdramFixture rather than the older Pm4Fixture. Fallback
+  setup path uses the same function with a fresh backend. Existing
+  backend is reused across menu and test. On Circle, probe.log includes
+  frames, submits, resolves, cache_hits, native_samples (expected 4
+  submits, 1 resolve, 1 cache hit, 1 native sample per fixture frame).
+- Native probe M13 VPK supplied for user testing but does not include
+  title AOT and will not enter gameplay. M14 replaces the menu dispatch
+  with the actual multipass native test. ISO importer and gate unchanged.
+- Expanded tests assert slot selection including all-pinned fallback,
+  pointer identity reaching the target renderer, 10 consecutive full
+  captures followed by unchanged reuse, actual write through C physical
+  alias triggering new decode, subsequent cache reuse and partial-copy
+  fallback. M13 composition should remain byte-for-byte identical.
+- Linux real-SDK host: 209/209 runtime, 215/215 loader/graphics
+  and 7/7 overlay tests. The 128x96 source and 960x544 composition
+  PPM files exactly match the M13 real-SDK reference.
+- ARMv7 native build: ELF32 ARM EABI5 hard-float and VPK ZIP integrity
+  verified; ELF contains the M14 slot selector and actual multipass
+  scene dispatch. No Vita3K or physical Vita execution performed here.
+- AddressSanitizer/UndefinedBehaviorSanitizer (leak detection disabled):
+  204/204 runtime, 215/215 loader/graphics, 7/7 overlays; reference
+  identical to real-SDK run. Second clean ARM build produced identical
+  eboot.bin (SHA-256 a476ad3a1312da1d9e62550aca63f050bb9dd3864eeee791d86fba640765ab9f).

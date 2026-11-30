@@ -532,7 +532,35 @@ int main(int argc,char** argv){
               "partial scene retirement retains depth and prior color");
         reference_submit(far,surface,32,32,false);
         check(surface.color.rgba[16*32+16]==0xff00ff00,"new scene clear resets depth");
-        ReferenceTargetRenderer backend;
+        using Slot=ColorSlot;
+        check(choose_color_slot({Slot::reusable,Slot::reusable,Slot::vacant},0,false)==0,
+              "full overwrite reuses unpinned current color slot");
+        check(choose_color_slot({Slot::reusable,Slot::reusable,Slot::vacant},0,true)==1,
+              "restore excludes source color slot");
+        check(choose_color_slot({Slot::pinned,Slot::reusable,Slot::vacant},1,true)==2,
+              "restore with captured prior image uses lazy spare");
+        check(choose_color_slot({Slot::pinned,Slot::pinned,Slot::pinned},2,true)==0,
+              "all pinned color slots trigger copy-on-write without replacing restore source");
+        check(choose_color_slot({Slot::pinned,Slot::reusable,Slot::reusable},0,false)==1,
+              "clear after capture selects unpinned alternate");
+        rejects([]{(void)choose_color_slot({Slot::vacant,Slot::reusable,Slot::pinned},0,false);},
+                "vacant current color slot refused");
+        struct CaptureBackend final:TargetRenderer {
+            ReferenceTargetRenderer target;
+            std::weak_ptr<const Texture> current;
+            size_t captures=0,captured_draws=0;
+            void submit(const TargetSpec& spec,const Frame& f,bool preserve)override{
+                auto image=current.lock();
+                if(image&&std::find(f.textures.begin(),f.textures.end(),image)!=f.textures.end())++captured_draws;
+                target.submit(spec,f,preserve);
+            }
+            Texture snapshot(const TargetSpec& spec)override{return target.snapshot(spec);}
+            std::shared_ptr<const Texture> capture(const TargetSpec& spec)override{
+                auto image=std::make_shared<const Texture>(target.snapshot(spec));
+                current=image;++captures;return image;
+            }
+            size_t submissions()const{return target.submissions();}
+        } backend;
         EdramFixture fixture(backend);
         auto image=fixture.frame(.5f),resolved=fixture.resolved_texture();
         check(image.width==960&&image.height==544&&resolved.width==128&&resolved.height==96,
@@ -557,11 +585,24 @@ int main(int argc,char** argv){
         check(fixture.bridge().resolves()==10&&fixture.bridge().submissions()==40&&
               backend.submissions()==40&&fixture.bridge().complete(),
               "multipass retirement and resolve remain coherent across ring wraps");
+        check(fixture.bridge().texture_decodes()==1&&fixture.bridge().resolved_texture_hits()==10&&
+              backend.captures==10&&backend.captured_draws==10,
+              "ten full identity resolves bypass texture decode; patterned input cached once");
+        auto unchanged=fixture.resample_resolve(false);
+        check(unchanged.rgba==reference_draw(texture_frame(fixture.resolved_texture()))&&
+              fixture.bridge().resolved_texture_hits()==11&&fixture.bridge().texture_decodes()==1&&backend.captured_draws==11,
+              "unchanged resolve sampled again from identical immutable image");
+        auto changed=fixture.resample_resolve(true);
+        check(changed.rgba[0]==0xffc0ffeeu&&changed.rgba==reference_draw(texture_frame(fixture.resolved_texture()))&&
+              fixture.bridge().resolved_texture_hits()==11&&fixture.bridge().texture_decodes()==2&&backend.captured_draws==11,
+              "guest write through C alias invalidates cached resolve and forces decode");
+        check(fixture.resample_resolve(false).rgba==changed.rgba&&fixture.bridge().texture_decodes()==2,
+              "modified guest texture caches its new content");
         auto patch=fixture.partial_resolve();
         bool exact=true;
         for(unsigned y=0;y<96;++y)for(unsigned x=0;x<128;++x)
             exact&=patch.rgba[y*128+x]==((x>=8&&x<48&&y>=8&&y<32)?0xff161b21:0xa5a5a5a5);
-        check(exact,"partial raw resolve with R/B swap and endian mode preserves surrounding bytes");
+        check(exact&&backend.captures==10,"partial raw resolve uses fallback and preserves surrounding bytes");
         check(fixture.reject_overlapping_resolve(),"resolve to live command ring rejected at draw cursor");
         if(argc==2){
             auto write=[&](const char* suffix,const Texture& src){

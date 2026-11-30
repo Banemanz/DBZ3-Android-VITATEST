@@ -96,7 +96,7 @@ void run_local_aot(const std::string& root,const std::string& destination,render
     }
     if(!terminated||!exec->install(mappings.data(),mappings.size())||!exec->lookup(layout.image.entry))
         throw std::runtime_error("AOT ENTRY OR MAPPING INVALID");
-    render::EdramBridge bridge(backend,true);
+    render::EdramBridge bridge(backend,true,log);
     KernelAbi kernel(exec->memory);
     kernel.platform().input_provider(vita_gamepad);
     auto thread=kernel.bootstrap(layout);

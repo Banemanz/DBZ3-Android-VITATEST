@@ -318,6 +318,16 @@ std::string GpuRing::pending_packet()const{
         }
         std::snprintf(buf,sizeof(buf)," vs=%u ps=%u",unsigned(shaders_[0]?shaders_[0]->size():0),unsigned(shaders_[1]?shaders_[1]->size():0));
         info+=buf;
+        // Include full descriptors only for currently referenced-looking
+        // texture slots (type 2), not the vertex fetch register groups.
+        for(unsigned slot=0;slot<32;++slot){
+            uint32_t desc[6]{};
+            bool complete=true;
+            for(unsigned j=0;j<6;++j)complete&=read_register(0x4800+slot*6+j,desc[j]);
+            if(!complete||(desc[0]&3)!=2)continue;
+            std::snprintf(buf,sizeof(buf),"\nGPU TEX %u",slot);info+=buf;
+            for(auto w:desc){std::snprintf(buf,sizeof(buf)," %08x",unsigned(w));info+=buf;}
+        }
         // Compact live microcode needed to distinguish unsupported
         // instruction forms. Large shaders are represented by lengths.
         if(sink_&&std::string(sink_->failure_detail())=="shader specialization")

@@ -54,7 +54,7 @@ private:
 // scene retirement, rectangle resolves to guest-visible tiled texture memory.
 class EdramBridge final:public GpuRing::DrawSink {
 public:
-    explicit EdramBridge(TargetRenderer& backend,bool programmable=false):backend_(backend){targets_.reserve(max_targets);pending_.enable_programmable(programmable);}
+    explicit EdramBridge(TargetRenderer& backend,bool programmable=false,FILE* log=nullptr):backend_(backend),log_(log){targets_.reserve(max_targets);pending_.enable_programmable(programmable);}
     bool draw(const GpuRing&,const GpuRing::DrawPacket&) override;
     bool complete()const noexcept override{return pending_.complete();}
     const char* failure_detail()const noexcept override{return error_.c_str();}
@@ -81,6 +81,9 @@ private:
     std::bitset<2048> used_tiles_;
     size_t replacements_=0;
     uint64_t age_=0;
+    FILE* log_=nullptr;
+    uint64_t draw_us_=0,submit_us_=0,resolve_us_=0,present_us_=0;
+    unsigned timed_frames_=0;
     Entry* bind_transfer(const TargetSpec&,bool restore);
     bool tiles_used(const TargetSpec&) const;
     void mark_tiles(const TargetSpec&);

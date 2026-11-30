@@ -1643,3 +1643,51 @@ SHA256 82853fc1d972f2e128d19f54c4c474aa0880c7ea87166da2df0fc80fdbc97cb2.
 Build log `out/vita/m31-final-release.log`. Verified archive and linked
 PPCFuncMappings, CP reset and new clock symbols. Install over the
 existing VRTP00001 with the verified ISO extraction preserved.
+
+## M32 — 60 owner-emulator frames, texture-tail and renderer hot path
+
+Owner's M31 trace confirms forward guest execution through 60 swaps
+before a texture descriptor rejection on DRAW_INDX; GPU state
+4800=01004802 / 4801=1f0f6053 indicates a linear BC2/DXT3 texture,
+128-texel pitch. Full texture descriptor was not logged, thus the exact
+bit responsible for the combined integer/exponent/border/packed-mip
+error is unknown. Stable 261689344 guest bytes, 11 allocations, no
+failures. The prior tan image was uniform; no evidence the opening
+movie was opened or decoded, and no evidence that the GPU displayed
+a nonuniform frontbuffer incorrectly. Approximately 0.1–0.2 FPS in
+Vita3K while the GXM scanout used a programmable CPU rasterizer.
+
+M32 implements general packed level-zero texture offset/stride handling,
+BC alpha override and missing-mip-page behavior using ReXGlue
+GetPackedMipOffset / GetGuestTextureLayout / GetSubresourcesFromFetchConstant.
+The pixel shader decoder records a conservative input-read mask;
+input-independent shader evaluation is hoisted per draw. Full-screen
+solid color clears are bulk-filled. Resolve sample-zero/full-word fast
+paths preserve all prior EDRAM samples and masked writes. Byte-identical
+resolves reuse immutable texture identity; no stale images are accepted.
+Sparse center/color samples plus nested draw/submit/resolve/scanout
+timings appear as GPU FRAME lines, with full type-2 GPU TEX descriptors
+on a rejected draw. Native programmable shader lowering remains
+necessary for good Vita performance; this pass optimizes the existing
+reference path rather than pretending it achieves 60 FPS.
+
+Read vita/README.md M32. Keep the verified ISO install and AOT private.
+Synthetic tests use independently authored shaders and blocks; no
+owner game assets in fixtures or source changes. AOT VPK must be built
+from the private supplied objects and tested by owner in Vita3K.
+
+Host tests `out/vita/m32-host.log`: runtime 293/293, loader 391/391,
+11 tooling, 124584 ARM math cases, native backing shim. The 640x480
+synthetic constant fragment workload was 6652 us vs 53461 us (8.0x)
+with identical color, depth, stencil and write masks. No device FPS
+claim from the host timing.
+
+Final loader-only retest `out/vita/m32-loader-retest.log`: 393/393,
+including actual four-color packed BC2 decoding and host reference
+render. Screenshot `../VitaRecomp-M32-Texture-Reference.png` is a
+synthetic test, not gameplay. Second timing 10914 vs 64977 us (~6x).
+Final ARMv7 hard-float VPK (45 private AOT objects, 17 fail-closed
+imports), `../VitaRecomp-M32-Local-AOT.vpk`, 5413881 bytes,
+SHA256 3cdb124c9c6e54b8c5eee4560e91eb028e09eb635ad07b4a1d54c548d85e55c4.
+Build log `out/vita/m32-release.log`; archive and linked AOT map
+verified. Install over VRTP00001 while preserving verified media.

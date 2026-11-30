@@ -1369,3 +1369,60 @@ M31 final host validation: runtime 293/293, loader/graphics 387/387,
 automated opcode inventory passed. Synthetic PM4 → EDRAM → 544p
 resolve/scanout image matches the guest reference across ring wraps.
 This does not constitute a real Vita3K game boot.
+
+## M32 — texture-tail support and software renderer retirement cost
+
+M31 owner emulator trace progressed to 60 guest swap completions at
+roughly 0.1–0.2 FPS and stopped on a texture descriptor rejection.
+GPU state identifies a BC2 (DXT3) base texture in the first fetch slot;
+the recorded rejection combined several unsupported fields, so the
+precise triggering bit was not captured. Guest backing was stable at
+261,689,344 bytes with zero allocation failures. The uniform tan image
+alone is insufficient to identify the movie, asset, or failing stage.
+
+* Decode packed mip-tail base offsets for both tiled and linear 2D
+  textures, including block-coordinate offsets for BC1/2/3. Align the
+  base row pitch in blocks; honor BC alpha-to-one before swizzle. Treat
+  absent mip storage as base-only. Cache identity includes packed and
+  forced-alpha state. Actual non-base mip selection, signed/integer
+  formats, exponent adjustment and storage border remain explicit gaps.
+* Analyze pixel shader initial-register reads conservatively across
+  conditional clauses and co-issued instructions. Only proven full
+  unconditional writes kill a dependency. Skip unused interpolators
+  and hoist input-independent pixel execution to one evaluation per
+  draw (including discard/alpha behavior). Bulk-fill proven full-screen
+  native color clears; hoist blend/write masks and bypass inert
+  stencil/depth tests. This is not a native programmable GPU compiler.
+* Use the representative color plane directly for sample-zero resolves,
+  and avoid physical sample reads/averaging when the entire resolved
+  word has been overwritten. Retain byte-identical resolved texture
+  identities so existing GXM upload cache can reuse them.
+* The owner log now includes sparse frontbuffer pixel samples and bounded
+  per-frame timing windows (draw includes resolve, which may include
+  submit; these counters are nested, not additive). This separates
+  expensive guest drawing/resolve from native scanout and distinguishes
+  uniform source content from incorrect native upload. Actual rejected
+  draws report all present type-2 texture descriptors, not just words 0/1.
+* Independent synthetic coverage: packed offsets and block pitch for
+  linear/tiled RGBA8 and BC2, alpha override, missing mip address,
+  constant versus varying shader inputs, exact color/depth/stencil/write
+  mask comparison with forced per-fragment execution at 640x480.
+
+Sources: pinned ReXGlue f5337cdc947ff6d4c4196737e2c807a48f2a1fc2,
+`include/rex/graphics/xenos.h` (fetch fields), and
+`src/graphics/pipeline/texture/util.cpp`
+(GetSubresourcesFromFetchConstant, GetPackedMipOffset,
+GetGuestTextureLayout). Native target remains 960x544, no game-specific
+content modifications, no change to original disc verification.
+
+Linux M32 validation: 293/293 runtime, 391/391 loader/graphics,
+11 tooling checks, 124584 ARM math cases, native backing shim passed.
+On the Linux host a 640x480 synthetic constant shader took 6,652 us
+with hoisting versus 53,461 us with the general interpreter
+(8.0x on this fixture, not a device FPS benchmark).
+
+Final loader-only retest: 393/393, including a distinct four-color BC2
+packed-tail pattern and rendered 320x320 reference image. Its 256 decoded
+source pixels match independently computed expected colors. The second
+synthetic shader benchmark measured 10,914 us versus 64,977 us (~6x)
+under concurrent ARM build load.

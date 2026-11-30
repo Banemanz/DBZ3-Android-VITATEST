@@ -1654,6 +1654,58 @@ int main(int argc,char** argv){
             rgba_exact&=read_texture(ring,f).rgba==expected_rgba;
         }
         check(rgba_exact,"direct RGBA8 decode all endian modes, odd tails, linear/tiled macro boundaries");
+        // Packed base-level offsets in pixels (RGBA) or 4x4 blocks
+        // (BC2). Unused bytes deliberately contain a distinct color.
+        bool packed_base=true;
+        for(bool tiled:{false,true})for(bool wide:{false,true})for(auto format:{TextureFormat::rgba8,TextureFormat::bc2}){
+            f.format=format;f.packed=true;f.force_bc_alpha=false;
+            f.width=wide?33:8;f.height=wide?8:13;f.pitch=64;f.tiled=tiled;f.endian=0;f.swizzle=0x688;
+            const unsigned bw=format==TextureFormat::bc2?4:1,unit=texture_unit(format);
+            const unsigned ox=wide?0:16/bw,oy=wide?16/bw:0;
+            const unsigned pitch=wide&&bw==1?64:(bw==1?64:32),row=pitch*unit;
+            std::vector<uint8_t> src(texture_extent(f),0);
+            for(unsigned y=0;y<(f.height+bw-1)/bw;++y)for(unsigned x=0;x<(f.width+bw-1)/bw;++x){
+                auto at=tiled?xenos_tiled_offset(x+ox,y+oy,pitch,unit):(y+oy)*row+(x+ox)*unit;
+                if(format==TextureFormat::rgba8){src[at]=0xff;src[at+3]=0xff;}
+                else {for(unsigned k=0;k<8;++k)src[at+k]=0x77;src[at+9]=0xf8;}
+            }
+            mem->write(v+0x4000,src.data(),src.size());
+            const auto px=read_texture(ring,f);
+            const uint32_t expected=format==TextureFormat::rgba8?0xff0000ff:0x770000ff;
+            packed_base&=std::all_of(px.rgba.begin(),px.rgba.end(),[&](uint32_t c){return c==expected;});
+            if(format==TextureFormat::bc2){
+                f.force_bc_alpha=true;auto forced=read_texture(ring,f);
+                packed_base&=std::all_of(forced.rgba.begin(),forced.rgba.end(),[](uint32_t c){return c==0xff0000ff;});
+            }
+        }
+        check(packed_base,"packed base mip offsets, BC2 linear block pitch and forced alpha");
+        // Visually distinct BC2 blocks at their packed-tail position.
+        // An unoffset or incorrect-pitch decoder reads the poisoned
+        // unused region and fails the complete expected-pixel comparison.
+        f.format=TextureFormat::bc2;f.packed=true;f.force_bc_alpha=false;
+        f.width=f.height=16;f.pitch=32;f.tiled=false;f.endian=0;f.swizzle=0x688;
+        std::vector<uint8_t> packed_pixels(texture_extent(f),0);
+        constexpr uint16_t endpoints[]={0xf800,0x07e0,0x001f,0xffff};
+        constexpr uint32_t expected_pixels[]={0xff0000ff,0xff00ff00,0xffff0000,0xffffffff};
+        for(unsigned y=0;y<4;++y)for(unsigned x=0;x<4;++x){
+            auto at=y*512+(x+4)*16;
+            std::fill_n(packed_pixels.data()+at,8,uint8_t(0xff));
+            auto color=endpoints[(x+y)%4];
+            packed_pixels[at+8]=uint8_t(color);packed_pixels[at+9]=uint8_t(color>>8);
+        }
+        mem->write(v+0x4000,packed_pixels.data(),packed_pixels.size());
+        auto pattern=read_texture(ring,f);bool pattern_ok=true;
+        for(unsigned y=0;y<16;++y)for(unsigned x=0;x<16;++x)
+            pattern_ok&=pattern.rgba[y*16+x]==expected_pixels[(x/4+y/4)%4];
+        check(pattern_ok,"packed BC2 base reads all four distinct colors with corrected block pitch");
+        if(argc==2){
+            auto image=reference_draw(texture_frame(std::move(pattern)),320,320);
+            std::ofstream ppm(std::string(argv[1])+".m32-packed-bc2.ppm",std::ios::binary);
+            ppm<<"P6\n320 320\n255\n";
+            for(auto c:image){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}
+            check(bool(ppm),"M32 packed BC2 reference image");
+        }
+        f.packed=false;f.force_bc_alpha=false;
         // Packed texel formats, with independently specified color endpoints.
         struct PackedCase {TextureFormat format;uint32_t raw,rgba;};
         constexpr PackedCase formats[]={
@@ -1700,6 +1752,35 @@ int main(int argc,char** argv){
         std::string error;
         auto program=decode_program(ps,false,error);
         check(program&&program->ops.size()==3&&program->clauses.size()==3,"generic ALU/control flow decoder");
+        auto constant_program=decode_program(shader({1u|(1u<<12),0x2000u,0,
+            write_export|mask|retain,0,maxv}),false,error);
+        auto varying_program=decode_program(shader({1u|(1u<<12),0x2000u,0,
+            write_export|mask|retain,0,maxv|(3u<<30)}),false,error);
+        check(constant_program&&constant_program->input_read_mask==0&&varying_program&&
+              varying_program->input_read_mask==1,"pixel register dependency analysis distinguishes constant/varying exports");
+        if(constant_program){
+            Frame f=clear_frame(0xff101010);
+            auto p=std::make_shared<ProgrammableDraw>();p->pixel=constant_program;
+            p->uniforms.values[0]={.2f,.4f,.6f,1};p->varying_mask=1;
+            p->first_vertex=uint32_t(f.vertices.size());
+            for(auto pos:{ShaderVec{-1,1,.3f,1},ShaderVec{1,1,.3f,1},ShaderVec{-1,-1,.3f,1},ShaderVec{1,-1,.3f,1}}){
+                ShaderVertex v{pos,{}};v.varying[0]={.9f,.9f,.9f,.9f};p->vertices.push_back(v);
+                f.vertices.push_back({0,0,0,0xffffffff,0,0});
+            }
+            Draw d{uint32_t(f.indices.size()),6,Material::color,Blend::opaque,false};d.programmable=p;d.depth=Depth::always;
+            for(unsigned k:{0,1,2,2,1,3})f.indices.push_back(uint16_t(p->first_vertex+k));
+            f.draws.push_back(d);
+            ReferenceSurface fast,slow;
+            auto begin=std::chrono::steady_clock::now();reference_submit(f,fast,640,480,false,true);
+            auto fast_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-begin).count();
+            auto general=std::make_shared<ShaderProgram>(*constant_program);general->input_read_mask=0xffff;
+            p->pixel=general;
+            begin=std::chrono::steady_clock::now();reference_submit(f,slow,640,480,false,true);
+            auto slow_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-begin).count();
+            check(fast.color.rgba==slow.color.rgba&&fast.depth==slow.depth&&fast.stencil==slow.stencil&&
+                  fast.writes==slow.writes&&fast.color.rgba.front()==0xff996633,"constant PS hoist matches per-fragment execution on all planes");
+            std::printf("BENCH 640x480 constant pixel shader fast=%lld us baseline=%lld us\n",(long long)fast_us,(long long)slow_us);
+        }
         ShaderUniforms u{};u.values[0][3]=1;u.values[1]={.1f,.1f,.1f,.1f};
         ShaderVaryings input{};input[0]={.2f,.3f,.4f,.5f};input[1]={.5f,.5f,.5f,.5f};
         ShaderBindings binding{&u};
@@ -1921,7 +2002,10 @@ int main(int argc,char** argv){
         check(sampler_ok,"64 sampler address pairs and independent base-map min/mag");
         set(0x4803,(0x688u<<1));rejects([&]{(void)texture_fetch(ring,0);},"active mip chain remains explicit");
         set(0x4803,(0x688u<<1)|(2u<<23));set(0x4805,0x200u|0x800u);
-        rejects([&]{(void)texture_fetch(ring,0);},"packed texture mip storage remains explicit");
+        auto packed=texture_fetch(ring,0);
+        check(packed.packed&&packed.width==640&&packed.height==480,"packed flag is inert before the mip tail");
+        set(0x4803,(0x688u<<1)); // implicit mip filter, but no mip data address
+        check(texture_fetch(ring,0).packed,"absent mip page reduces sampling to base level");
 
     }
     // Host reference consumes the same indexed packet as native GXM.

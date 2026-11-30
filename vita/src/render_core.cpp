@@ -392,11 +392,17 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
         if(!vp)return P{(v.x*iw+1)*.5f*w,(1-v.y*iw)*.5f*h,v.z*iw,iw,v.u,v.v,v.c,v.varying};
         return P{v.x*iw*vp->xs+vp->xo,v.y*iw*vp->ys+vp->yo,v.z*iw*vp->zs+vp->zo,iw,v.u,v.v,v.c,v.varying};};
     auto edge=[](const P& a,const P& b,float x,float y){return (x-a.x)*(b.y-a.y)-(y-a.y)*(b.x-a.x);};
-    auto triangle=[&](P a,P b,P c,const Draw& d,const Texture* tex){
+    // Constant fragment output depends only on immutable per-draw bindings,
+    // not screen position. It can be evaluated once, including discard.
+    struct ConstantFragment {bool eligible=false,ready=false,discarded=false;Pixel color{};};
+    auto triangle=[&](P a,P b,P c,const Draw& d,const Texture* tex,ConstantFragment& constant){
         float area=edge(a,b,c.x,c.y);if(std::abs(area)<1e-6f)return;
         // Screen-space clockwise gives a negative edge area (Y down).
         if((d.cull==Cull::clockwise&&area<0)||(d.cull==Cull::counterclockwise&&area>0))return;
         const auto& st=area<0?d.stencil_back:d.stencil_front;
+        const auto word=effective_blend_word(d);
+        uint32_t mask=0;for(unsigned k=0;k<4;++k)if(d.color_mask&(1u<<k))mask|=255u<<(8*k);
+        const bool stencil_keep=st.fail==StencilOp::keep&&st.depth_fail==StencilOp::keep&&st.pass==StencilOp::keep;
         if(area<0){std::swap(b,c);area=-area;}
         auto top_left=[](const P& p,const P& q){return p.y<q.y||(p.y==q.y&&p.x>q.x);};
         auto inside=[&](float e,const P& p,const P& q){return e>0||(e==0&&top_left(p,q));};
@@ -417,6 +423,7 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
             if(d.programmable)z=std::clamp(z,0.f,1.f);
             size_t at=size_t(y)*w+x;
             auto update_stencil=[&](StencilOp op){
+                if(op==StencilOp::keep)return;
                 uint8_t old=stencil[at],next=old;
                 switch(op){case StencilOp::keep:break;case StencilOp::zero:next=0;break;
                     case StencilOp::replace:next=st.reference;break;
@@ -430,28 +437,42 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                 if(track_writes&&op!=StencilOp::keep)writes[at]|=uint16_t(st.write_mask)<<8;
             };
             auto tests=[&](){
-                if(!passes(st.test,float(st.reference&st.compare_mask),float(stencil[at]&st.compare_mask))){update_stencil(st.fail);return false;}
-                if(!passes(d.depth,z,depth[at])){update_stencil(st.depth_fail);return false;}
-                update_stencil(st.pass);return true;
+                if(st.test!=Depth::always&&!passes(st.test,float(st.reference&st.compare_mask),float(stencil[at]&st.compare_mask))){if(!stencil_keep)update_stencil(st.fail);return false;}
+                if(d.depth!=Depth::always&&!passes(d.depth,z,depth[at])){if(!stencil_keep)update_stencil(st.depth_fail);return false;}
+                if(!stencil_keep)update_stencil(st.pass);
+                return true;
             };
             if(early&&!tests())continue;
             // Attributes are perspective-correct; depth is post-divide linear.
-            float wa=aa*a.iw,wb=bb*b.iw,wc=cc*c.iw,sum=wa+wb+wc;
-            wa/=sum;wb/=sum;wc/=sum;
+            float wa=0,wb=0,wc=0;
+            if(!constant.eligible){
+                wa=aa*a.iw;wb=bb*b.iw;wc=cc*c.iw;
+                const float sum=wa+wb+wc;wa/=sum;wb/=sum;wc/=sum;
+            }
             Pixel src;
             if(d.programmable){
                 const auto& p=*d.programmable;
                 src={255,255,255,255};
                 if(p.pixel){
-                    ShaderVaryings varying{};
-                    for(unsigned j=0;j<16;++j)if(p.varying_mask&(1u<<j))for(unsigned k=0;k<4;++k)
-                        varying[j][k]=wa*a.varying[j][k]+wb*b.varying[j][k]+wc*c.varying[j][k];
-                    ShaderBindings bindings{&p.uniforms,&p,nullptr,program_sample};
-                    auto r=execute_program(*p.pixel,bindings,0,&varying);
-                    if(r.discarded)continue;
-                    if((r.color_mask&d.color_mask)!=d.color_mask)throw std::invalid_argument("fragment color export missing");
-                    auto channel=[](float f){return std::isnan(f)?0.f:std::clamp(f,0.f,1.f)*255;};
-                    src={channel(r.color[0]),channel(r.color[1]),channel(r.color[2]),channel(r.color[3])};
+                    if(constant.eligible&&constant.ready){
+                        if(constant.discarded)continue;
+                        src=constant.color;
+                    }else{
+                        ShaderVaryings varying{};
+                        const auto inputs=p.varying_mask&p.pixel->input_read_mask;
+                        for(unsigned j=0;j<16;++j)if(inputs&(1u<<j))for(unsigned k=0;k<4;++k)
+                            varying[j][k]=wa*a.varying[j][k]+wb*b.varying[j][k]+wc*c.varying[j][k];
+                        ShaderBindings bindings{&p.uniforms,&p,nullptr,program_sample};
+                        auto r=execute_program(*p.pixel,bindings,0,constant.eligible?nullptr:&varying);
+                        if(r.discarded){
+                            if(constant.eligible){constant.ready=true;constant.discarded=true;}
+                            continue;
+                        }
+                        if((r.color_mask&d.color_mask)!=d.color_mask)throw std::invalid_argument("fragment color export missing");
+                        auto channel=[](float f){return std::isnan(f)?0.f:std::clamp(f,0.f,1.f)*255;};
+                        src={channel(r.color[0]),channel(r.color[1]),channel(r.color[2]),channel(r.color[3])};
+                        if(constant.eligible){constant.ready=true;constant.color=src;}
+                    }
                 }
                 if(d.alpha_test&&!passes(*d.alpha_test,src.a/255.f,d.alpha_ref))continue;
                 if(!early&&!tests())continue;
@@ -459,7 +480,6 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
             else src={wa*a.c.r+wb*b.c.r+wc*c.c.r,wa*a.c.g+wb*b.c.g+wc*c.c.g,
                       wa*a.c.b+wb*b.c.b+wc*c.c.b,wa*a.c.a+wb*b.c.a+wc*c.c.a};
             if(d.tinted){src.r*=d.tint[0];src.g*=d.tint[1];src.b*=d.tint[2];src.a*=d.tint[3];}
-            const auto word=effective_blend_word(d);
             uint32_t color=pack(src);
             if(word!=0x00010001){
                 auto dst=unpack(pixels[at]);const float sv[]={src.r,src.g,src.b,src.a},dv[]={dst.r,dst.g,dst.b,dst.a};
@@ -477,12 +497,27 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                 }
                 color=pack({out[0],out[1],out[2],out[3]});
             }
-            uint32_t mask=0;for(unsigned c=0;c<4;++c)if(d.color_mask&(1u<<c))mask|=255u<<(8*c);
             pixels[at]=(pixels[at]&~mask)|(color&mask);if(d.depth_write)depth[at]=z;
             if(track_writes)writes[at]|=d.color_mask|(d.depth_write?16u:0u);
         }
     };
     for(const auto& d:f.draws){
+        // Full-screen solid color fills are common in D3D clears and
+        // resolve resets. Preserve depth/stencil and partial write masks.
+        if(d.material==Material::color&&!d.tinted&&!d.depth_write&&d.color_mask==15&&
+           d.stencil_front.pass==StencilOp::keep&&d.stencil_back.pass==StencilOp::keep&&
+           effective_blend_word(d)==0x00010001&&full_quad(f,d)){
+            const uint32_t color=f.vertices[f.indices[d.first]].rgba;
+            bool uniform=true;for(unsigned j=1;j<6;++j)uniform&=f.vertices[f.indices[d.first+j]].rgba==color;
+            if(uniform){
+                std::fill(pixels.begin(),pixels.end(),color);
+                if(track_writes)for(auto& dirty:writes)dirty|=15u;
+                continue;
+            }
+        }
+        ConstantFragment constant;
+        constant.eligible=d.programmable&&(!d.programmable->pixel||
+            !(d.programmable->varying_mask&d.programmable->pixel->input_read_mask));
         const auto& vp=d.viewport;
         const Texture* tex=d.material==Material::texture?&texture_for(f,d.texture_slot):nullptr;
         for(uint32_t i=d.first;i<d.first+d.count;i+=3){
@@ -509,7 +544,7 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
             }
             if(n<3)continue;
             auto p=convert(a[0],vp);
-            for(size_t j=1;j+1<n;++j)triangle(p,convert(a[j],vp),convert(a[j+1],vp),d,tex);
+            for(size_t j=1;j+1<n;++j)triangle(p,convert(a[j],vp),convert(a[j+1],vp),d,tex,constant);
         }
     }
 }

@@ -10,6 +10,8 @@ struct TextureFetch {
     uint32_t physical=0,width=0,height=0,pitch=0,endian=0,swizzle=0;
     TextureFormat format=TextureFormat::rgba8;
     bool tiled=false;
+    // Base level may be stored at a nonzero offset in the packed mip tail.
+    bool packed=false,force_bc_alpha=false;
     Address address_u=Address::clamp,address_v=Address::clamp;
     Filter filter=Filter::point;
     std::optional<Filter> min_filter{};

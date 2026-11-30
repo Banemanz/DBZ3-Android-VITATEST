@@ -17,7 +17,8 @@ float as_float(uint32_t value){
 }
 bool same_texture(const TextureFetch& a,const TextureFetch& b){
     return a.physical==b.physical&&a.width==b.width&&a.height==b.height&&a.pitch==b.pitch&&
-        a.endian==b.endian&&a.swizzle==b.swizzle&&a.format==b.format&&a.tiled==b.tiled;
+        a.endian==b.endian&&a.swizzle==b.swizzle&&a.format==b.format&&a.tiled==b.tiled&&
+        a.packed==b.packed&&a.force_bc_alpha==b.force_bc_alpha;
 }
 template<class T>void grow(std::vector<T>& v,size_t n,size_t max){
     if(n>max-v.size())throw std::invalid_argument("frame budget");
@@ -192,6 +193,14 @@ void XenosDrawBridge::remember_resolve(const TextureFetch& desc,const uint8_t* b
     if(!tex||!bytes||desc.format!=TextureFormat::rgba8||!desc.tiled||desc.swizzle!=0x688||
        tex->width!=desc.width||tex->height!=desc.height||texture_extent(desc)!=extent)
         throw std::logic_error("invalid resolve cache registration");
+    // A static frame can resolve the exact same bytes many times.
+    // Retain the immutable image identity to reuse GXM texture storage.
+    for(auto it=textures_.begin();it!=textures_.end();++it){
+        if(it->resolved&&same_texture(it->desc,desc)&&it->bytes.size()==extent&&
+           !std::memcmp(bytes,it->bytes.data(),extent)){
+            auto hit=std::move(*it);textures_.erase(it);textures_.push_back(std::move(hit));return;
+        }
+    }
     cache_texture(desc,bytes,extent,std::move(tex),true);
 }
 const std::optional<NativeShaderPlan>& XenosDrawBridge::cached_plan(const GpuRing::Shader& vs,const GpuRing::Shader& ps,bool depth_only){

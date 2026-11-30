@@ -30,6 +30,8 @@ struct ShaderProgram {
     struct Clause {uint16_t first;uint8_t count,condition,kind;bool end;};
     bool vertex=false,requires_vertex_patch=false,may_discard=false;
     uint16_t varying_mask=0;
+    // Conservative mask of interpolators possibly read before a guaranteed full overwrite.
+    uint16_t input_read_mask=0xffff;
     std::bitset<96> vertex_slots;
     uint32_t texture_mask=0;
     std::vector<Clause> clauses;

@@ -104,6 +104,41 @@ std::shared_ptr<const ShaderProgram> decode_program(const GpuRing::Shader& words
         }
     }
     if(!ended){error="shader lacks unconditional end";return {};}
+    if(!vertex){
+        // Track reads of the initial pixel register file. Conditional
+        // clauses/instructions may skip writes, so only full, unconditional
+        // overwrites kill a register's initial dependency. Both ALU units
+        // read old registers before either writes. No guest-content patterns.
+        uint16_t live=0xffff,read=0;
+        auto source=[&](unsigned r){if(r<16)read|=live&uint16_t(1u<<r);};
+        auto kill=[&](unsigned r){if(r<16)live&=uint16_t(~(1u<<r));};
+        for(const auto& clause:p->clauses)for(unsigned k=0;k<clause.count;++k){
+            const auto& i=p->ops[clause.first+k];
+            const bool unconditional=(clause.kind&3)==0;
+            if(i.fetch){
+                source((i.a>>5)&63);
+                bool all=true;
+                for(unsigned j=0;j<4;++j)all&=((i.b>>(3*j))&7)!=7;
+                if(unconditional&&!(i.b>>31)&&all)kill((i.a>>12)&63);
+                continue;
+            }
+            unsigned vop=(i.c>>24)&31,sop=i.a>>26,vm=(i.a>>16)&15,sm=(i.a>>20)&15;
+            bool ex=i.a&0x8000;
+            unsigned mv=ex?vm&~sm:vm,ms=ex?sm&~vm:sm;
+            auto src=[&](unsigned n){if((i.c>>(31-n))&1)source((i.c>>(16-8*n))&63);};
+            if(mv||(vop>=20&&vop<=27)||vop==29){
+                src(0);if(vop<=7||vop>=11)src(1);
+                if((vop>=11&&vop<=14)||vop==17)src(2);
+            }
+            if(sop>=42&&sop<=47)source((sop&1)|((i.c>>28)&2)|(i.b&0x3c));
+            else if(sop!=50&&sop!=33)src(2);
+            if(!ex&&unconditional&&!(i.b&(1u<<28))){
+                if(mv==15)kill(i.a&63);
+                if(ms==15)kill((i.a>>8)&63);
+            }
+        }
+        p->input_read_mask=read;
+    }
     return p;
 }
 ShaderUniforms shader_uniforms(const GpuRing& r,bool vertex){
@@ -124,7 +159,7 @@ ShaderResult execute_program(const ShaderProgram& p,const ShaderBindings& bindin
     const auto& u=*bindings.uniforms;
     std::array<ShaderVec,64> r{};
     if(p.vertex)r[0][0]=float(vertex_index);
-    else if(in)std::copy(in->begin(),in->end(),r.begin());
+    else if(in)for(unsigned j=0;j<16;++j)if(p.input_read_mask&(1u<<j))r[j]=(*in)[j];
     ShaderResult result;
     bool predicate=false,have_full=false;
     int address=0;

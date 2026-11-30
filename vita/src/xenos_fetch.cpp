@@ -115,19 +115,21 @@ TextureFetch texture_fetch(const GpuRing& ring,unsigned slot){
     // filtering, bias and an address for unused mips do not change level 0.
     if((v[0]&3)!=2||(v[0]&0x3fcu)||(v[1]&0x400u)||((v[5]>>9)&3)!=1)
         throw std::invalid_argument("unsupported texture type/signedness/dimension");
-    if((v[3]&1)||(v[3]&0x0007e000u)||(v[3]>>31)||(v[5]&0x800u))
-        throw std::invalid_argument("unsupported texture integer/exponent/storage border/packed mip state");
+    if((v[3]&1)||(v[3]&0x0007e000u)||(v[3]>>31))
+        throw std::invalid_argument("unsupported texture integer/exponent/storage border state");
     const unsigned mip=(v[3]>>23)&3,aniso=(v[3]>>25)&7;
-    if(mip==3||((v[4]>>2)&15)||(mip!=2&&((v[4]>>6)&15)))
+    // A missing mip address means base level only (ReXGlue GetSubresourcesFromFetchConstant).
+    if(mip==3||((v[5]&0xfffff000u)&&(((v[4]>>2)&15)||(mip!=2&&((v[4]>>6)&15)))))
         throw std::invalid_argument("active texture mip chain");
     if(aniso>1)throw std::invalid_argument("active anisotropic texture filter");
-    if((v[5]&4u)||((v[5]&3u)>1u))
-        throw std::invalid_argument("unsupported BC alpha override or YUV border color");
+    if((v[5]&3u)>1u)
+        throw std::invalid_argument("unsupported YUV border color");
     TextureFetch f{};
     f.physical=v[1]&0xfffff000u;f.endian=(v[1]>>6)&3;
     f.width=(v[2]&8191)+1;f.height=((v[2]>>13)&8191)+1;
     f.pitch=((v[0]>>22)&511)*32;f.tiled=(v[0]>>31)!=0;
     f.swizzle=(v[3]>>1)&4095;
+    f.packed=bool(v[5]&0x800u);f.force_bc_alpha=bool(v[5]&4u);
     f.address_u=address((v[0]>>10)&7);f.address_v=address((v[0]>>13)&7);
     auto mag=(v[3]>>19)&3,min=(v[3]>>21)&3;
     if(mag>1||min>1)throw std::invalid_argument("unsupported min/mag filter");
@@ -183,7 +185,7 @@ uint32_t xenos_tiled_offset(uint32_t x,uint32_t y,uint32_t pitch,uint32_t bytes)
            ((linear&224)<<3)|((y/16%2)<<11)|((linear&~255u)<<4);
 }
 namespace {
-struct TextureLayout {uint32_t cols,rows,unit,pitch_blocks,row_bytes,span;};
+struct TextureLayout {uint32_t cols,rows,unit,pitch_blocks,row_bytes,span,offset_x,offset_y;};
 TextureLayout layout(const TextureFetch& f){
     if(!bounded_surface(f.width,f.height)||f.pitch<f.width||f.pitch>16352||f.endian>3)
         throw std::invalid_argument("texture decode descriptor");
@@ -192,19 +194,28 @@ TextureLayout layout(const TextureFetch& f){
     uint32_t bw=bc?4:1,unit=texture_unit(f.format);
     uint32_t cols=(f.width+bw-1)/bw,rows=(f.height+bw-1)/bw;
     uint32_t pitch_blocks=(f.pitch+bw-1)/bw;
+    // ReXGlue GetGuestTextureLayout aligns base pitch in blocks, not texels.
+    pitch_blocks=align_up(pitch_blocks,32);
     uint32_t row_bytes=pitch_blocks*unit;
-    if(f.tiled){pitch_blocks=align_up(pitch_blocks,32);row_bytes=pitch_blocks*unit;}
-    else row_bytes=align_up(row_bytes,256);
-    uint64_t span=f.tiled?uint64_t(align_up(rows,32))*row_bytes:uint64_t(rows-1)*row_bytes+align_up(cols*unit,4);
+    if(!f.tiled)row_bytes=align_up(row_bytes,256);
+    uint32_t ox=0,oy=0;
+    if(f.packed&&std::min(f.width,f.height)<=16){
+        // Level zero of a packed tail: Xenos stores it 16 texels along
+        // the short axis (block units for BC), even without resident mips.
+        auto logceil=[](uint32_t n){unsigned l=0;for(--n;n;n>>=1)++l;return l;};
+        if(logceil(f.width)>logceil(f.height))oy=16/bw;else ox=16/bw;
+    }
+    if(cols+ox>pitch_blocks)throw std::invalid_argument("packed texture row extent");
+    uint64_t span=f.tiled?uint64_t(align_up(rows+oy,32))*row_bytes:uint64_t(rows+oy-1)*row_bytes+align_up((cols+ox)*unit,4);
     if(f.tiled)span=(span+4095)&~uint64_t(4095);
     if(!span||span>max_texture_bytes||uint64_t(f.physical)+span>0x20000000)
         throw std::invalid_argument("texture fetch storage extent");
-    return {cols,rows,unit,pitch_blocks,row_bytes,uint32_t(span)};
+    return {cols,rows,unit,pitch_blocks,row_bytes,uint32_t(span),ox,oy};
 }
 }
 uint32_t texture_extent(const TextureFetch& f){return layout(f).span;}
 Texture read_texture(const GpuRing& ring,const TextureFetch& f){
-    auto [cols,rows,unit,pitch_blocks,row_bytes,span]=layout(f);
+    auto [cols,rows,unit,pitch_blocks,row_bytes,span,ox,oy]=layout(f);
     auto raw=ring.physical_read(f.physical,span);
     Texture tex;
     if(f.format==TextureFormat::rgba8||f.format==TextureFormat::d24s8){
@@ -213,7 +224,7 @@ Texture read_texture(const GpuRing& ring,const TextureFetch& f){
         tex={f.width,f.height,std::vector<uint32_t>(size_t(cols)*rows)};
         for(uint32_t y=0;y<rows;++y)for(uint32_t x=0;x<cols;){
             unsigned count=std::min(4u,cols-x);
-            uint32_t at=f.tiled?xenos_tiled_offset(x,y,pitch_blocks,4):y*row_bytes+x*4;
+            uint32_t at=f.tiled?xenos_tiled_offset(x+ox,y+oy,pitch_blocks,4):(y+oy)*row_bytes+(x+ox)*4;
             if(uint64_t(at)+count*4>span)throw std::invalid_argument("RGBA tiled extent");
             auto dst=tex.rgba.data()+size_t(y)*cols+x;
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
@@ -228,7 +239,7 @@ Texture read_texture(const GpuRing& ring,const TextureFetch& f){
         // untile individual blocks; RGB565 decoder uses big-endian words.
         std::vector<uint8_t> linear(size_t(cols)*rows*unit);
         for(uint32_t y=0;y<rows;++y)for(uint32_t x=0;x<cols;++x){
-            uint32_t at=f.tiled?xenos_tiled_offset(x,y,pitch_blocks,unit):y*row_bytes+x*unit;
+            uint32_t at=f.tiled?xenos_tiled_offset(x+ox,y+oy,pitch_blocks,unit):(y+oy)*row_bytes+(x+ox)*unit;
             auto dst=linear.data()+(size_t(y)*cols+x)*unit;
             for(uint32_t i=0;i<unit;++i){
                 uint32_t lane=(at+i)^endian_xor[f.endian];
@@ -248,6 +259,8 @@ Texture read_texture(const GpuRing& ring,const TextureFetch& f){
         uint32_t r=(px>>16)&255,b=px&255;
         px=r|(px&0xff00)|(b<<16)|(b<<24);
     }
+    if(f.force_bc_alpha&&(f.format>=TextureFormat::bc1&&f.format<=TextureFormat::bc3))
+        for(auto& px:tex.rgba)px|=0xff000000u;
     if(f.swizzle!=0x688u)for(auto& px:tex.rgba){
         uint32_t value=0;
         for(unsigned i=0;i<4;++i){

@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <chrono>
 #include <stdexcept>
 namespace vita_recomp::render {
 namespace {
@@ -9,6 +10,15 @@ uint32_t need(const GpuRing& r,uint32_t n){
     uint32_t value;if(!r.read_register(n,value))throw std::invalid_argument("missing EDRAM register");return value;
 }
 struct Rect {uint32_t x0,y0,x1,y1;};
+using RenderClock=std::chrono::steady_clock;
+uint64_t elapsed_us(RenderClock::time_point start){
+    return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(RenderClock::now()-start).count());
+}
+struct RenderTimer {
+    uint64_t& total;
+    RenderClock::time_point start=RenderClock::now();
+    ~RenderTimer(){total+=elapsed_us(start);}
+};
 bool same_sample_layout(const TargetSpec& a,const TargetSpec& b){
     return a.color_base==b.color_base&&a.depth_base==b.depth_base&&
         (a.pitch<<(a.samples_log2==2))==(b.pitch<<(b.samples_log2==2))&&
@@ -132,6 +142,7 @@ struct PhysicalPlane {
     }
 };
 uint32_t expand_color_mask(uint16_t writes){
+    if((writes&15u)==15u)return 0xffffffffu;
     uint32_t mask=0;for(unsigned c=0;c<4;++c)if(writes&(1u<<c))mask|=255u<<(8*c);return mask;
 }
 uint32_t depth_word(float z,uint8_t stencil){
@@ -155,8 +166,8 @@ void EdramBacking::write(size_t address,uint32_t value,uint32_t mask,uint32_t in
     if(address>=tile_count*tile_words)throw std::invalid_argument("EDRAM backing write extent");
     auto& tile=tiles_[address/tile_words];auto word=address%tile_words;
     if(!tile){tile=std::make_unique<Tile>();++allocated_;}
-    auto prior=tile->valid[word]?tile->words[word]:initial;
-    tile->words[word]=(prior&~mask)|(value&mask);tile->valid.set(word);
+    if(mask==0xffffffffu)tile->words[word]=value;
+    else{auto prior=tile->valid[word]?tile->words[word]:initial;tile->words[word]=(prior&~mask)|(value&mask);}tile->valid.set(word);
 }
 ReferenceTargetRenderer::Entry& ReferenceTargetRenderer::open_target(const TargetSpec& t){
     validate_target(t);
@@ -249,6 +260,9 @@ std::shared_ptr<const Texture> ReferenceTargetRenderer::resolve_samples(const Ta
         if(select<4)first=select;
         else {first=select==5?2:0;count=is_depth?1:(select==6?4:2);}
     }
+    // The representative raster surface starts from sample zero and all
+    // writes update it. Its color is already the exact sample-zero image.
+    if(!is_depth&&first==0&&count==1)return capture(t);
     auto out=std::make_shared<Texture>(Texture{t.width,t.height,std::vector<uint32_t>(size_t(t.width)*t.height)});
     const PhysicalPlane plane(t,is_depth);
     for(uint32_t y=0;y<t.height;++y)for(uint32_t x=0;x<t.width;++x){
@@ -256,6 +270,7 @@ std::shared_ptr<const Texture> ReferenceTargetRenderer::resolve_samples(const Ta
         auto dirty=backing_?s.writes[i]:uint16_t(0xff1f);
         uint32_t value=is_depth?depth_word(s.depth[i],s.stencil[i]):s.color.rgba[i];
         uint32_t mask=is_depth?depth_mask(dirty):expand_color_mask(dirty);
+        if(!backing_||mask==0xffffffffu){out->rgba[i]=value;continue;}
         unsigned channels[4]{};
         for(unsigned n=0;n<count;++n){
             uint32_t raw=backing_?backing_->read(plane.address(x,y,first+n),is_depth?initial_depth:initial_color):value;
@@ -310,6 +325,7 @@ bool EdramBridge::synchronize(){
     if(!active_)throw std::logic_error("EDRAM work without target");
     auto entry=find(*active_);
     if(!entry)throw std::logic_error("EDRAM work without mapping");
+    RenderTimer timer{submit_us_};
     Frame frame;
     try{frame=pending_.finish();}
     catch(const std::exception& e){throw std::runtime_error(std::string("retirement frame: ")+e.what());}
@@ -322,12 +338,18 @@ bool EdramBridge::synchronize(){
     return true;
 }
 bool EdramBridge::present(const GpuRing& r,uint32_t physical,uint32_t w,uint32_t h){
+    const auto start=RenderClock::now();
     std::shared_ptr<const Texture> image;
     try{image=pending_.scanout(r,scanout_fetch(r,physical,w,h));}
     catch(const std::invalid_argument&){return false;}
     catch(const Fault&){return false;}
     // GPU submission has already been synchronized by the ordered swap
     // packet. Native presentation errors propagate, never advance the cursor.
+    // Sparse scanout samples distinguish a uniform guest frontbuffer
+    // from a bad native upload without a costly full-frame GPU readback.
+    uint32_t center=image->rgba[size_t(h/2)*w+w/2],different=0;
+    if(log_)for(unsigned y=0;y<8;++y)for(unsigned x=0;x<8;++x)
+        different+=image->rgba[size_t((uint64_t(y)*h)/8)*w+(uint64_t(x)*w)/8]!=center;
     const auto& scale=r.scaler();
     if(scale.active()){
         // Scaler coordinates are in guest frontbuffer/display units. A
@@ -346,9 +368,17 @@ bool EdramBridge::present(const GpuRing& r,uint32_t physical,uint32_t w,uint32_t
         f.draws[0].filter=Filter::linear;
         if(!backend_.present_frame(f))return false;
     }else if(!backend_.present(std::move(image)))return false;
-    ++presents_;return true;
+    ++presents_;present_us_+=elapsed_us(start);++timed_frames_;
+    if(log_&&(presents_<=5||presents_%30==0)){
+        std::fprintf(log_,"GPU FRAME %u %ux%u center=%08x sample_diff=%u/64 avg_us draw=%u submit=%u resolve=%u scanout=%u decodes=%u resolve_hits=%u\n",
+            unsigned(presents_),w,h,center,different,unsigned(draw_us_/timed_frames_),unsigned(submit_us_/timed_frames_),
+            unsigned(resolve_us_/timed_frames_),unsigned(present_us_/timed_frames_),unsigned(texture_decodes()),unsigned(resolved_texture_hits()));
+        std::fflush(log_);draw_us_=submit_us_=resolve_us_=present_us_=0;timed_frames_=0;
+    }
+    return true;
 }
 bool EdramBridge::draw(const GpuRing& r,const GpuRing::DrawPacket& packet){
+    RenderTimer timer{draw_us_};
     error_="EDRAM mode/target";
     try{
         auto mode=need(r,0x2208);
@@ -436,6 +466,7 @@ bool EdramBridge::draw(const GpuRing& r,const GpuRing::DrawPacket& packet){
     }catch(const std::invalid_argument& e){error_=e.what();return false;}
 }
 bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
+    RenderTimer timer{resolve_us_};
     uint32_t control=need(r,0x2318),base=need(r,0x2319);
     // The D3D driver uses command 3 (null) in a no-destination copy
     // sequence. Only the proven no-copy/no-clear form is accepted:

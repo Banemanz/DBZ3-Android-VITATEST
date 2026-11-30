@@ -169,8 +169,10 @@ int main(int argc,char** argv){
     // Mounted media I/O uses only registered paths; PPC pointers are decoded
     // as guest big-endian fields, and duplicated handles share position.
     {
-        GuestMemory m(512*1024);m.commit(0x20000,8192);
-        KernelObjects obj(m);obj.mount_read_only("game:",dest.string(),{"first.bin","data/other.bin"});
+        GuestMemory m(512*1024);m.commit(0x20000,8192);m.commit(0x30000,4096);m.commit(0x50000,4096);
+        std::vector<uint8_t> bytes(5000);for(size_t i=0;i<bytes.size();++i)bytes[i]=uint8_t(i*13);
+        write(dest/"scatter.bin",bytes);
+        KernelObjects obj(m);obj.mount_read_only("game:",dest.string(),{"first.bin","data/other.bin","scatter.bin"});
         constexpr uint32_t base=0x20000,desc=base+32,attrs=base+48,name=base+96,ios=base+128;
         auto path=[&](const std::string& text){
             m.write(name,text.data(),text.size());m.store<uint16_t>(desc,uint16_t(text.size()));
@@ -197,6 +199,52 @@ int main(int argc,char** argv){
         check(call(0xdf,{base+12,0x80000000,attrs,ios,0})==0xc000000d,"guest traversal rejected");
         path("game:/unregistered.bin");
         check(call(0xdf,{base+12,0x80000000,attrs,ios,0})==0xc0000034,"unregistered path not exposed");
+        path("game:/");
+        check(call(0xdf,{base+12,0x80000000,attrs,ios,1})==0,"open catalog root directory");
+        auto dir=m.load<uint32_t>(base+12);
+        check(call(0xe4,{dir,0,0,0,ios,base+1024,128,0,1})==0&&m.read_string(base+1088,4)=="data"&&m.load<uint32_t>(base+1080)==0x11,"directory emits child folder");
+        path("*.bin");
+        check(call(0xe4,{dir,0,0,0,ios,base+1024,128,desc,1})==0&&m.read_string(base+1088,9)=="first.bin"&&m.load<uint64_t>(base+1064)==3,"directory wildcard returns matching file");
+        check(call(0xe4,{dir,0,0,0,ios,base+1024,128,0,0})==0&&m.read_string(base+1088,11)=="scatter.bin"&&m.load<uint64_t>(base+1064)==5000,"directory cursor continues filter");
+        check(call(0xe4,{dir,0,0,0,ios,base+1024,128,0,0})==0x80000006,"directory exhaustion status");
+        check(call(0xef,{dir,ios,base+1024,24,3})==0&&m.load<uint64_t>(base+1024)==4&&m.load<uint64_t>(base+1032)==0&&m.load<uint32_t>(base+1044)==512,"read-only volume capacity from catalog");
+        path("game:/scatter.bin");
+        check(call(0xdf,{base+16,0x80000000,attrs,ios,0x40})==0,"open scatter source");
+        auto scatter=m.load<uint32_t>(base+16);
+        m.store<uint32_t>(base+700,0x50000);m.store<uint32_t>(base+704,0x30000);
+        check(call(0xf1,{scatter,0,0,0,ios,base+700,6000,0})==0&&m.load<uint32_t>(ios+4)==5000&&
+              !std::memcmp(m.raw_read(0x50000,4096),bytes.data(),4096)&&
+              !std::memcmp(m.raw_read(0x30000,904),bytes.data()+4096,904),"scatter read noncontiguous guest pages and partial EOF");
+        m.store<uint64_t>(base+720,0);m.store<uint32_t>(base+704,0x30001);
+        check(call(0xf1,{scatter,0,0,0,ios,base+700,5000,base+720})==0xc000000d,"scatter rejects unaligned segment before I/O");
+        const auto savedir=tmp.dir/"save";obj.mount_save("save:",savedir.string());
+        path("save:/profile.bin");
+        check(call(0xd2,{base+20,0xc0000000,attrs,ios,0,0,0,2,0x40})==0&&m.load<uint32_t>(ios+4)==2,"create separate writable save");
+        auto save=m.load<uint32_t>(base+20);
+        m.write(base+800,"hello",5);
+        check(call(0xff,{save,0,0,0,ios,base+800,5,0})==0&&m.load<uint32_t>(ios+4)==5,"write save through guest handle");
+        check(call(0xdb,{save,ios})==0,"flush actual save file");
+        m.store<uint64_t>(base+720,0);
+        check(call(0xf0,{save,0,0,0,ios,base+810,5,base+720})==0&&m.read_string(base+810,5)=="hello","read persisted save payload");
+        m.store<uint32_t>(base+704,0x30000);
+        check(call(0x100,{save,0,0,0,ios,base+700,5000,base+720})==0&&m.load<uint32_t>(ios+4)==5000,"write gather across disjoint guest pages");
+        check(call(0xe8,{save,ios,base+1024,24,5})==0&&m.load<uint64_t>(base+1032)==5000,"save reports real length");
+        m.store<uint64_t>(base+720,SaveFile::max_bytes);
+        check(call(0xff,{save,0,0,0,ios,base+800,1,base+720})==0xc000007f,"save rejects oversized write");
+        call(0xcf,{save});
+        check(call(0xdf,{base+20,0x80000000,attrs,ios,0x40})==0,"open existing save read-only");
+        save=m.load<uint32_t>(base+20);
+        check(call(0xff,{save,0,0,0,ios,base+800,1,0})==0xc0000022,"read-only save handle denies write");
+        check(call(0xff,{h,0,0,0,ios,base+800,1,0})==0xc0000022,"disc media denies write");
+        call(0xcf,{save});
+        path("save:/../first.bin");
+        check(call(0xd2,{base+20,0x40000000,attrs,ios,0,0,0,5,0x40})==0xc000000d,"save traversal rejected");
+        path("save:/nested/file.bin");
+        check(call(0xd2,{base+20,0x40000000,attrs,ios,0,0,0,5,0x40})==0xc000000d,"save nested path rejected");
+        std::filesystem::create_symlink(dest/"first.bin",savedir/"link.bin");
+        path("save:/link.bin");
+        check(call(0xd2,{base+20,0x40000000,attrs,ios,0,0,0,5,0x40})==0xc0000022&&ReadOnlyDisc((dest/"first.bin").string()).size()==3,"save rejects symlink without modifying original");
+        call(0xcf,{dir});call(0xcf,{scatter});
         call(0xcf,{h});call(0xcf,{d});call(0xcf,{m.load<uint32_t>(base+8)});
     }
     // Host reference consumes the same indexed packet as native GXM.
@@ -205,6 +253,10 @@ int main(int argc,char** argv){
         auto pixels=render::reference_draw(frame);
         check(pixels.size()==960*544&&pixels[0]!=pixels[543*960],"544p gradient packet");
         check(pixels[270*960+480]!=pixels[160*960+120],"texture and layered geometry drawn");
+        std::vector<uint32_t> padded(render::display_pitch*render::height,0xffaa55cc);
+        for(unsigned y=0;y<render::height;++y)std::copy_n(pixels.data()+y*render::width,render::width,padded.data()+y*render::display_pitch);
+        auto status=render::status_frame(padded.data(),render::display_pitch);
+        check(render::reference_draw(status)==pixels,"status texture strips display padding and preserves pixels");
         auto bad=frame;bad.indices[0]=65535;
         rejects([&]{render::validate(bad);},"reject invalid GPU indices");
         bad=frame;bad.texture.width=65535;

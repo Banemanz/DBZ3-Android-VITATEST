@@ -57,7 +57,7 @@ void KernelModule::load(const XexLayout& layout,const std::string& name){
         // Advertise the original imported ABI version, NOT a claim that
         // every service from that kernel version has been implemented.
         for(const auto& library:layout.libraries)if(library.name=="xboxkrnl.exe"&&library.version){
-            auto value=library.version;
+            auto value=library.version;version_=value;
             memory_.store<uint16_t>(module+0x120,uint16_t(value>>28));
             memory_.store<uint16_t>(module+0x122,uint16_t((value>>24)&15));
             memory_.store<uint16_t>(module+0x124,uint16_t((value>>8)&0xffff));

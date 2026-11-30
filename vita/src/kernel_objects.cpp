@@ -52,31 +52,82 @@ std::string normalize(std::string name,bool path){
 }
 }
 void KernelObjects::set_bootstrap_thread(uint32_t p){
-    thread_=std::make_shared<Object>(Kind::thread);thread_->guest=p;guest_objects_[p]=thread_;
+    auto obj=std::make_shared<Object>(Kind::thread);obj->guest=p;
+    guest_objects_[p]=obj;threads_[p]=obj;bootstrap_thread_=p;
+}
+uint32_t KernelObjects::register_thread(uint32_t p){
+    auto obj=std::make_shared<Object>(Kind::thread);obj->guest=p;
+    auto h=handle(obj);
+    if(h){guest_objects_[p]=obj;threads_[p]=obj;}
+    return h;
+}
+uint32_t KernelObjects::thread_address(uint32_t h)const {
+    auto o=lookup(h);return o&&o->kind==Kind::thread?o->guest:0;
+}
+bool KernelObjects::reap_thread(uint32_t p){
+    auto it=threads_.find(p);
+    if(it==threads_.end()||p==bootstrap_thread_||it->second.use_count()!=1)return false;
+    threads_.erase(it);guest_objects_.erase(p);return true;
+}
+void KernelObjects::discard_thread(uint32_t p,uint32_t h){
+    handles_.erase(h);threads_.erase(p);guest_objects_.erase(p);
 }
 void KernelObjects::mount_read_only(const std::string& prefix,const std::string& root,
                                      const std::vector<std::string>& paths){
     auto p=normalize(prefix,false);
     if(p.empty()||p.back()!=':'||p.find('/')!=std::string::npos)throw std::invalid_argument("invalid mount prefix");
+    if(volumes_.count(p)||save_roots_.count(p))throw std::invalid_argument("duplicate mount prefix");
     std::map<std::string,std::string> pending;
+    std::map<std::string,std::map<std::string,Entry>> dirs;
+    dirs[p];uint64_t total=0;
     for(const auto& rel:paths){
         auto n=normalize(rel,true);
         if(n.find(':')!=std::string::npos||rel.find('\\')!=std::string::npos||rel.front()=='/'||rel.back()=='/')
             throw std::invalid_argument("invalid relative mount path");
         auto absolute=root+"/"+rel;
         ReadOnlyDisc probe(absolute);
-        (void)probe;
+        auto bytes=probe.size();
+        if(bytes>UINT64_MAX-4095||total>UINT64_MAX-((bytes+4095)&~4095ull))throw std::invalid_argument("mount size overflow");
+        total+=(bytes+4095)&~4095ull;
         auto key=p+"/"+n;
         if(files_.count(key)||!pending.emplace(key,absolute).second)throw std::invalid_argument("duplicate mount file");
+        std::string parent=p;
+        for(size_t start=0;;){
+            auto slash=n.find('/',start);bool directory=slash!=std::string::npos;
+            auto component=n.substr(start,directory?slash-start:slash);
+            auto display=rel.substr(start,directory?slash-start:slash);
+            auto& list=dirs[parent];auto it=list.find(component);
+            if(it!=list.end()){
+                if(!directory||!it->second.directory)throw std::invalid_argument("file/directory collision");
+            }else list.emplace(component,Entry{display,directory?0:bytes,directory});
+            if(!directory)break;
+            parent+="/"+component;dirs[parent];start=slash+1;
+        }
     }
-    files_.merge(pending);
+    std::map<std::string,std::vector<Entry>> packed;
+    for(auto& dir:dirs){
+        auto& list=packed[dir.first];
+        for(auto& entry:dir.second)list.push_back(std::move(entry.second));
+    }
+    files_.merge(pending);directories_.merge(packed);volumes_[p]=total;
+
+}
+void KernelObjects::mount_save(const std::string& prefix,const std::string& root){
+    auto p=normalize(prefix,false);
+    if(p.empty()||p.back()!=':'||p.find('/')!=std::string::npos||volumes_.count(p)||save_roots_.count(p))
+        throw std::invalid_argument("invalid save mount");
+    if(!SaveFile::prepare_root(root))throw std::runtime_error("cannot prepare separate save folder");
+    save_roots_[p]=root;
 }
 uint32_t KernelObjects::handle(Ptr object){
     if(!object||handles_.size()>=4096||next_handle_>=0xfffffffc)return 0;
     auto h=next_handle_;next_handle_+=4;handles_.emplace(h,std::move(object));return h;
 }
 KernelObjects::Ptr KernelObjects::lookup(uint32_t h)const {
-    if(h==0xfffffffe)return thread_;
+    if(h==0xfffffffe){
+        auto it=threads_.find(scheduler_?scheduler_->current():bootstrap_thread_);
+        return it==threads_.end()?nullptr:it->second;
+    }
     auto i=handles_.find(h);return i==handles_.end()?nullptr:i->second;
 }
 void KernelObjects::init_dispatcher(uint32_t a,uint8_t type,uint32_t s,uint32_t limit){
@@ -129,19 +180,25 @@ std::string KernelObjects::object_name(uint32_t attrs,bool path) const {
     if(root&&root!=0xfffffffd)throw std::invalid_argument("relative root handle unsupported");
     auto desc=memory_.load<uint32_t>(attrs+4);
     if(!desc)return {};
+    auto name=ansi_name(desc);
+    if(path&&name.rfind("\\??\\",0)==0)name.erase(0,4);
+    auto value=normalize(name,path);
+    if(path&&value.size()>1&&value.back()=='/')value.pop_back();
+    return value;
+}
+std::string KernelObjects::ansi_name(uint32_t desc)const{
+    if(!desc)return {};
     memory_.raw_read(desc,8,4);
     auto len=memory_.load<uint16_t>(desc),max=memory_.load<uint16_t>(desc+2);
     auto ptr=memory_.load<uint32_t>(desc+4);
     if(len>max||len>1024||(!ptr&&len))throw std::invalid_argument("invalid ANSI descriptor");
     if(!len)return {};
-    auto name=memory_.read_string(ptr,len);
-    // Xbox DOS namespace alias. No native device paths are exposed.
-    if(path&&name.rfind("\\??\\",0)==0)name.erase(0,4);
-    return normalize(name,path);
+    return memory_.read_string(ptr,len);
 }
 uint32_t KernelObjects::wait(const std::vector<Ptr>& objects,bool any,uint32_t time,uint32_t alertable){
     if(objects.empty()||objects.size()>64)return invalid;
-    if(alertable)return unsupported; // APC delivery is not implemented.
+    if(alertable&&(!scheduler_||!apc_pending_))return unsupported;
+    const uint32_t waiter=scheduler_?scheduler_->current():0;
     std::set<const Object*> unique;std::set<uint32_t> addresses;
     for(auto& o:objects){
         if(!o)return invalid_handle;
@@ -151,16 +208,22 @@ uint32_t KernelObjects::wait(const std::vector<Ptr>& objects,bool any,uint32_t t
         if(o.kind==Kind::semaphore)signal(o,state(o)-1);
         else if(o.kind==Kind::event&&memory_.load<uint8_t>(o.guest)==1)signal(o,0);
     };
-    if(any){
-        for(size_t i=0;i<objects.size();++i)if(state(*objects[i])){consume(*objects[i]);return uint32_t(i);}
-    }else if(std::all_of(objects.begin(),objects.end(),[&](const Ptr& o){return state(*o)!=0;})){
-        for(auto& o:objects)consume(*o);
-        return success;
-    }
-    // No scheduler yet: an unsignaled infinite wait cannot make progress.
-    // Finite waits still respect their duration; huge waits are explicit.
+    auto ready=[&]()->std::optional<uint32_t>{
+        if(alertable&&apc_pending_(waiter))return 0xc0;
+        if(any){
+            for(size_t i=0;i<objects.size();++i)if(state(*objects[i])){consume(*objects[i]);return uint32_t(i);}
+        }else if(std::all_of(objects.begin(),objects.end(),[&](const Ptr& o){return state(*o)!=0;})){
+            for(auto& o:objects)consume(*o);
+            return success;
+        }
+        return {};
+    };
+    if(auto r=ready())return *r;
+    GuestScheduler::Deadline deadline;
+    if(time)deadline=GuestScheduler::after_ticks(delay_ticks(memory_.load<uint64_t>(time)));
+    if(scheduler_)return scheduler_->wait(ready,deadline);
     if(!time)return unsupported;
-    uint64_t ticks=delay_ticks(memory_.load<uint64_t>(time));
+    auto ticks=delay_ticks(memory_.load<uint64_t>(time));
     if(ticks>600000000ull)return unsupported;
     sleep_ticks(ticks);return timeout;
 }
@@ -173,48 +236,106 @@ uint32_t KernelObjects::open(const KernelArgs& a,bool create){
     memory_.raw_write(a[0],4,4);if(a[3])memory_.raw_write(a[3],8,4);
     memory_.store<uint32_t>(a[0],UINT32_MAX);
     uint32_t disposition=create?a[7]:1,options=create?a[8]:a[4];
-    // Read-only mount: FILE_OPEN or FILE_OPEN_IF for existing files only.
-    // Deny all write/delete access, directory creation, and overwrite.
-    if((a[1]&0x500d0116u)||(disposition!=1&&disposition!=3)||(options&(0x1u|0x1000u)))
-        return iosb(a[3],denied,0);
     std::string path;
     try{path=object_name(a[2],true);}catch(const std::invalid_argument&){return iosb(a[3],invalid,0);}
-    auto f=files_.find(path);
-    if(f==files_.end())return iosb(a[3],not_found,0);
-    auto obj=std::make_shared<Object>(Kind::file);
-    try{obj->file=std::make_unique<ReadOnlyDisc>(f->second);}catch(const std::exception&){return iosb(a[3],io_error,0);}
+    auto slash=path.find('/');
+    auto root=save_roots_.find(path.substr(0,slash));
+    if(root!=save_roots_.end()){
+        if(slash==std::string::npos||(options&(1u|0x1000u))||(a[1]&0x10010004u))return iosb(a[3],denied,0);
+        bool read=(a[1]&0x80000001u)!=0,write=(a[1]&0x40000002u)!=0;
+        // Reserve handle capacity before opening a create/overwrite request.
+        if(handles_.size()>=4096||next_handle_>=0xfffffffc)return iosb(a[3],no_memory,0);
+        uint32_t status=0,information=0;
+        auto obj=std::make_shared<Object>(Kind::file);obj->path=path;
+        obj->save=SaveFile::open(root->second,path.substr(slash+1),disposition,read,write,status,information);
+        if(!obj->save)return iosb(a[3],status,0);
+        auto h=handle(obj);if(!h)return iosb(a[3],no_memory,0);
+        memory_.store<uint32_t>(a[0],h);return iosb(a[3],success,information);
+    }
+    // All original-media paths remain read-only.
+    if((a[1]&0x500d0116u)||(disposition!=1&&disposition!=3)||(options&0x1000u))
+        return iosb(a[3],denied,0);
+    auto f=files_.find(path);bool directory=directories_.count(path)!=0;
+    if(f==files_.end()&&!directory)return iosb(a[3],not_found,0);
+    if((directory&&(options&0x40u))||(!directory&&(options&1u)))return iosb(a[3],directory?0xc00000ba:0xc0000103,0);
+    auto obj=std::make_shared<Object>(Kind::file);obj->directory=directory;obj->path=path;
+    if(!directory){
+        try{obj->file=std::make_unique<ReadOnlyDisc>(f->second);}catch(const std::exception&){return iosb(a[3],io_error,0);}
+    }
     auto h=handle(obj);if(!h)return iosb(a[3],no_memory,0);
     memory_.store<uint32_t>(a[0],h);
     return iosb(a[3],success,1); // FILE_OPENED
 }
-uint32_t KernelObjects::read_file(const KernelArgs& a){
+uint32_t KernelObjects::read_file(const KernelArgs& a,bool scatter,bool write){
     if(a[4])memory_.raw_write(a[4],8,4);
     auto f=lookup(a[0]);auto ev=a[1]?lookup(a[1]):nullptr;
     if(!f||f->kind!=Kind::file||(a[1]&&(!ev||ev->kind!=Kind::event)))return iosb(a[4],invalid_handle,0);
-    if(a[2]&~1u)return iosb(a[4],unsupported,0);
-    if(!a[6]){if(ev)signal(*ev,1);return iosb(a[4],success,0);}
+    if(f->directory)return iosb(a[4],0xc00000ba,0);
+    if((write&&(!f->save||!f->save->writable()))||(!write&&f->save&&!f->save->readable()))
+        return iosb(a[4],denied,0);
+    uint32_t routine=a[2]&~1u;
+    if(routine&&(!apc_valid_||!apc_valid_(routine)))return iosb(a[4],unsupported,0);
+    auto complete=[&](uint32_t status,uint32_t done){
+        iosb(a[4],status,done);
+        if(ev)signal(*ev,1);
+        if(routine&&!apc_queue_(routine,a[3],a[4],0))return uint32_t(unsupported);
+        return status;
+    };
+    if(!a[6])return complete(success,0);
     uint64_t offset=a[7]?memory_.load<uint64_t>(a[7]):UINT64_MAX;
     if(offset==UINT64_MAX)offset=f->position;
     // Some callers specify FILE_USE_FILE_POINTER_POSITION (-2).
     if(offset==UINT64_MAX-1)offset=f->position;
-    if(offset>=f->file->size()){if(ev)signal(*ev,1);return iosb(a[4],eof,0);}
-    uint32_t n=uint32_t(std::min<uint64_t>(a[6],f->file->size()-offset));
-    if(uint64_t(a[5])+n>GuestMemory::address_limit)return iosb(a[4],invalid,0);
-    // Validate the complete range before disk access; no assumption that
-    // guest pages share contiguous host addresses.
-    for(uint64_t p=a[5];p<uint64_t(a[5])+n;){
-        memory_.raw_write(uint32_t(p),1);p=std::min<uint64_t>((p&~4095ull)+4096,uint64_t(a[5])+n);
+    uint32_t n=a[6];
+    if(write){
+        if(offset>SaveFile::max_bytes||n>SaveFile::max_bytes-offset)return iosb(a[4],0xc000007f,0);
+    }else{
+        auto size=f->file_size();
+        if(offset>=size)return complete(eof,0);
+        n=uint32_t(std::min<uint64_t>(n,size-offset));
+    }
+    // Build an explicit scatter list, or one logical contiguous range.
+    // Snapshot the segment array before touching any destination bytes.
+    std::vector<std::pair<uint32_t,uint32_t>> ranges;
+    if(scatter){
+        uint64_t count=(uint64_t(n)+4095)/4096;
+        if(count>16384||uint64_t(a[5])+count*4>GuestMemory::address_limit)return iosb(a[4],invalid,0);
+        for(uint32_t i=0,remaining=n;i<count;++i){
+            auto p=memory_.load<uint32_t>(a[5]+i*4);
+            auto bytes=std::min<uint32_t>(4096,remaining);
+            if(!p||(p&4095))return iosb(a[4],invalid,0);
+            ranges.emplace_back(p,bytes);remaining-=bytes;
+        }
+    }else ranges.emplace_back(a[5],n);
+    for(auto span:ranges){
+        if(uint64_t(span.first)+span.second>GuestMemory::address_limit)return iosb(a[4],invalid,0);
+        for(uint64_t p=span.first;p<uint64_t(span.first)+span.second;){
+            if(write)memory_.raw_read(uint32_t(p),1);else memory_.raw_write(uint32_t(p),1);
+            p=std::min<uint64_t>((p&~4095ull)+4096,uint64_t(span.first)+span.second);
+        }
     }
     std::array<uint8_t,16384> buffer{};
     uint32_t done=0;
     try{
-        while(done<n){auto count=std::min<uint32_t>(n-done,buffer.size());
-            f->file->read(offset+done,buffer.data(),count);
-            memory_.write(a[5]+done,buffer.data(),count);done+=count;
+        for(auto span:ranges){
+            for(uint32_t at=0;at<span.second;){
+                auto count=std::min<uint32_t>(span.second-at,buffer.size());
+                if(write){
+                    memory_.read(span.first+at,buffer.data(),count);
+                    count=uint32_t(f->save->write(offset+done,buffer.data(),count));
+                }else{
+                    if(f->save){
+                        count=uint32_t(f->save->read(offset+done,buffer.data(),count));
+                        if(!count){f->position=offset+done;return complete(done?success:eof,done);}
+                    }else f->file->read(offset+done,buffer.data(),count);
+                    memory_.write(span.first+at,buffer.data(),count);
+                }
+                at+=count;done+=count;
+            }
         }
-    }catch(const std::exception&){if(ev)signal(*ev,1);return iosb(a[4],io_error,done);}
+    }catch(const std::exception&){f->position=offset+done;return complete(io_error,done);}
     f->position=offset+done;
-    auto status=iosb(a[4],success,done);if(ev)signal(*ev,1);return status;
+    return complete(success,done);
 }
 void KernelObjects::network_info(uint32_t a,uint64_t size){
     std::array<uint8_t,56> zero{};memory_.write(a,zero.data(),zero.size());
@@ -237,13 +358,74 @@ uint32_t KernelObjects::file_info(const KernelArgs& a,bool set){
     if(a[4]==5){ // FileStandardInformation
         if(a[3]<24)return iosb(a[1],0xc0000004,0);
         std::array<uint8_t,24> zero{};memory_.write(a[2],zero.data(),zero.size());
-        auto size=f->file->size();memory_.store<uint64_t>(a[2],(size+4095)&~4095ull);
-        memory_.store<uint64_t>(a[2]+8,size);memory_.store<uint32_t>(a[2]+16,1);
+        auto size=f->file_size();memory_.store<uint64_t>(a[2],(size+4095)&~4095ull);
+        memory_.store<uint64_t>(a[2]+8,size);memory_.store<uint32_t>(a[2]+16,1);memory_.store<uint8_t>(a[2]+21,f->directory?1:0);
         return iosb(a[1],success,24);
     }
-    if(a[4]==34){if(a[3]<56)return iosb(a[1],0xc0000004,0);network_info(a[2],f->file->size());return iosb(a[1],success,56);}
+    if(a[4]==34){if(a[3]<56)return iosb(a[1],0xc0000004,0);network_info(a[2],f->file_size());if(f->save)memory_.store<uint32_t>(a[2]+48,0x80);if(f->directory)memory_.store<uint32_t>(a[2]+48,0x11);return iosb(a[1],success,56);}
     if(a[4]==17){if(a[3]<4)return iosb(a[1],0xc0000004,0);memory_.store<uint32_t>(a[2],0);return iosb(a[1],success,4);}
     return iosb(a[1],0xc0000003,0);
+}
+// ASCII wildcard matcher with bounded backtracking to the last '*'.
+static bool wildcard(const std::string& pattern,const std::string& name){
+    size_t i=0,j=0,star=std::string::npos,match=0;
+    while(j<name.size()){
+        if(i<pattern.size()&&(pattern[i]=='?'||pattern[i]==name[j])){++i;++j;}
+        else if(i<pattern.size()&&pattern[i]=='*'){star=i++;match=j;}
+        else if(star!=std::string::npos){i=star+1;j=++match;}
+        else return false;
+    }
+    while(i<pattern.size()&&pattern[i]=='*')++i;
+    return i==pattern.size();
+}
+uint32_t KernelObjects::directory_info(const KernelArgs& a){
+    auto obj=lookup(a[0]);auto event=a[1]?lookup(a[1]):nullptr;
+    if(!obj||obj->kind!=Kind::file||(a[1]&&(!event||event->kind!=Kind::event)))return iosb(a[4],invalid_handle,0);
+    if(!obj->directory)return iosb(a[4],0xc0000103,0);
+    if(a[2]&~1u)return iosb(a[4],unsupported,0);
+    if(a[4])memory_.raw_write(a[4],8,4);
+    if(a[6]<64)return iosb(a[4],0xc0000004,0);
+    if(a[7]){
+        try{
+            auto p=normalize(ansi_name(a[7]),false);
+            if(p.find_first_of("/\\:")!=std::string::npos)return iosb(a[4],invalid,0);
+            obj->pattern=p.empty()?"*":p;obj->dir_cursor=0;
+        }catch(const std::invalid_argument&){return iosb(a[4],invalid,0);}
+    }else if(a[8])obj->dir_cursor=0;
+    const auto& list=directories_.at(obj->path);
+    size_t i=obj->dir_cursor;
+    for(;i<list.size();++i)if(wildcard(obj->pattern,normalize(list[i].name,false)))break;
+    if(i==list.size()){if(event)signal(*event,1);return iosb(a[4],a[7]?0xc000000f:0x80000006,0);}
+    const auto& e=list[i];auto bytes=uint32_t(64+e.name.size());
+    if(a[6]<bytes)return iosb(a[4],0x80000005,0);
+    std::array<uint8_t,64> zero{};memory_.write(a[5],zero.data(),zero.size());
+    memory_.store<uint32_t>(a[5]+4,uint32_t(i+1));
+    memory_.store<uint64_t>(a[5]+40,e.bytes);memory_.store<uint64_t>(a[5]+48,(e.bytes+4095)&~4095ull);
+    memory_.store<uint32_t>(a[5]+56,e.directory?0x11:1);
+    memory_.store<uint32_t>(a[5]+60,uint32_t(e.name.size()));
+    memory_.write(a[5]+64,e.name.data(),e.name.size());obj->dir_cursor=i+1;
+    auto status=iosb(a[4],success,bytes);if(event)signal(*event,1);return status;
+}
+uint32_t KernelObjects::volume_info(const KernelArgs& a){
+    auto obj=lookup(a[0]);
+    if(!obj||obj->kind!=Kind::file)return iosb(a[1],invalid_handle,0);
+    if(a[1])memory_.raw_write(a[1],8,4);
+    unsigned bytes=0;const std::string fs=obj->save?"VITA-SAVE":"VITA-RO";
+    switch(a[4]){case 1:bytes=17;break;case 3:bytes=24;break;case 4:bytes=8;break;case 5:bytes=12+fs.size();break;default:return iosb(a[1],0xc0000003,0);}
+    if(a[3]<bytes)return iosb(a[1],0xc0000004,0);
+    std::array<uint8_t,24> zero{};memory_.write(a[2],zero.data(),bytes);
+    if(a[4]==3){
+        if(obj->save)return iosb(a[1],unsupported,0);
+        auto volume=obj->path.substr(0,obj->path.find('/'));
+        memory_.store<uint64_t>(a[2],volumes_.at(volume)/4096);
+        memory_.store<uint32_t>(a[2]+16,8);memory_.store<uint32_t>(a[2]+20,512);
+    }else if(a[4]==4){
+        memory_.store<uint32_t>(a[2],0x22);memory_.store<uint32_t>(a[2]+4,obj->save?0:2); // read-only device
+    }else if(a[4]==5){
+        memory_.store<uint32_t>(a[2],obj->save?2:0x80002);memory_.store<uint32_t>(a[2]+4,255);
+        memory_.store<uint32_t>(a[2]+8,uint32_t(fs.size()));memory_.write(a[2]+12,fs.data(),fs.size());
+    }
+    return iosb(a[1],success,bytes);
 }
 bool KernelObjects::invoke(uint16_t id,const KernelArgs& a,Result& r){
     r={};
@@ -313,20 +495,40 @@ bool KernelObjects::invoke(uint16_t id,const KernelArgs& a,Result& r){
             for(uint32_t i=0;i<a[0];++i){auto p=memory_.load<uint32_t>(a[1]+i*4);list.push_back(id==0xfe?lookup(p):native(p));}
             r.value=wait(list,a[2]==1,id==0xfe?a[5]:a[6],id==0xfe?a[4]:a[5]);break;}
         case 0x5a:{
-            if(a[1]||!a[2]){r.value=unsupported;break;}auto ticks=delay_ticks(memory_.load<uint64_t>(a[2]));
+            if(!a[2]||(a[1]&&(!scheduler_||!apc_pending_))){r.value=unsupported;break;}
+            auto ticks=delay_ticks(memory_.load<uint64_t>(a[2]));
+            if(scheduler_){
+                const auto waiter=scheduler_->current();
+                if(!ticks&&!a[1]){scheduler_->yield();break;}
+                r.value=scheduler_->wait([&]()->std::optional<uint32_t>{
+                    if(a[1]&&apc_pending_(waiter))return 0xc0;
+                    return {};
+                },GuestScheduler::after_ticks(ticks),success);break;
+            }
             if(ticks>600000000ull){r.value=unsupported;break;}sleep_ticks(ticks);break;}
         case 0xd2:case 0xdf:r.value=open(a,id==0xd2);break;
-        case 0xf0:r.value=read_file(a);break;
+        case 0xf0:case 0xf1:case 0xff:case 0x100:r.value=read_file(a,id==0xf1||id==0x100,id==0xff||id==0x100);break;
+        case 0xe4:r.value=directory_info(a);break;
+        case 0xef:r.value=volume_info(a);break;
         case 0xe7:{
             if(!a[0]||!a[1]){r.value=invalid;break;}
             std::string path;
             try{path=object_name(a[0],true);}catch(const std::invalid_argument&){r.value=invalid;break;}
-            auto f=files_.find(path);if(f==files_.end()){r.value=not_found;break;}
+            auto f=files_.find(path);if(f==files_.end()){
+                if(directories_.count(path)){network_info(a[1],0);memory_.store<uint32_t>(a[1]+48,0x11);break;}
+                auto slash=path.find('/');auto root=save_roots_.find(path.substr(0,slash));
+                if(root!=save_roots_.end()&&slash!=std::string::npos){
+                    uint32_t status=0,info=0;
+                    auto save=SaveFile::open(root->second,path.substr(slash+1),1,true,false,status,info);
+                    if(save){network_info(a[1],save->size());memory_.store<uint32_t>(a[1]+48,0x80);}
+                    r.value=status;break;
+                }
+                r.value=not_found;break;}
             uint64_t size;
             try{ReadOnlyDisc file(f->second);size=file.size();}catch(const std::exception&){r.value=io_error;break;}
             network_info(a[1],size);break;}
         case 0xe8:case 0xf7:r.value=file_info(a,id==0xf7);break;
-        case 0xdb:{auto o=lookup(a[0]);r.value=iosb(a[1],o&&o->kind==Kind::file?success:invalid_handle,0);break;}
+        case 0xdb:{auto o=lookup(a[0]);r.value=iosb(a[1],!o||o->kind!=Kind::file?invalid_handle:o->save&&!o->save->flush()?io_error:success,0);break;}
         default:return false;
     }
     return true;

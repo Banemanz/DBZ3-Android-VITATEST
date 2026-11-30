@@ -73,6 +73,14 @@ Frame test_scene(float phase){
          i==0?rgba(255,40,35):i==1?rgba(43,255,91):rgba(48,105,255),Material::color,Blend::opaque,false);
     validate(f);return f;
 }
+Frame status_frame(const uint32_t* pixels,uint32_t pitch){
+    if(!pixels||pitch<width||pitch>2048)throw std::invalid_argument("invalid status surface");
+    Frame f;
+    quad(f,-1,1,2,2,.5f,0xffffffff,Material::texture,Blend::opaque,false);
+    f.texture={width,height,std::vector<uint32_t>(size_t(width)*height)};
+    for(uint32_t y=0;y<height;++y)std::copy_n(pixels+size_t(y)*pitch,width,f.texture.rgba.data()+size_t(y)*width);
+    return f;
+}
 std::vector<uint32_t> reference_draw(const Frame& f,uint32_t w,uint32_t h){
     validate(f);if(!w||!h||w>2048||h>2048)throw std::invalid_argument("invalid reference target");
     std::vector<uint32_t> pixels(size_t(w)*h,0xff000000);

@@ -18,8 +18,7 @@ void range(uint32_t a,uint64_t n){
     if(uint64_t(a)+n>GuestMemory::address_limit)throw Fault(FaultCode::range,a,size_t(n));
 }
 }
-KernelAbi::Thread KernelAbi::bootstrap(const XexLayout& l,uint32_t stack_base,uint32_t state_base){
-    if(thread_.pcr)throw std::logic_error("bootstrap thread already initialized");
+KernelAbi::Thread KernelAbi::make_thread(const XexLayout& l,uint32_t stack_base,uint32_t state_base,uint32_t id){
     const uint32_t slots=l.tls_slots?l.tls_slots:1024;
     const uint32_t stack_size=l.stack_size?l.stack_size:256*1024;
     uint64_t tls_bytes=uint64_t(slots)*4+l.tls_data_size;
@@ -28,13 +27,12 @@ KernelAbi::Thread KernelAbi::bootstrap(const XexLayout& l,uint32_t stack_base,ui
         throw std::runtime_error("unsupported guest bootstrap layout");
     const uint32_t state_bytes=uint32_t(round_up(page*2+tls_bytes,page));
     if(uint64_t(state_base)+state_bytes>UINT32_MAX)throw std::runtime_error("invalid guest thread state range");
-    std::vector<bool> slot_state(slots,false);
     auto stack=allocate_guest_stack(memory_,stack_base,stack_size);
     if(!memory_.commit(state_base,state_bytes)){
         memory_.unmap(stack.base,stack.size);throw std::runtime_error("cannot map guest thread state");
     }
     Thread t{stack,state_base,state_base+page,state_base+page*2,
-             state_base+page*2+l.tls_data_size,slots};
+             state_base+page*2+l.tls_data_size,slots,state_bytes,id};
     try {
         if(l.tls_raw_size) {
             auto raw=memory_.raw_read(l.tls_raw_address,l.tls_raw_size);
@@ -45,16 +43,127 @@ KernelAbi::Thread KernelAbi::bootstrap(const XexLayout& l,uint32_t stack_base,ui
         const uint32_t p=t.pcr,k=t.kthread,high=stack.base+stack.size,prcb=p+0x100;
         w(p,0,t.tls);memory_.store<uint64_t>(p+0x30,p);
         w(p,0x70,high);w(p,0x74,stack.base);w(p,0x100,k);w(p,0x110,1);w(p,0x2a8,prcb);
-        b(k,0,6);w(k,0x10,k+0x10);w(k,0x14,k+0x10);
+        b(k,0,6);w(k,8,k+8);w(k,12,k+8);w(k,0x10,k+0x10);w(k,0x14,k+0x10);
         w(k,0x5c,high);w(k,0x60,stack.base);w(k,0x64,high-240);w(k,0x68,t.dynamic_tls);
         b(k,0x72,1);b(k,0x73,1);w(k,0x9c,0xfdffd7ff);
         w(k,0xc0,prcb);w(k,0xc4,prcb);w(k,0xd0,high);
         for(uint32_t off:{0x74u,0x7cu,0x144u,0x154u}){w(k,off,k+off);w(k,off+4,k+off);}
         memory_.store<uint64_t>(k+0x130,filetime());
-        w(k,0x14c,1);w(k,0x150,l.image.entry);w(k,0x17c,1);
-        objects_.set_bootstrap_thread(t.kthread);
+        w(k,0x14c,id);w(k,0x150,l.image.entry);w(k,0x17c,1);
     } catch(...){memory_.unmap(state_base,state_bytes);memory_.unmap(stack.base,stack.size);throw;}
-    tls_used_.swap(slot_state);thread_=t;return t;
+    return t;
+}
+
+KernelAbi::Thread KernelAbi::bootstrap(const XexLayout& l,uint32_t stack_base,uint32_t state_base){
+    if(thread_.pcr)throw std::logic_error("bootstrap thread already initialized");
+    auto t=make_thread(l,stack_base,state_base,1);
+    try{
+        tls_used_.resize(t.slots,false);
+        thread_layout_.stack_size=l.stack_size;thread_layout_.tls_slots=l.tls_slots;
+        thread_layout_.tls_raw_address=l.tls_raw_address;thread_layout_.tls_raw_size=l.tls_raw_size;
+        thread_layout_.tls_data_size=l.tls_data_size;
+        objects_.set_bootstrap_thread(t.kthread);scheduler_.bootstrap(t.kthread);objects_.scheduler(scheduler_);
+        objects_.apc_provider([this](uint32_t p){return apc_pending(p);},
+            [this](uint32_t routine){
+                auto i=apcs_.find(scheduler_.current());
+                return apc_call_&&lookup_&&lookup_(routine)&&(i==apcs_.end()||i->second.size()<64);
+            },
+            [this](uint32_t routine,uint32_t context,uint32_t arg1,uint32_t arg2){
+                return queue_apc(scheduler_.current(),{routine,context,arg1,arg2});
+            });
+    }catch(...){memory_.unmap(t.pcr,t.state_size);memory_.unmap(t.stack.base,t.stack.size);throw;}
+    thread_=t;return t;
+}
+const KernelAbi::Thread& KernelAbi::thread()const{
+    auto p=scheduler_.current();
+    if(!p||p==thread_.kthread)return thread_;
+    return workers_.at(p);
+}
+bool KernelAbi::apc_pending(uint32_t p)const{
+    auto i=apcs_.find(p);
+    return apc_call_&&i!=apcs_.end()&&!i->second.empty()&&memory_.load<uint32_t>(p+0xb0)==0;
+}
+bool KernelAbi::queue_apc(uint32_t p,Apc apc){
+    if(!apc_call_||!lookup_||!lookup_(apc.routine)||
+       (p!=thread_.kthread&&!workers_.count(p))||memory_.load<uint8_t>(p+0xbe))return false;
+    auto& queue=apcs_[p];if(queue.size()>=64)return false;
+    queue.push_back(apc);memory_.store<uint8_t>(p+0x8a,1);return true;
+}
+KernelAbi::Apc KernelAbi::take_apc(){
+    auto p=scheduler_.current();
+    if(!apc_pending(p))throw std::logic_error("APC status without eligible APC");
+    auto& q=apcs_.at(p);auto apc=q.front();q.pop_front();
+    if(q.empty()){apcs_.erase(p);memory_.store<uint8_t>(p+0x8a,0);}
+    return apc;
+}
+void KernelAbi::clear_tls_slot(uint32_t slot){
+    memory_.store<uint32_t>(thread_.dynamic_tls+slot*4,0);
+    for(auto& entry:workers_)memory_.store<uint32_t>(entry.second.dynamic_tls+slot*4,0);
+}
+void KernelAbi::reap_threads(){
+    for(auto it=workers_.begin();it!=workers_.end();){
+        auto& t=it->second;
+        if(scheduler_.finished(t.kthread)&&objects_.reap_thread(t.kthread)){
+            scheduler_.detach(t.kthread);
+            memory_.unmap(t.pcr,t.state_size);
+            if(t.stack.size)memory_.unmap(t.stack.base,t.stack.size);
+            it=workers_.erase(it);
+        }else ++it;
+    }
+}
+void KernelAbi::finish_thread(uint32_t p,uint32_t code){
+    auto& t=workers_.at(p);
+    memory_.store<uint32_t>(p+0x140,code);
+    memory_.store<uint64_t>(p+0x138,filetime());
+    apcs_.erase(p);memory_.store<uint8_t>(p+0x8a,0);
+    memory_.store<uint8_t>(p+0xbe,1);
+    memory_.store<uint32_t>(p+4,1);
+    // Only the compiled host stack is live here. The guest's stack no longer
+    // contains resumable frames; preserve the dispatcher and TLS until close.
+    if(t.stack.size){memory_.unmap(t.stack.base,t.stack.size);t.stack.size=0;}
+}
+uint32_t KernelAbi::create_thread(const KernelArgs& a){
+    if(!lookup_||!run_)return 0xc00000bb;
+    // Implement suspended/user threads; decline system/unknown flags.
+    if(!a[4]||(a[6]&~1u)||!lookup_(a[3]?a[3]:a[4])||!lookup_(a[4]))return invalid;
+    if(a[0])memory_.raw_write(a[0],4,4);
+    if(a[2])memory_.raw_write(a[2],4,4);
+    reap_threads();
+    constexpr uint32_t first=0x71000000,end=0x7f000000,stride=0x400000;
+    uint32_t state=first;
+    for(;state<end;state+=stride)if(!workers_.count(state+page))break;
+    if(state>=end||next_thread_id_==UINT32_MAX)return no_memory;
+    uint64_t requested=a[1]?a[1]:(thread_layout_.stack_size?thread_layout_.stack_size:256*1024);
+    requested=std::max<uint64_t>(0x4000,round_up(requested,page));
+    if(requested>0x2e0000)return no_memory;
+    auto l=thread_layout_;l.stack_size=uint32_t(requested);l.image.entry=a[4];
+    Thread t{};
+    try{t=make_thread(l,state+0x120000,state,next_thread_id_);}
+    catch(const std::runtime_error&){return no_memory;}
+    auto rollback=[&]{memory_.unmap(t.pcr,t.state_size);memory_.unmap(t.stack.base,t.stack.size);};
+    uint32_t h=0;
+    try{
+        workers_.emplace(t.kthread,t);
+        h=objects_.register_thread(t.kthread);
+        if(h){
+            memory_.store<uint32_t>(t.kthread+0x16c,a[6]);
+            memory_.store<uint8_t>(t.kthread+0xbc,uint8_t(a[6]&1));
+            if(scheduler_.create(t.kthread,a[6]&1,[this,p=t.kthread,a]{
+                uint32_t exit=0;
+                try{exit=run_(a[3]?a[3]:a[4],a[3]?a[4]:a[5],a[3]?a[5]:0,a[3]!=0);}
+                catch(const ThreadExit& e){exit=e.code;}
+                finish_thread(p,exit);
+            })){
+                ++next_thread_id_;
+                if(a[0])memory_.store<uint32_t>(a[0],h);
+                else {KernelObjects::Result r;objects_.invoke(0xcf,{h},r);}
+                if(a[2])memory_.store<uint32_t>(a[2],t.id);
+                return 0;
+            }
+        }
+    }catch(...){if(h)objects_.discard_thread(t.kthread,h);workers_.erase(t.kthread);rollback();throw;}
+    if(h)objects_.discard_thread(t.kthread,h);
+    workers_.erase(t.kthread);rollback();return no_memory;
 }
 
 uint32_t KernelAbi::allocate(uint32_t bp,uint32_t sp,uint32_t flags,uint32_t protect,uint32_t debug){
@@ -111,13 +220,123 @@ bool KernelAbi::supports(uint16_t id) noexcept {
         default:return false;
     }
 }
+bool KernelAbi::invoke_xam(uint16_t id,const KernelArgs& a,KernelObjects::Result& r){
+    if(!PlatformAbi::supports(id))return false;
+    r={};
+    switch(id){
+        case 0x1ea:{
+            if(a[0]||!a[1]||!a[2]){r.value=87;break;}
+            memory_.raw_write(a[2],4,4);
+            auto p=pool_.allocate(a[1],0x58616d41,true);
+            if(!p){r.value=8;memory_.store<uint32_t>(a[2],0);break;}
+            try{xam_allocations_.insert(p);}catch(...){pool_.release(p);throw;}
+            memory_.store<uint32_t>(a[2],p);break;}
+        case 0x1ec:
+            if(a[0]){
+                if(!xam_allocations_.count(a[0])||!pool_.release(a[0])){r.value=87;break;}
+                xam_allocations_.erase(a[0]);
+            }break;
+        case 0x280:{
+            if(!a[0]){r.value=invalid;break;}
+            uint32_t exec=module_.execution_info();
+            if(!exec){r.value=0xc0000225;break;}
+            memory_.store<uint32_t>(a[0],exec);break;}
+        case 0x282:r.value=module_.abi_version();if(!r.value)throw std::runtime_error("no registered kernel ABI version");break;
+        default:return platform_.invoke(id,a,r);
+    }
+    return true;
+}
 bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r){
     if(!supports(id))return false;
-    if(!thread_.pcr)throw std::logic_error("kernel ABI requires initialized guest thread");
+    const auto& cur=thread();
+    if(!cur.pcr)throw std::logic_error("kernel ABI requires initialized guest thread");
     r={};
+    const auto irql=cur.pcr+0x18;
+    // Blocking while holding a raised-IRQL spinlock would deadlock the
+    // cooperative executor; decline invalid waits instead of switching.
+    if(memory_.load<uint8_t>(irql)>=2){
+        switch(id){
+        case 0x5a:case 0xaf:case 0xb0:case 0xfd:case 0xfe:case 0xfc:case 0x101:case 0x125:
+            throw std::runtime_error("blocking import at raised guest IRQL");
+        default:break;
+        }
+    }
     KernelObjects::Result object_result;
     if(objects_.invoke(id,a,object_result)||rtl_.invoke(id,a,object_result)){r={object_result.value,object_result.writes_r3};return true;}
     switch(id){
+        case 0x4d:case 0xb1:case 0xae:{
+            auto prior=memory_.load<uint8_t>(irql);
+            if(id!=0xb1&&prior<2)throw std::runtime_error("spinlock requires raised IRQL");
+            if(id==0xb1&&prior>2)throw std::runtime_error("cannot lower IRQL to acquire spinlock");
+            memory_.raw_write(a[0],4,4);
+            if(memory_.load<uint32_t>(a[0])){
+                if(id==0xae){r.value=0;break;}
+                throw std::runtime_error("contended or recursive guest spinlock");
+            }
+            memory_.store<uint32_t>(a[0],cur.pcr);
+            if(id==0xb1)memory_.store<uint8_t>(irql,2);
+            r.value=id==0xae?1:prior;
+            r.writes_r3=id!=0x4d;break;}
+        case 0x89:case 0xb4:{
+            auto prior=memory_.load<uint8_t>(irql);
+            if(prior<2||memory_.load<uint32_t>(a[0])!=cur.pcr||
+               (id==0xb4&&a[1]>prior))throw std::runtime_error("invalid spinlock release");
+            memory_.store<uint32_t>(a[0],0);
+            if(id==0xb4)memory_.store<uint8_t>(irql,uint8_t(a[1]));
+            r.writes_r3=false;break;}
+        case 0x85:case 0xb2:{
+            auto level=id==0x85?2:a[0];auto prior=memory_.load<uint8_t>(irql);
+            if(level>31||level<prior)throw std::runtime_error("invalid IRQL raise");
+            memory_.store<uint8_t>(irql,uint8_t(level));r.value=prior;break;}
+        case 0xb3:
+            if(a[0]>memory_.load<uint8_t>(irql))throw std::runtime_error("invalid IRQL lower");
+            memory_.store<uint8_t>(irql,uint8_t(a[0]));r.writes_r3=false;break;
+        case 0x52:case 0x53:
+            throw std::runtime_error("guest bugcheck code "+std::to_string(a[0]));
+        case 0x1c9:r.value=1;break; // 960x544 widescreen, no 1024/1920 modes
+        case 0xe3:{
+            auto p=objects_.thread_address(a[0]);
+            if(!p||!queue_apc(p,{a[1],a[2],a[3],a[4]}))throw std::runtime_error("invalid or full user APC queue");
+            r.writes_r3=false;break;}
+        case 0xd:r.value=create_thread(a);break;
+        case 0x19:
+            if(cur.kthread==thread_.kthread)throw std::runtime_error("bootstrap thread exit requires launch owner");
+            throw ThreadExit{a[0]};
+        case 0x101:scheduler_.yield();break;
+        case 0xf5:case 0xfc:{
+            auto p=objects_.thread_address(a[0]);
+            if(!p){r.value=0xc0000008;break;}
+            if(a[1])memory_.raw_write(a[1],4,4);
+            uint32_t prior=0;
+            // Write the guest suspend count before self-suspend can switch.
+            if(id==0xfc&&p==cur.kthread){
+                auto old=memory_.load<uint8_t>(p+0xbc);
+                if(old==127){r.value=0xc000004a;break;}
+                memory_.store<uint8_t>(p+0xbc,old+1);
+                if(!scheduler_.suspend(p,prior)){memory_.store<uint8_t>(p+0xbc,old);r.value=0xc00000bb;break;}
+            }else{
+                if(!(id==0xfc?scheduler_.suspend(p,prior):scheduler_.resume(p,prior))){r.value=0xc000004b;break;}
+                memory_.store<uint8_t>(p+0xbc,uint8_t(id==0xfc?prior+1:prior?prior-1:0));
+            }
+            if(a[1])memory_.store<uint32_t>(a[1],prior);
+            break;}
+        case 0x81:case 0x99:case 0x97:{
+            auto p=a[0];if(p!=thread_.kthread&&!workers_.count(p)){r.value=0xc0000008;break;}
+            if(id==0x97){
+                if(!a[1]||(a[1]&~1u)){r.value=invalid;break;}
+                if(a[2])memory_.store<uint32_t>(a[2],1);
+            }else{
+                r.value=uint32_t(int32_t(int8_t(memory_.load<uint8_t>(p+0x70))));
+                if(id==0x99){
+                    auto priority=int32_t(a[1]);if(priority<-16||priority>15){r.value=invalid;break;}
+                    // Metadata only: scheduling remains cooperative/fair.
+                    memory_.store<uint8_t>(p+0x70,uint8_t(priority));
+                }
+            }break;}
+        case 0x9a:
+            if(a[0]>2)throw std::runtime_error("unsupported guest process type");
+            memory_.store<uint8_t>(cur.kthread+0x72,uint8_t(a[0]));
+            memory_.store<uint8_t>(cur.kthread+0x73,uint8_t(a[0]));r.writes_r3=false;break;
         case 0x12b:r.value=module_.header_field(a[0],a[1]);break;
         case 0x194:r.value=module_.privilege(a[0]);break;
         case 0x195:
@@ -127,7 +346,7 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r){
         case 0xb:r.value=pool_.allocate(a[0],a[1],a[2]!=0);break;
         case 0xf:if(a[0]&&!pool_.release(a[0]))throw std::runtime_error("invalid pool free");r.writes_r3=false;break;
         case 0x5f:case 0x7d:{
-            auto ptr=thread_.kthread+0xb0;
+            auto ptr=cur.kthread+0xb0;
             // APC disable count is guest-visible; no APC is delivered yet.
             int32_t count=int32_t(memory_.load<uint32_t>(ptr));
             if(id==0x5f&&count==INT32_MIN)throw std::runtime_error("critical region overflow");
@@ -143,20 +362,24 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r){
             uint32_t p=a[0];memory_.raw_write(p,28,4);
             uint32_t owner=memory_.load<uint32_t>(p+24),depth=memory_.load<uint32_t>(p+20);
             if(id==0x130){
-                if(owner!=thread_.kthread||!depth)throw std::runtime_error("critical section not owned");
+                if(owner!=cur.kthread||!depth)throw std::runtime_error("critical section not owned");
                 --depth;memory_.store<uint32_t>(p+20,depth);
                 memory_.store<uint32_t>(p+16,depth-1);
                 if(!depth)memory_.store<uint32_t>(p+24,0);
                 r.writes_r3=false;break;
             }
-            if(owner&&owner!=thread_.kthread){
+            if(owner&&owner!=cur.kthread){
                 if(id==0x141){r.value=0;break;}
-                throw std::runtime_error("contended critical section requires guest scheduler");
+                auto ok=scheduler_.wait([&]()->std::optional<uint32_t>{
+                    return memory_.load<uint32_t>(p+24)==0?std::optional<uint32_t>(0):std::nullopt;
+                },{});
+                if(ok)throw std::runtime_error("critical section scheduling deadlock");
+                owner=memory_.load<uint32_t>(p+24);depth=memory_.load<uint32_t>(p+20);
             }
             if(depth==UINT32_MAX||(!owner&&depth))throw std::runtime_error("invalid critical section state");
             ++depth;memory_.store<uint32_t>(p+16,depth-1);memory_.store<uint32_t>(p+20,depth);
-            memory_.store<uint32_t>(p+24,thread_.kthread);r.value=1;r.writes_r3=id==0x141;break;}
-        case 0x66:r.value=memory_.load<uint8_t>(thread_.kthread+0x73);break;
+            memory_.store<uint32_t>(p+24,cur.kthread);r.value=1;r.writes_r3=id==0x141;break;}
+        case 0x66:r.value=memory_.load<uint8_t>(cur.kthread+0x73);break;
         case 0x83:r.value=50000000;break;
         case 0x84:if(a[0])memory_.store<uint64_t>(a[0],filetime());r.writes_r3=false;break;
         case 0xcc:r.value=allocate(a[0],a[1],a[2],a[3],a[4]);break;
@@ -217,13 +440,13 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r){
             break;}
         case 0x152:r.value=UINT32_MAX;
             for(uint32_t i=0;i<tls_used_.size();++i)if(!tls_used_[i]){
-                memory_.store<uint32_t>(thread_.dynamic_tls+4*i,0);tls_used_[i]=true;r.value=i;break;
+                clear_tls_slot(i);tls_used_[i]=true;r.value=i;break;
             }break;
         case 0x153:if(a[0]<tls_used_.size()&&tls_used_[a[0]]){
-                memory_.store<uint32_t>(thread_.dynamic_tls+4*a[0],0);tls_used_[a[0]]=false;r.value=1;
+                clear_tls_slot(a[0]);tls_used_[a[0]]=false;r.value=1;
             }break;
-        case 0x154:if(a[0]<tls_used_.size())r.value=memory_.load<uint32_t>(thread_.dynamic_tls+4*a[0]);break;
-        case 0x155:if(a[0]<tls_used_.size()){memory_.store<uint32_t>(thread_.dynamic_tls+4*a[0],a[1]);r.value=1;}break;
+        case 0x154:if(a[0]<tls_used_.size()&&tls_used_[a[0]])r.value=memory_.load<uint32_t>(cur.dynamic_tls+4*a[0]);break;
+        case 0x155:if(a[0]<tls_used_.size()&&tls_used_[a[0]]){memory_.store<uint32_t>(cur.dynamic_tls+4*a[0],a[1]);r.value=1;}break;
         default:throw std::logic_error("registered export without implementation");
     }
     return true;

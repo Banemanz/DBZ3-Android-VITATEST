@@ -4,6 +4,8 @@
 #include <psp2/ctrl.h>
 #include <psp2/kernel/sysmem.h>
 #include <array>
+#include <atomic>
+#include <limits>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -46,13 +48,19 @@ struct Block {
 };
 void* patch_alloc(void*,unsigned n){return std::malloc(n);}
 void patch_free(void*,void* p){std::free(p);}
-void unused_display_callback(const void*){}
-void present(void* p){
-    SceDisplayFrameBuf fb{};fb.size=sizeof(fb);fb.base=p;fb.pitch=width;
+struct DisplayData {void* pixels;std::atomic<int>* result;};
+int set_display(void* p){
+    SceDisplayFrameBuf fb{};fb.size=sizeof(fb);fb.base=p;fb.pitch=display_pitch;
     fb.width=width;fb.height=height;fb.pixelformat=SCE_DISPLAY_PIXELFORMAT_A8B8G8R8;
-    check(sceDisplaySetFrameBuf(&fb,SCE_DISPLAY_SETBUF_NEXTFRAME),"display framebuffer");
-    check(sceDisplayWaitVblankStart(),"display vblank");
+    int rc=sceDisplaySetFrameBuf(&fb,SCE_DISPLAY_SETBUF_NEXTFRAME);
+    return rc<0?rc:sceDisplayWaitVblankStart();
 }
+void display_callback(const void* data){
+    auto& d=*static_cast<const DisplayData*>(data);
+    d.result->store(set_display(d.pixels),std::memory_order_release);
+}
+void present(void* p){check(set_display(p),"display framebuffer/vblank");}
+
 struct Pipeline {
     SceGxmShaderPatcherId v_id=nullptr,f_id=nullptr;
     SceGxmVertexProgram* vertex=nullptr;SceGxmFragmentProgram* opaque=nullptr,*alpha=nullptr;
@@ -69,7 +77,8 @@ class Renderer {
     Pipeline color,tex;
     Block *vertices=nullptr,*indices=nullptr,*texels=nullptr;
     std::vector<uint8_t> host_context;
-    bool initialized=false,in_scene=false;unsigned back=0;
+    bool initialized=false,in_scene=false;unsigned back=0,front=1;
+    std::atomic<int> display_status{0};
     Block& block(uint32_t n,SceKernelMemBlockType type=SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,
                  Map m=Map::data,SceGxmMemoryAttribFlags attr=SCE_GXM_MEMORY_ATTRIB_RW){
         blocks.push_back(std::make_unique<Block>(n,type,m,attr));return *blocks.back();
@@ -101,6 +110,7 @@ class Renderer {
 public:
     ~Renderer(){
         if(ctx){if(in_scene)sceGxmEndScene(ctx,nullptr,nullptr);sceGxmFinish(ctx);}
+        if(initialized)sceGxmDisplayQueueFinish();
         if(patcher){
             for(auto* p:{&color,&tex}){
                 if(p->alpha)sceGxmShaderPatcherReleaseFragmentProgram(patcher,p->alpha);
@@ -117,9 +127,10 @@ public:
         blocks.clear();
         if(initialized)sceGxmTerminate();
     }
+    void finish_display(){if(initialized)check(sceGxmDisplayQueueFinish(),"drain display queue");}
     void init(){
-        SceGxmInitializeParams ip{};ip.displayQueueMaxPendingCount=1;ip.displayQueueCallback=unused_display_callback;
-        ip.displayQueueCallbackDataSize=sizeof(void*);ip.parameterBufferSize=4*1024*1024;
+        SceGxmInitializeParams ip{};ip.displayQueueMaxPendingCount=1;ip.displayQueueCallback=display_callback;
+        ip.displayQueueCallbackDataSize=sizeof(DisplayData);ip.parameterBufferSize=4*1024*1024;
         check(sceGxmInitialize(&ip),"GXM initialize");initialized=true;
         auto& vdm=block(SCE_GXM_DEFAULT_VDM_RING_BUFFER_SIZE);
         auto& vr=block(SCE_GXM_DEFAULT_VERTEX_RING_BUFFER_SIZE);
@@ -136,10 +147,10 @@ public:
         rt.multisampleMode=SCE_GXM_MULTISAMPLE_NONE;rt.driverMemBlock=-1;
         check(sceGxmCreateRenderTarget(&rt,&target),"render target");
         for(unsigned i=0;i<2;++i){
-            auto& b=block(width*height*4,SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW);
+            auto& b=block(display_pitch*height*4,SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW);
             framebuffers[i]=b.data;std::memset(b.data,0,b.bytes);
             check(sceGxmColorSurfaceInit(&colors[i],SCE_GXM_COLOR_FORMAT_A8B8G8R8,SCE_GXM_COLOR_SURFACE_LINEAR,
-              SCE_GXM_COLOR_SURFACE_SCALE_NONE,SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT,width,height,width,b.data),"color surface");
+              SCE_GXM_COLOR_SURFACE_SCALE_NONE,SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT,width,height,display_pitch,b.data),"color surface");
             check(sceGxmSyncObjectCreate(&sync[i]),"frame sync");
         }
         uint32_t dw=(width+SCE_GXM_TILE_SIZEX-1)&~(SCE_GXM_TILE_SIZEX-1);
@@ -164,8 +175,7 @@ public:
         std::memcpy(vertices->data,frame.vertices.data(),frame.vertices.size()*sizeof(Vertex));
         std::memcpy(indices->data,frame.indices.data(),frame.indices.size()*sizeof(uint16_t));
         if(!frame.texture.rgba.empty()){
-            // This pipeline currently accepts tightly packed power-of-two
-            // textures whose row byte count meets GXM linear alignment.
+            // Linear texture row byte count must meet GXM alignment.
             if(frame.texture.width%8)throw std::runtime_error("texture row alignment");
             std::memcpy(texels->data,frame.texture.rgba.data(),frame.texture.rgba.size()*4);
             check(sceGxmTextureInitLinear(&texture,texels->data,SCE_GXM_TEXTURE_FORMAT_A8B8G8R8,
@@ -191,7 +201,14 @@ public:
         check(sceGxmEndScene(ctx,nullptr,nullptr),"end scene");in_scene=false;
         // Synchronous finish is deliberate for first bring-up, not the
         // optimized eventual display queue. Do not overwrite GPU inputs early.
-        sceGxmFinish(ctx);present(framebuffers[back]);back^=1;
+        sceGxmFinish(ctx);
+        check(sceGxmPadHeartbeat(&colors[back],sync[back]),"display heartbeat");
+        display_status.store(std::numeric_limits<int>::min(),std::memory_order_relaxed);
+        DisplayData data{framebuffers[back],&display_status};
+        check(sceGxmDisplayQueueAddEntry(sync[front],sync[back],&data),"display queue");
+        check(sceGxmDisplayQueueFinish(),"display queue finish");
+        check(display_status.load(std::memory_order_acquire),"display callback");
+        front=back;back^=1;
     }
 };
 }
@@ -199,7 +216,7 @@ struct GxmBackend::Impl {
     Renderer renderer;
     void* restore=nullptr;
     explicit Impl(void* p):restore(p){if(!p)throw std::invalid_argument("restore framebuffer required");renderer.init();}
-    ~Impl(){if(restore){try{present(restore);}catch(...){}}}
+    ~Impl(){if(restore){try{renderer.finish_display();present(restore);}catch(...){}}}
 };
 GxmBackend::GxmBackend(void* restore):impl_(std::make_unique<Impl>(restore)){}
 GxmBackend::~GxmBackend()=default;

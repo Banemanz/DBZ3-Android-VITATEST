@@ -7,14 +7,17 @@
 #include "kernel_rtl.hpp"
 #include "xex_layout.hpp"
 #include <array>
+#include <deque>
+#include <set>
 
 namespace vita_recomp {
-// A single bootstrap guest thread. No scheduler, APC delivery, process
-// object, or host pointer is exposed. Host workers must not share an instance.
+// Guest kernel with a serialized cooperative execution scheduler.
+// Native worker stacks retain compiled call frames across blocking imports.
 class KernelAbi {
 public:
-    struct Thread { GuestStack stack{}; uint32_t pcr=0,kthread=0,tls=0,dynamic_tls=0,slots=0; };
+    struct Thread { GuestStack stack{}; uint32_t pcr=0,kthread=0,tls=0,dynamic_tls=0,slots=0,state_size=0,id=0; };
     explicit KernelAbi(GuestMemory& memory):memory_(memory),arena_(memory,0x10000000,0x60000000),physical_(memory),objects_(memory),pool_(memory),platform_(memory),module_(memory),rtl_(memory,pool_){}
+    ~KernelAbi(){scheduler_.stop();}
     Thread bootstrap(const XexLayout& layout,uint32_t stack_base=0x70000000,
                      uint32_t state_base=0x6f000000);
     KernelModule& module() noexcept { return module_; }
@@ -23,23 +26,40 @@ public:
     }
     PlatformAbi& platform() noexcept { return platform_; }
     KernelObjects& objects() noexcept { return objects_; }
-    const Thread& thread() const noexcept { return thread_; }
+    const Thread& thread() const;
+    GuestScheduler& scheduler(){return scheduler_;}
+    // Explicit adapter for any independent generated-code execution.
+    void thread_runner(std::function<bool(uint32_t)> lookup,
+                       std::function<uint32_t(uint32_t,uint32_t,uint32_t,uint32_t)> run){
+        lookup_=std::move(lookup);run_=std::move(run);
+    }
     template<class C> void bind(C& ctx) const {
-        if(!thread_.pcr)throw std::logic_error("guest thread not initialized");
-        ctx.r1.u64=thread_.stack.sp;ctx.r13.u64=thread_.pcr;
+        auto& t=thread();
+        if(!t.pcr)throw std::logic_error("guest thread not initialized");
+        ctx.r1.u64=t.stack.sp;ctx.r13.u64=t.pcr;
     }
     template<class C> void attach(Execution<C>& execution) {
         if(&execution.memory!=&memory_)throw std::logic_error("kernel attached to wrong memory");
         execution.kernel=this;
+        apc_call_=[&execution](uint32_t routine,void* context){
+            execution.call(routine,*static_cast<C*>(context));
+        };
+        thread_runner([&execution](uint32_t address){return execution.lookup(address)!=nullptr;},
+            [this,&execution](uint32_t address,uint32_t a,uint32_t b,uint32_t via_startup){
+                C ctx{};bind(ctx);ctx.r3.u64=a;ctx.r4.u64=b;
+                execution.call(address,ctx);
+                return via_startup?0u:uint32_t(ctx.r3.u64);
+            });
     }
     // Explicitly supported Xbox kernel ordinals; unsupported calls return
     // false WITHOUT mutating inputs or fabricating a success status.
     static bool supports(uint16_t ordinal) noexcept;
     struct Result { uint32_t value=0; bool writes_r3=true; };
     bool invoke(uint16_t ordinal,const KernelArgs& args,Result& result);
+    bool invoke_xam(uint16_t,const KernelArgs&,KernelObjects::Result&);
     template<class C> bool dispatch_xam(uint16_t ordinal,C& c) {
         KernelObjects::Result r;
-        if(!platform_.invoke(ordinal,{uint32_t(c.r3.u64),uint32_t(c.r4.u64),uint32_t(c.r5.u64)},r))return false;
+        if(!invoke_xam(ordinal,{uint32_t(c.r3.u64),uint32_t(c.r4.u64),uint32_t(c.r5.u64),uint32_t(c.r6.u64),uint32_t(c.r7.u64),uint32_t(c.r8.u64),uint32_t(c.r9.u64),uint32_t(c.r10.u64)},r))return false;
         if(r.writes_r3)c.r3.u64=r.value;
         return true;
     }
@@ -48,13 +68,25 @@ public:
         KernelArgs args{uint32_t(c.r3.u64),uint32_t(c.r4.u64),uint32_t(c.r5.u64),
                         uint32_t(c.r6.u64),uint32_t(c.r7.u64),uint32_t(c.r8.u64),
                         uint32_t(c.r9.u64),uint32_t(c.r10.u64),0};
-        if(ordinal==0xd2){
+        if(ordinal==0xd2||ordinal==0xe4){
             // PPC64 ABI ninth 32-bit arg: right-justified save-area word.
             uint64_t slot=uint64_t(uint32_t(c.r1.u64))+0x54;
             if(slot+4>GuestMemory::address_limit)throw Fault(FaultCode::range,uint32_t(slot),4);
             args[8]=memory_.load<uint32_t>(uint32_t(slot));
         }
         if(!invoke(ordinal,args,r))return false;
+        if(r.value==0xc0&&(ordinal==0x5a||ordinal==0xb0||ordinal==0xaf||ordinal==0xfd||ordinal==0xfe)){
+            auto apc=take_apc();
+            if(!apc_call_)throw std::runtime_error("no guest APC dispatcher");
+            C callback=c;
+            const uint32_t sp=uint32_t(c.r1.u64);
+            if(sp<thread().stack.base+256||sp>uint64_t(thread().stack.base)+thread().stack.size)
+                throw std::runtime_error("insufficient guest APC stack");
+            callback.r1.u64=(sp-256)&~15u;
+            memory_.store<uint32_t>(uint32_t(callback.r1.u64),sp);
+            callback.r3.u64=apc.context;callback.r4.u64=apc.arg1;callback.r5.u64=apc.arg2;
+            apc_call_(apc.routine,&callback);
+        }
         if(r.writes_r3)c.r3.u64=r.value;
         return true;
     }
@@ -68,6 +100,26 @@ private:
     KernelModule module_;
     KernelRtl rtl_;
     Thread thread_{};
+    GuestScheduler scheduler_;
+    XexLayout thread_layout_{};
+    std::map<uint32_t,Thread> workers_;
+    uint32_t next_thread_id_=2;
+    std::function<bool(uint32_t)> lookup_;
+    std::function<uint32_t(uint32_t,uint32_t,uint32_t,uint32_t)> run_;
+    struct ThreadExit{uint32_t code;};
+    struct Apc {uint32_t routine,context,arg1,arg2;};
+    std::map<uint32_t,std::deque<Apc>> apcs_;
+    std::set<uint32_t> xam_allocations_;
+    std::function<void(uint32_t,void*)> apc_call_;
+    bool apc_pending(uint32_t)const;
+    bool queue_apc(uint32_t,Apc);
+    Apc take_apc();
+    Thread make_thread(const XexLayout&,uint32_t,uint32_t,uint32_t);
+    void reap_threads();
+    uint32_t create_thread(const KernelArgs&);
+    void finish_thread(uint32_t,uint32_t);
+    void clear_tls_slot(uint32_t);
+
     std::vector<bool> tls_used_;
     uint32_t allocate(uint32_t bp,uint32_t sp,uint32_t flags,uint32_t protect,uint32_t debug);
     uint32_t free(uint32_t bp,uint32_t sp,uint32_t flags,uint32_t debug);

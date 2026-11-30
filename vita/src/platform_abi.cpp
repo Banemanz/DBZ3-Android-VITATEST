@@ -12,6 +12,11 @@ void PlatformAbi::video_mode(uint32_t p){
     memory_.store<uint32_t>(p+12,1);memory_.store<uint32_t>(p+20,0x42700000);
     memory_.store<uint32_t>(p+24,1);memory_.store<uint32_t>(p+28,0x4a);memory_.store<uint32_t>(p+32,1);
 }
+void PlatformAbi::offline_profile(uint64_t id,const std::string& name){
+    if(!id||name.empty()||name.size()>15)throw std::invalid_argument("invalid offline profile");
+    for(unsigned char c:name)if(c<32||c>126)throw std::invalid_argument("unsupported offline profile name");
+    offline_id_=id;offline_name_=name;
+}
 bool PlatformAbi::supports(uint16_t id) noexcept{
     switch(id){
 #define VITA_XAM_IMPORT(ordinal,name) case ordinal:return true;
@@ -30,7 +35,21 @@ void PlatformAbi::write_gamepad(uint32_t p,const GamepadState& g){
 bool PlatformAbi::invoke(uint16_t id,const KernelArgs& a,KernelObjects::Result& r){
     if(!supports(id))return false;
     r={};
+    if(id==0x210){r.value=a[0]==0&&offline_id_?1:0;return true;}
+    if(id==0x20a||id==0x227){
+        if(!a[2]||a[0]>=4||(id==0x20a&&a[1]!=1&&a[1]!=2&&a[1]!=3&&a[1]!=4&&a[1]!=7)){r.value=0x80070057;return true;}
+        bool active=a[0]==0&&offline_id_&&(id!=0x20a||(a[1]&1));
+        if(id==0x20a)memory_.store<uint64_t>(a[2],active?offline_id_:0);
+        else{
+            std::array<uint8_t,40> zero{};memory_.write(a[2],zero.data(),zero.size());
+            if(active){memory_.store<uint64_t>(a[2],offline_id_);memory_.store<uint32_t>(a[2]+12,1);
+                memory_.write(a[2]+24,offline_name_.data(),offline_name_.size());}
+        }
+        r.value=active?0:0x80070525;return true;
+    }
+    if(id==0x3cd){r.value=language_;return true;}
     if(id==0x3d1){video_mode(a[0]);r.writes_r3=false;return true;}
+    if(id!=0x190&&id!=0x191&&id!=0x192)return false;
     constexpr uint32_t disconnected=1167,bad_args=160,not_supported=50;
     uint32_t index=(a[0]&255)==255?0:a[0];
     // XINPUT_FLAG_ANY_USER = 0x40000000 on the Xbox ABI.

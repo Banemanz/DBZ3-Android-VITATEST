@@ -168,3 +168,63 @@ commands, exact toolchain/SDK pins, limitations and milestones.
 - VitaSDK final ELF32 ARM hard-float build and VPK ZIP integrity passed.
   Archive contains eboot.bin, sce_sys/param.sfo, shader MIT notice.
   Native GXM runtime execution in Vita3K has not been verified.
+
+## M6 — cooperative execution, file services and display repair
+
+- User reports black screen on M5. Attached probe.log shows all 115 native
+  runtime checks passed and reached original ISO gate, no GXM scene log.
+  So the process ran; display presentation is the likely problem, not
+  demonstrated executor failure. No Vita3K available in Linux environment.
+- M6 setup now uses GXM textured status packet, aligned 1024-pixel display
+  stride for 960x544, real GXM display queue, heartbeat, callback, finish
+  and vblank. Restore/drain on teardown; CPU fallback re-submits on each
+  vblank (logs changes in error status only). The status_frame host
+  reference strips padding and reproduces pixels.
+  Native emulator black-screen fix not verified yet.
+- New GuestScheduler uses native worker stacks with a single active guest
+  execution token; this avoids data races in the sparse page tables.
+  ExCreateThread and startup trampoline, NtSuspendThread/NtResumeThread,
+  ExTerminateThread and normal return, wait-any/all and finite deadlines,
+  yielding, recursive critical-section contention, per-thread PCR/KTHREAD,
+  static/dynamic TLS. Guest stack reclaimed on return, thread state and
+  dispatcher retained until handles/refs released; up to 56 worker slots.
+  Does not preempt CPU-bound loops, emulate system processes, or perform
+  real priority scheduling/affinity beyond one virtual CPU. Scheduler
+  detects no-progress indefinite waits rather than falsely succeeding.
+- User-mode APC queue by thread address; NtQueueApcThread and synchronous
+  file completion callbacks. Alertable waits/delay deliver a callback on
+  the correct worker stack with a copied PPC context and a fresh bounded
+  guest frame, then return STATUS_USER_APC. Kernel APCs/DPCs and exception
+  handling remain outstanding. Spinlocks store PCR owner and IRQL; blocking
+  at raised IRQL fails explicitly.
+- Read-only mount catalog includes directory enumeration, wildcard filtering,
+  file/volume info and scatter reads. NtQueryDirectoryFile reads ninth PPC
+  arg at stack+0x54. Separate explicitly registered save: mount supports
+  flat safe names only, 32 MiB per-file cap, create/open/overwrite, read/
+  write/gather, actual flush and metadata; no guest-driven arbitrary host
+  path, delete, rename, nested dir or content package mapping. Linux
+  openat/O_NOFOLLOW, inode and hard-link checks; Vita native I/O. Native
+  UX save directory ux0:data/vita-recomp-probe/save. Original data untouched.
+- XAM allocation/free through owned pool records, module execution info,
+  actual imported ABI version, default English, opt-in local offline profile
+  (signed out by default, no live authentication). 94/180 actual function
+  imports now have handlers (some scoped/error paths); 9/12 variable exports
+  still available. Real local XEX mapping 7,143,424 bytes / 7,430,144 backing,
+  code protection passed. Generic runtime only, no title execution.
+- Next blockers: safe scheduling points beyond kernel waits, kernel APC/DPC,
+  unwind/exception and dynamic module lifecycle, content/device APIs, native
+  audio and XAudio/XMA translation, remaining 86 function imports/3 variables,
+  D3D/Xenos state/resource/shader translation. Keep same PR, no game files
+  or compiled title content and no claims of gameplay boot. User requested
+  no more interim VPK delivery until actual readiness.
+
+### M6 verification
+- Final Linux real-context 139/139 runtime, 83/83 loader/render/save,
+  7/7 Python tests. ASan/UBSan synthetic 134/134 runtime, 83/83 loader,
+  7/7 Python tests (local leak detection disabled).
+- Owned-image import census 94/180 function imports and 9/12 variables,
+  actual original image still mapped read-only. Native ARM ELF defined
+  symbols intersect exactly 94 of the previously inventoried imports.
+- VitaSDK ELF32 ARM hard-float build and VPK archive integrity passed.
+  Native pthread scheduling, GXM display and save I/O still require
+  actual Vita3K/device execution; no gameplay validation or title AOT.

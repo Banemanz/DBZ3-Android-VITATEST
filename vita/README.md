@@ -2,9 +2,9 @@
 
 This target is independent of the Android build. It is an early native media installer and runtime for existing static
 recompilation on a 32-bit ARMv7 host, not a playable game. The VPK
-contains no game binary, generated game code, shader bytecode or assets.
+contains no game binary, generated game code, game-derived shaders or assets.
 
-## Status (M1–M5)
+## Status (M1–M6)
 
 - Sparse 32-bit guest address space with a 4 KiB-page two-level table; handles
   endian scalar loads/stores, unaligned accesses, non-contiguous page crossings
@@ -53,15 +53,13 @@ contains no game binary, generated game code, shader bytecode or assets.
   byte-for-byte revalidation against the ISO; no file overwrite.
 - M5 adds a guest slab pool, named/unnamed manual-reset and auto-reset
   dispatcher events, semaphores, handle duplication/close, typed pointer
-  references, wait-any/all and recursive critical sections. The bootstrap
-  executor supports immediate and bounded finite waits; no APC delivery or
-  guest secondary-thread scheduler yet. Contended/infinite unsignaled
-  waits are explicit unsupported operations, not fabricated success.
+  references, wait-any/all and recursive critical sections. M6 extends
+  these services to cooperative guest workers.
 - Read-only mounted files support case-insensitive explicit guest paths,
   synchronous open/read/seek/info, partial/EOF results, event completion
-  and shared handle cursors. No arbitrary host path resolution, writes,
-  asynchronous callbacks, or directory enumeration. Native NT call
-  dispatch now extracts r3–r10 plus the ninth argument at stack+0x54.
+  and shared handle cursors. Native NT call dispatch extracts r3–r10
+  plus the ninth argument at stack+0x54. M6 adds directory/catalog queries,
+  scatter reads and synchronous I/O completion callbacks.
 - Main module records and verified original XEX header are mapped into
   guest memory, with typed object descriptors, actual command line,
   imported ABI version, virtual hardware info, device pointer slots
@@ -76,7 +74,32 @@ contains no game binary, generated game code, shader bytecode or assets.
   patching, opaque/alpha states, CPU upload and vblank presentation.
   Separate host reference renderer tests packet semantics. This is a
   reusable graphics backend, **not** an Xbox D3D/Xenos translator.
-- Synthetic host tests and a cross-compiled, independently installable VPK.
+- M6: native host worker threads preserve generated C++ stacks while one
+  guest owns the execution token. Thread creation/startup trampoline, exit
+  state, resume/suspend, wait-any/all, deadlines, TLS isolation and critical
+  section contention work. At most 56 worker address slots (4 MiB each,
+  committed only for actual stack/state); completed workers release their
+  stack and are reaped after the last reference. No arbitrary preemption,
+  no guarantee that a CPU-only busy loop yields, no system-process thread
+  emulation or real priority/affinity scheduling.
+- User APCs queue by guest thread and run at alertable wait/delay returns
+  through a copied register context and bounded nested guest stack frame.
+  Synchronous read/write/scatter/gather complete before queuing the guest
+  callback. No kernel APC rundown, DPC execution, asynchronous disk worker
+  or arbitrary exception unwinding. Raised-IRQL spinlocks track the guest
+  PCR owner; blocking while raised is rejected.
+- Read-only catalog directory cursors support case-insensitive wildcards,
+  actual sizes and volume information. Explicit separate save mount accepts
+  flat safe filenames only, with file-length cap of 32 MiB, create/open/
+  overwrite, synchronous read/write and gather, real flush, and file length
+  queries. No delete, rename, nested save folders, sharing enforcement,
+  content-package mapping or save volume capacity claims. Existing game
+  media remains read-only. Host tests reject symlinks and traversal.
+- XAM pool allocation/free, original module execution ID and imported ABI
+  version, English default language, and opt-in local offline profile
+  serialization (signed out by default; no Xbox Live authentication).
+- Synthetic host tests and cross-compiled, independently installable VPK.
+  Interim builds are not game builds and have no game-derived AOT code.
 
 ## Build and test
 
@@ -152,8 +175,14 @@ the original media import gate still applies to actual title data. The
 Linux reference image is written by the host suite to
 `out/vita/host-import-screen.ppm.gxm-reference.ppm`. It verifies scene packet
 semantics, not the actual Vita GPU output (which needs Vita3K/device testing).
-The renderer uses synchronous GPU finish/present for bring-up; it is not
-a performance measurement or final asynchronous display queue.
+M6 replaces the initial CPU-only bitmap presentation with an actual GXM
+textured setup-screen draw and normal display queue callback. The status
+surface uses a 1024-pixel pitch with a 960×544 visible image; queue completion
+and vblank are synchronous for bring-up. If GXM initialization or presentation
+fails, the renderer restores a CPU framebuffer and re-submits it on vblank.
+No emulator execution verification yet. M5's user-provided log reports
+115/115 native checks and the ISO gate; it does not report a GXM draw.
+Thus the reported black screen is not an early guest/runtime crash.
 
 Vita3K storage docs: https://vita3k.org/quickstart and https://vita3k.org/faq
 The bitmap status screen is only for setup/progress; it is not the game
@@ -236,10 +265,11 @@ also identifies 12 guest variable imports requiring memory patching.
   `base + guest_address` anywhere in hooks, SDK or Renut must be migrated.
   The current adapter audits generated C++ only, not external SDK/hook files.
   `raw_read/write` pointers become invalid when their final backing is freed.
-- KernelAbi is single-executor. Basic handles/events/semaphores,
-  file I/O, XAM input and GXM native drawing are implemented, but there
-  is no secondary guest thread scheduling, APC delivery, exception unwind,
-  dynamic XEX modules, guest file writes, or Xbox graphics API translation.
+- KernelAbi serializes guest execution across native worker call stacks.
+  Cooperative waits, user APC delivery, bounded save writes, XAM input and
+  GXM native drawing are implemented. No preemptive busy-loop scheduling,
+  kernel APC/DPC rundown, exception unwind, dynamic XEX modules, content
+  container mapping, complete audio or Xbox graphics API translation.
   File metadata timestamps are unspecified; unopened/unauthorized paths
   return errors. The exported kernel version is the required import ABI
   version, not a claim of full kernel completeness.
@@ -248,8 +278,10 @@ also identifies 12 guest variable imports requiring memory patching.
   The disc receipt is a local progress/version marker, not cryptographic
   proof of ownership or a DRM system. The exact executable hash is still
   checked at every startup.
-- Mapping mutation and function table setup require all guest/render workers
-  to be quiescent. The allocator is not yet a concurrent Xbox kernel heap.
+- Function table setup occurs before execution. Mapping mutation is safe
+  only under the serialized guest token, with other guest workers parked.
+  Render/background workers must not touch guest mappings concurrently.
+  The allocator is not a preemptive concurrent Xbox kernel heap.
   Partial decommit of a backing block does not release the allocation until
   all mappings into it disappear.
 - The budget counts unique backing, not process RSS; page tables, alignment,
@@ -258,7 +290,7 @@ also identifies 12 guest variable imports requiring memory patching.
   fits in available Vita application RAM.
 - Raw atomic forms keep the upstream CAS-style semantics (not a faithful
   PPC reservation monitor). Native synchronization, timebase and thread
-  lifecycle still need implementation and differential testing.
+  lifecycle require further differential and emulator testing.
 - VFP FPSCR mapping and SIMD shifts compile for ARMv7; floating-point edge
   cases and the full instruction corpus need device validation.
 - Native GXM renders the small validated packet format only. No Xenos GPU
@@ -268,11 +300,11 @@ also identifies 12 guest variable imports requiring memory patching.
 
 ## Next milestones
 
-1. Guest secondary thread creation/resume/suspend/termination with per-thread
-   PCR/KTHREAD/TLS and synchronized memory mappings, real wait wakeups, APCs,
-   exception/unwind and runtime module/heap lifetimes. Expand the read-only
-   file service to directory queries and scatter reads; implement separate
-   permission-scoped save storage rather than writing to mounted disc data.
+1. Expand the cooperative scheduler with safe generated-code scheduling
+   points, kernel APC/DPC lifecycle, exception/unwind, runtime module/heap
+   lifetimes, and more complete content/save APIs. Map content devices and
+   directories to private storage, never the original disc. Add a native
+   audio transport and its XAudio/XMA service translation.
 2. Remaining imported APIs and three unresolved variable exports. No
    guessed pointers or bypasses: complete graphics/clock/cert monitor
    contracts only where their actual semantics are known.

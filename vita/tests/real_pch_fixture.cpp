@@ -47,7 +47,7 @@ bool upstream_pch_fixture() {
     if(ctx.r3.u64!=50000000||boot->memory.load<uint32_t>(th.dynamic_tls)!=0x12345678)return false;
     // PPC ABI has eight register args and one right-justified stack word.
     auto a=th.stack.base+32;ctx.r1.u64=th.stack.sp-0x70;
-    boot->memory.store<uint32_t>(uint32_t(ctx.r1.u64)+0x54,1); // FILE_DIRECTORY_FILE
+    boot->memory.store<uint32_t>(uint32_t(ctx.r1.u64)+0x54,0x1000); // FILE_DELETE_ON_CLOSE
     ctx.r3.u64=a;ctx.r4.u64=0x80000000;ctx.r5.u64=a+16;ctx.r6.u64=a+32;
     ctx.r7.u64=0;ctx.r8.u64=0;ctx.r9.u64=0;ctx.r10.u64=1;
     __imp__NtCreateFile(ctx,boot->token());

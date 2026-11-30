@@ -43,6 +43,41 @@ static void generated_probe(PPCContext& ctx, uint8_t* base) {
     ctx.r3.u64 += ptr[0];
 }
 
+// An independent, generated-style worker using the same bridge and imports.
+// The parent owns a recursive critical section when this worker first runs.
+static void scheduler_worker(PPCContext& ctx,uint8_t* base){
+    auto& e=Exec::from(base);auto& k=*e.kernel;
+    auto p=uint32_t(ctx.r3.u64);
+    auto call=[&](uint16_t id,KernelArgs a){
+        KernelAbi::Result r;if(!k.invoke(id,a,r))throw std::runtime_error("fixture import");return r.value;
+    };
+    auto cpu=k.thread();
+    REX_STORE_U32(p+16,cpu.kthread);
+    REX_STORE_U32(p+20,uint32_t(ctx.r13.u64)==cpu.pcr&&uint32_t(ctx.r1.u64)==cpu.stack.sp);
+    REX_STORE_U32(p+24,call(0x154,{0}));
+    call(0x125,{p+64});
+    call(0x155,{0,0x99887766});
+    REX_STORE_U32(p+28,call(0x154,{0}));
+    call(0x130,{p+64});
+    call(0xf6,{REX_LOAD_U32(p+4),0});
+    call(0x101,{});
+    call(0x19,{0x4321});
+    throw std::logic_error("thread exit returned");
+}
+static void scheduler_return(PPCContext& ctx,uint8_t* base){
+    auto& e=Exec::from(base);
+    auto p=uint32_t(ctx.r3.u64);
+    KernelAbi::Result r;
+    if(!e.kernel->invoke(0xfc,{0xfffffffe,p+32},r)||r.value)throw std::runtime_error("self-suspend failed");
+    ctx.r3.u64=0x1234;
+}
+static void scheduler_apc(PPCContext& ctx,uint8_t* base){
+    auto p=uint32_t(ctx.r3.u64);
+    REX_STORE_U32(p+48,uint32_t(ctx.r4.u64));REX_STORE_U32(p+52,uint32_t(ctx.r5.u64));
+    REX_STORE_U32(p+56,uint32_t(ctx.r1.u64));
+    ctx.r4.u64=0xdeadbeef;
+}
+
 struct Checks {
     FILE* out;
     ProbeReport* report;
@@ -95,7 +130,7 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
     if(report) *report=ProbeReport{};
     Checks t{out,report};
     constexpr size_t p=GuestMemory::page_size;
-    t.print("VITA_RECOMP_PROBE 1 pointer_bits=%zu\n",sizeof(void*)*8);
+    t.print("VITA_RECOMP_PROBE 1 pointer_bits=%u\n",unsigned(sizeof(void*)*8));
     try {
         auto e = std::make_unique<Exec>(8*p);
         auto& m=e->memory;
@@ -155,6 +190,58 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
         t.expect("generated macro roundtrip",ctx.r3.u64==0x1234567800000002ull&&ctx.last_indirect_target==0x82000400&&m.load<uint32_t>(0x8200000c)==2);
         t.fault("missing indirect function",FaultCode::bad_function,[&]{e->call(0x91000000,ctx);});
         t.expect("string across scattered pages",m.read_string(0x82001ffc,4)==std::string("\xff\xee\xdd\xcc",4));
+        {
+            auto sched=std::make_unique<Exec>(2*1024*1024);
+            auto& mem=sched->memory;
+            constexpr uint32_t scratch=0x82000000;
+            mem.commit(scratch,p);
+            XexLayout l{};l.stack_size=4*p;l.tls_slots=64;
+            KernelAbi k(mem);auto parent=k.bootstrap(l);k.attach(*sched);
+            const Exec::Mapping workers[]={{0x82001000,scheduler_worker},{0x82002000,scheduler_return},{0x82003000,scheduler_apc}};
+            sched->install(workers,3);
+            auto call=[&](uint16_t id,KernelArgs a){
+                KernelAbi::Result r;if(!k.invoke(id,a,r))throw std::runtime_error("scheduler fixture import");return r.value;
+            };
+            call(0x152,{});call(0x155,{0,0xaabbccdd});
+            call(0xd1,{scratch+4,0,1,0});
+            auto event=mem.load<uint32_t>(scratch+4);
+            call(0x12e,{scratch+64});call(0x125,{scratch+64});
+            t.expect("create suspended guest thread",call(0xd,{scratch,0,scratch+8,0,0x82001000,scratch,1})==0);
+            auto worker=mem.load<uint32_t>(scratch);
+            call(0x101,{});
+            t.expect("suspended worker cannot run",mem.load<uint32_t>(scratch+16)==0);
+            t.expect("resume previous suspend count",call(0xf5,{worker,scratch+12})==0&&mem.load<uint32_t>(scratch+12)==1);
+            call(0x101,{});
+            auto thread=mem.load<uint32_t>(scratch+16);
+            t.expect("worker independent stack PCR and TLS",thread!=parent.kthread&&mem.load<uint32_t>(scratch+20)==1&&mem.load<uint32_t>(scratch+24)==0);
+            t.expect("worker blocks on parent critical section",mem.load<uint32_t>(scratch+28)==0&&mem.load<uint32_t>(scratch+88)==parent.kthread);
+            call(0x130,{scratch+64});
+            t.expect("infinite event wait runs guest worker",call(0xfd,{event,0,0,0})==0&&mem.load<uint32_t>(scratch+28)==0x99887766);
+            t.expect("parent TLS survives native worker",call(0x154,{0})==0xaabbccdd);
+            t.expect("thread exit signals guest dispatcher",call(0xfd,{worker,0,0,0})==0&&mem.load<uint32_t>(thread+0x140)==0x4321&&mem.load<uint8_t>(thread+0xbe)==1);
+            call(0xcf,{worker});call(0xcf,{event});
+            // New thread reaps the exited task and can reuse its address slot.
+            t.expect("thread reuses released state slot",call(0xd,{scratch,0,scratch+8,0,0x82002000,scratch,0})==0&&
+                     k.objects().thread_address(mem.load<uint32_t>(scratch))==thread);
+            auto worker2=mem.load<uint32_t>(scratch);
+            call(0x101,{});
+            t.expect("self suspension yields to parent",mem.load<uint8_t>(thread+0xbc)==1&&mem.load<uint8_t>(thread+0xbe)==0);
+            call(0xf5,{worker2,scratch+12});
+            t.expect("self suspension resumes with prior count",call(0xfd,{worker2,0,0,0})==0&&mem.load<uint32_t>(scratch+32)==0&&mem.load<uint32_t>(thread+0x140)==0x1234);
+            call(0xcf,{worker2});
+            PPCContext waiting{};k.bind(waiting);
+            call(0xe3,{0xfffffffe,0x82003000,scratch,0x1111,0x2222});
+            t.expect("APC pending flag and no early callback",mem.load<uint8_t>(parent.kthread+0x8a)==1&&mem.load<uint32_t>(scratch+48)==0);
+            mem.store<uint64_t>(scratch+40,0);
+            waiting.r3.u64=0;waiting.r4.u64=1;waiting.r5.u64=scratch+40;
+            t.expect("alertable delay dispatches user APC",k.dispatch(0x5a,waiting)&&waiting.r3.u64==0xc0&&
+                waiting.r4.u64==1&&mem.load<uint32_t>(scratch+48)==0x1111&&mem.load<uint32_t>(scratch+52)==0x2222&&
+                mem.load<uint32_t>(scratch+56)==parent.stack.sp-256&&mem.load<uint8_t>(parent.kthread+0x8a)==0);
+            waiting.r3.u64=0;waiting.r4.u64=1;waiting.r5.u64=scratch+40;
+            t.expect("alertable delay without APC reports success",k.dispatch(0x5a,waiting)&&waiting.r3.u64==0);
+            auto start=GuestScheduler::Clock::now();mem.store<uint64_t>(scratch+40,uint64_t(-20000ll));
+            t.expect("cooperative delay respects deadline",call(0x5a,{0,0,scratch+40})==0&&GuestScheduler::Clock::now()-start>=std::chrono::milliseconds(2));
+        }
         // Reservation and per-thread TLS semantics needed by actual imports.
         auto vm_mem=std::make_unique<GuestMemory>(4*p);
         VirtualArena arena(*vm_mem,0x10000,0x50000);
@@ -262,6 +349,15 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
             arg(0x130,{cs});arg(0x130,{cs});
             t.expect("critical section fully released",km->load<uint32_t>(cs+16)==UINT32_MAX&&km->load<uint32_t>(cs+24)==0);
             t.expect("try enter succeeds",arg(0x141,{cs})==1);arg(0x130,{cs});
+            auto spin=scratch+360;
+            t.expect("KfAcquireSpinLock records PCR and raises IRQL",arg(0xb1,{spin})==0&&
+                km->load<uint32_t>(spin)==th.pcr&&km->load<uint8_t>(th.pcr+0x18)==2);
+            t.expect("try spinlock refuses same owner",arg(0xae,{spin})==0);
+            arg(0xb4,{spin,0});
+            t.expect("spinlock release restores IRQL",km->load<uint32_t>(spin)==0&&km->load<uint8_t>(th.pcr+0x18)==0);
+            t.expect("IRQL raise returns previous level",arg(0x85,{})==0&&arg(0xae,{spin})==1);
+            arg(0x89,{spin});arg(0xb3,{0});
+            t.expect("raised spinlock release keeps independent IRQL",km->load<uint32_t>(spin)==0&&km->load<uint8_t>(th.pcr+0x18)==0);
             auto a=arg(0xb,{15,0x41424344,1}),b=arg(0xb,{47,0,0});
             t.expect("pool slabs share backing",a&&b>a&&!(a&15)&&km->committed_bytes()==before+65536);
             km->store<uint32_t>(a,0x12345678);arg(0xf,{a});
@@ -296,6 +392,14 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
             t.expect("XAM packet stable when unchanged",xam(0x191,{0,1,input})&&km->load<uint32_t>(input)==packet);
             gp.buttons=0x2000;
             t.expect("XAM packet changes on input",xam(0x191,{0,1,input})&&km->load<uint32_t>(input)==packet+1);
+            t.expect("no implicit live account",kernel.invoke_xam(0x210,{0},xr)&&xr.value==0);
+            kernel.platform().offline_profile(0x1000000000001234ull,"LocalPlayer");
+            t.expect("local offline profile serialized",kernel.invoke_xam(0x227,{0,0,scratch+880},xr)&&xr.value==0&&
+                km->load<uint64_t>(scratch+880)==0x1000000000001234ull&&km->load<uint32_t>(scratch+892)==1&&
+                km->read_string(scratch+904,11)=="LocalPlayer");
+            t.expect("offline profile rejects online XUID",kernel.invoke_xam(0x20a,{0,2,scratch+928},xr)&&xr.value==0x80070525&&km->load<uint64_t>(scratch+928)==0);
+            t.expect("XAM pool allocation",kernel.invoke_xam(0x1ea,{0,128,scratch+936},xr)&&xr.value==0&&km->load<uint32_t>(scratch+936)!=0);
+            t.expect("XAM pool release",kernel.invoke_xam(0x1ec,{km->load<uint32_t>(scratch+936)},xr)&&xr.value==0);
             t.expect("native 544p mode ABI",xam(0x3d1,{input})&&km->load<uint32_t>(input)==960&&km->load<uint32_t>(input+4)==544&&km->load<uint32_t>(input+20)==0x42700000);
 
         }
@@ -393,7 +497,7 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
         const auto micros=std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now()-start).count();
         t.print("BENCH 1000000 load/store pairs: %lld us checksum=%08x\n",(long long)micros,unsigned(sum));
-        t.print("MEM backing=%zu metadata_estimate=%zu mapped_pages=%zu\n",m.committed_bytes(),m.metadata_bytes(),m.mapped_pages());
+        t.print("MEM backing=%llu metadata_estimate=%llu mapped_pages=%llu\n",(unsigned long long)m.committed_bytes(),(unsigned long long)m.metadata_bytes(),(unsigned long long)m.mapped_pages());
     } catch (const std::exception& ex) {
         t.print("Unexpected exception: %s\n",ex.what());
         t.expect("no unexpected exception",false);

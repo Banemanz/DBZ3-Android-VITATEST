@@ -1482,3 +1482,79 @@ The synthetic 640x480 constant-shader benchmark (M32 hoist) measured
 The M33 ARM hard-float VPK archive validates and includes local AOT
 mappings privately; the reference PNG displays the synthetic four-color
 texture fixture, not a GPU or in-game capture.
+
+## M34 — homogeneous textures, GPU alpha rejection, MSAA and depth ownership
+
+M33 still could not accelerate many otherwise simple guest draws because
+stock libvita2d vertex inputs assume W=1, and its texture shader does not
+discard fragments. M34 expands the native shader repertoire without
+embedding any game shaders or resources.
+
+* Two generic GXP programs are produced by the pinned MIT open-shacccg
+  revision 26da8ebc44717147d002c60d4a80cd6604aace7f, using its independently
+  checked Machine IR profiles: float4 position + float2 TEXCOORD0
+  passthrough, and texture × uniform tint with alpha comparison/kill.
+  See `tools/vita/generate-native-shaders.cpp`. The deterministic source
+  arrays and license are included; `tools/vita/test-open-shader.sh`
+  regenerates and byte-compares them. GXM registration, linking and
+  an actual 32×32 offscreen color/alpha/UV sanity check must all pass
+  before the new capabilities are enabled. Any rejected optional
+  profile stays on the simplified/reference CPU path.
+* Preserve homogeneous W for textured geometry and perspective-correct
+  UVs. Constant-color or depth-only geometry may safely divide by W
+  when clipping is representable. Native clipping preserves W; at a
+  point-filter boundary, retriangulation can shift a texel by a
+  subpixel (three pixels in the 64×64 synthetic scissor fixture).
+* Recognize fixed alpha GE/GT and provable scalar/vector Xenos kill
+  predicates whose expression equals the exported alpha. Use the GXM
+  alpha profile when available. Unrelated predicates, arbitrary
+  discard and unsupported ALU remain on the reference path.
+* Remap shader fetch/export channels and constant alpha into bounded
+  immutable texture views (4 MiB cache) once per source identity.
+  Sampling and tint then occur on GPU. Preserves U8 channels for point
+  and bilinear paths rather than baking arbitrary nonlinear shaders.
+* Native GXM is no longer prohibited for guest MSAA targets. Retain
+  the existing single-sample raster approximation and independently
+  track color lane write coverage. Untouched physical samples survive
+  alias transitions and sample-specific/averaged resolves. Full sample
+  coverage permits a native image capture without sample averaging.
+  This is approximate MSAA rasterization, not multisample quality parity.
+* Keep native depth/stencil allocation across CPU color-only runs.
+  Native/shadow color authority and native depth validity are tracked
+  independently. Deferred depth clears seed only when a consumer
+  needs them; partial nonuniform depth still requires reference tests.
+  Color-only clears use proven bulk fills; pinned native resolve
+  generations reuse their snapshot identity; unnecessary extra GXM
+  finish calls on target discard are removed.
+* If GPU profile/target state prevents native execution, execute the
+  proven lowered representation with the simple CPU sampler rather
+  than the per-fragment Xenos interpreter. Uniform varying inputs and
+  full-plane metadata clears are hoisted. Alpha comparisons now use
+  exact comparisons rather than the depth comparison epsilon.
+* Logs: `GPU NATIVE PROFILES clip_uv=... alpha_cut=... clip_alpha_cut=...`
+  shows the result of the runtime GPU probes. `GPU HYBRID` counts
+  native/CPU, CPU-lowered, fast clears, clip, alpha and MSAA draws and
+  color handoffs. Existing frame timings remain available.
+
+Still missing: general multi-sampler, nonlinear fragment ALU, general
+varying-W vertex color, nonuniform native depth preload, GPU execution
+of guest vertex shaders, and async resource ownership/batching.
+Native profiles are experimentally validated at runtime, not claimed
+working on hardware or Vita3K before the owner's test. 960×544 display
+output and original disc verification remain unchanged.
+
+Linux full pass: 293/293 runtime, 414/414 loader/graphics, 11 tooling
+checks, 124584 ARM math cases, native backing shim. The 640×480 native
+lowering alpha fixture matched reference color exactly and took
+18.033 ms lowered versus 70.353 ms interpreted (3.90× host speedup;
+not measured Vita performance). The native GXP source regeneration
+test also passed.
+
+M34 final package verification: the incremental final loader/graphics retest
+passed **418/418**, after the full host regression suite (293 runtime,
+414 loader/graphics, 11 tooling, 124584 ARM math). The deterministic GXP
+regeneration check passed. The final ARM VPK passed ZIP integrity validation:
+5,444,952 bytes, SHA-256
+`a34c539854a803d6b399641f7704e7824d4890248d7e61ee7cfcd07daf49654b`.
+This is a private, locally linked test package; the AOT and required disc data
+are not in the source commit. Native execution remains to be checked in Vita3K.

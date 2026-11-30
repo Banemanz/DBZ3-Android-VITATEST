@@ -237,14 +237,14 @@ void ReferenceTargetRenderer::prepare_native(const TargetSpec& t,bool preserve){
     }
 }
 void ReferenceTargetRenderer::adopt_native_color(const TargetSpec& t,Texture image){
-    if(t.samples_log2||image.width!=t.width||image.height!=t.height||
+    if(image.width!=t.width||image.height!=t.height||
        image.rgba.size()!=size_t(t.width)*t.height||image.depth24)
         throw std::invalid_argument("invalid native color handoff");
     for(auto& e:targets_)if(e.spec==t){
         e.surface.color=std::move(image);
         // For one physical sample per pixel, every lane equals the
         // authoritative native plane, including preserved old pixels.
-        if(backing_)for(auto& dirty:e.surface.writes)dirty|=15u;
+        if(backing_&&!t.samples_log2)for(auto& dirty:e.surface.writes)dirty|=15u;
         return;
     }
     throw std::invalid_argument("unknown native color target");
@@ -259,9 +259,16 @@ std::optional<std::pair<float,uint8_t>> ReferenceTargetRenderer::uniform_depth(c
     }
     throw std::invalid_argument("unknown native depth target");
 }
+bool ReferenceTargetRenderer::all_color_samples_written(const TargetSpec& t) const{
+    for(const auto& e:targets_)if(e.spec==t){
+        if(!t.samples_log2||!backing_)return true;
+        return std::all_of(e.surface.writes.begin(),e.surface.writes.end(),[](uint16_t v){return (v&15)==15;});
+    }
+    throw std::invalid_argument("unknown native color target");
+}
 void ReferenceTargetRenderer::update_metadata(const TargetSpec& t,const Frame& f){
     for(auto& e:targets_)if(e.spec==t){
-        reference_submit(f,e.surface,t.width,t.height,true,bool(backing_),true);return;
+        reference_submit(f,e.surface,t.width,t.height,true,bool(backing_),true,t.samples_log2!=0);return;
     }
     throw std::invalid_argument("unknown native metadata target");
 }

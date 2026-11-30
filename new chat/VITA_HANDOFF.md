@@ -1720,3 +1720,34 @@ checks, ARM math and backing shim all passed. Owner-only test package
 Synthetic reference `../VitaRecomp-M33-Native-Lowering-Reference.png`.
 Native GXM runs compile and link but Vita3K must verify actual execution;
 report the existing GPU FRAME timing and new GPU HYBRID counters.
+
+## M34 — expand GPU coverage, keep native depth alive
+
+M33 remained too slow for viable owner Vita3K testing. M34 generates
+generic clip-space float4+UV and texture-tint-alpha-discard GXP profiles
+with pinned open-shacccg Machine IR (not title shaders); both have
+runtime patcher checks and 32×32 native GXM probe before use. Exact
+shader channel remaps use bounded cached immutable texture views.
+Recognized sample-alpha predicates, variable-W textures and MSAA
+representative-sample draws can now enter GXM. CPU-lowered runs also
+avoid the full interpreter when GPU profiles or depth state reject.
+Preserve native depth when CPU draws only color; defer depth clears.
+Full-plane clears use bulk writes and native capture reuses pinned
+generation identities. Still no generic multi-sampler/nonlinear
+shader compiler, nonuniform depth import or async GPU batching.
+Refer to vita/README.md M34 for details and limitations.
+
+Full Linux tests 293 runtime, 414 loader/graphics, 11 tooling, ARM math
+and backing shim passed. Generic shader generation byte-for-byte
+reproducible. Alpha fixture 640×480 70.353 ms interpreted versus
+18.033 ms lowered on host (~3.9×), not a Vita FPS benchmark.
+Keep ISO gate and privately linked user AOT unchanged.
+
+M34 final package verification: the incremental final loader/graphics retest
+passed **418/418**, after the full host regression suite (293 runtime,
+414 loader/graphics, 11 tooling, 124584 ARM math). The deterministic GXP
+regeneration check passed. The final ARM VPK passed ZIP integrity validation:
+5,444,952 bytes, SHA-256
+`a34c539854a803d6b399641f7704e7824d4890248d7e61ee7cfcd07daf49654b`.
+This is a private, locally linked test package; the AOT and required disc data
+are not in the source commit. Native execution remains to be checked in Vita3K.

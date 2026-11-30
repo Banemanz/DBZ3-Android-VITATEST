@@ -30,6 +30,7 @@ public:
     void adopt_native_color(const TargetSpec&,Texture);
     std::optional<std::pair<float,uint8_t>> uniform_depth(const TargetSpec&) const;
     void update_metadata(const TargetSpec&,const Frame&);
+    bool all_color_samples_written(const TargetSpec&) const;
     size_t backing_bytes()const noexcept{return backing_?backing_->bytes():0;}
     void submit(const TargetSpec&,const Frame&,bool preserve) override;
     Texture snapshot(const TargetSpec&) override;

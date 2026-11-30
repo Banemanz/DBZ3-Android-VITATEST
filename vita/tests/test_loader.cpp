@@ -992,7 +992,21 @@ int main(int argc,char** argv){
         // only red, not the other three channels or untouched samples.
         auto partial=clear_frame(0xff0000cc);partial.draws[0].color_mask=1;
         partial.draws[0].scissor=Scissor{10,15,22,25};
-        b.submit(ms,partial,true);b.discard(ms);b.restore_edram_target(flat);
+        ReferenceTargetRenderer hybrid_ms(true);
+        hybrid_ms.submit(flat,texture_frame(pattern),false);hybrid_ms.discard(flat);hybrid_ms.restore_edram_target(ms);
+        hybrid_ms.update_metadata(ms,partial);
+        b.submit(ms,partial,true);
+        hybrid_ms.adopt_native_color(ms,b.snapshot(ms));
+        bool hybrid_exact=!hybrid_ms.all_color_samples_written(ms);
+        for(uint8_t select:{0,1,2,3,4,5,6})
+            hybrid_exact&=hybrid_ms.resolve_samples(ms,select,false)->rgba==b.resolve_samples(ms,select,false)->rgba;
+        hybrid_ms.discard(ms);hybrid_ms.restore_edram_target(flat);
+        b.discard(ms);b.restore_edram_target(flat);
+        check(hybrid_exact&&hybrid_ms.snapshot(flat).rgba==b.snapshot(flat).rgba,
+              "M34 hybrid MSAA tracks masked color coverage through every sample resolve and raw alias");
+        hybrid_ms.discard(flat);hybrid_ms.restore_edram_target(ms);
+        hybrid_ms.update_metadata(ms,clear_frame(0xff123456));
+        check(hybrid_ms.all_color_samples_written(ms),"M34 full coverage MSAA shortcut proves all color lanes");
         auto roundtrip=b.snapshot(flat);
         exact=true;
         for(unsigned y=0;y<flat.height;++y)for(unsigned x=0;x<flat.width;++x){
@@ -1776,6 +1790,7 @@ int main(int argc,char** argv){
             auto fast_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-begin).count();
             auto general=std::make_shared<ShaderProgram>(*constant_program);general->input_read_mask=0xffff;
             p->pixel=general;
+            p->vertices.back().varying[0][0]=.8f; // force varying interpreter without changing this constant program
             begin=std::chrono::steady_clock::now();reference_submit(f,slow,640,480,false,true);
             auto slow_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-begin).count();
             check(fast.color.rgba==slow.color.rgba&&fast.depth==slow.depth&&fast.stencil==slow.stencil&&
@@ -1841,6 +1856,109 @@ int main(int argc,char** argv){
             }
             p->vertices.back().position[3]=2;
             check(lower_native_draw(f,d,lowered,native)==NativeLower::unsupported,"M33 varying W cannot lower to stock shader");
+            HybridValidity planes{true,true,false};
+            planes.cpu_written(true,false);
+            check(planes.depth_valid&&!planes.native_color_valid&&planes.shadow_color_valid,
+                "M34 CPU color fallback retains native depth ownership");
+            planes.native_written(false);
+            check(planes.depth_valid&&planes.native_color_valid&&!planes.shadow_color_valid,
+                "M34 native resumes after color-only CPU fallback without depth seed");
+            planes.cpu_written(false,true);
+            check(!planes.depth_valid&&planes.native_color_valid&&!planes.shadow_color_valid,
+                "M34 deferred depth clear leaves native color authoritative");
+            planes.native_written(true);
+            check(planes.depth_valid&&planes.native_color_valid,"M34 native depth seed restores validity");
+            NativeTextureViews views;NativeCapabilities profiles{true,true,true};
+            // W=2 at one corner preserves genuine perspective interpolation;
+            // output is not simply the old affine texture quad.
+            p->vertices.back().position={2,-2,.5f,2};
+            lowered=f;
+            auto clip_result=lower_native_draw(f,d,lowered,native,profiles,&views);
+            check(clip_result==NativeLower::supported&&native.clip_position&&lowered.vertices.back().w==2,
+                "M34 float4 clip/UV profile preserves variable W");
+            if(clip_result==NativeLower::supported){
+                lowered.draws.back()=native;
+                ReferenceSurface a,b;reference_submit(f,a,64,64,false,true);reference_submit(lowered,b,64,64,false,true);
+                check(a.color.rgba==b.color.rgba&&a.depth==b.depth&&a.stencil==b.stencil,
+                    "M34 homogeneous native texture matches perspective reference");
+                auto sc=lowered;sc.draws.back().scissor=Scissor{7,9,53,51};
+                auto clipped=clip_scissors(sc,64,64);
+                auto sc_pixels=reference_draw(sc,64,64),clip_pixels=reference_draw(clipped,64,64);
+                unsigned differences=0;bool edges_only=true;
+                for(size_t k=0;k<sc_pixels.size();++k)if(sc_pixels[k]!=clip_pixels[k]){
+                    ++differences;const size_t x=k%64,y=k/64;
+                    // Retriangulation can move a point-filter transition
+                    // by a subpixel, but must never change coverage or
+                    // introduce a texel not present at the adjacent edge.
+                    edges_only&=x>=7&&x<53&&y>=9&&y<51&&
+                        (clip_pixels[k]==sc_pixels[k-1]||clip_pixels[k]==sc_pixels[k+1]||
+                         clip_pixels[k]==sc_pixels[k-64]||clip_pixels[k]==sc_pixels[k+64]);
+                }
+                check(edges_only&&differences<=8,"M34 homogeneous scissor preserves coverage and UV except subpixel texture transitions");
+            }
+            // Base-level sample swizzle BGR1. The immutable view must
+            // reorder channels exactly and survive multiple draw batches.
+            auto swizzle=decode_program(shader({
+                1u|(2u<<12)|(1u<<16),0x2000u,0,
+                1u|(2u<<12)|(1u<<19)|(1u<<28),0x0002fa0au,0x4000u,
+                write_export|mask|retain,0,(2u<<16)|(2u<<8)|maxv|(3u<<30)}),false,error);
+            p->pixel=swizzle;lowered=f;
+            auto sw=swizzle?lower_native_draw(f,d,lowered,native,profiles,&views):NativeLower::unsupported;
+            check(sw==NativeLower::supported&&native.texture_slot>1,"M34 texture swizzle/constant alpha lowered via immutable view");
+            if(sw==NativeLower::supported){
+                lowered.draws.back()=native;
+                auto copy=lowered.textures.at(native.texture_slot-1);
+                Frame again=f;Draw nd;
+                check(lower_native_draw(f,d,again,nd,profiles,&views)==NativeLower::supported&&
+                    again.textures.at(nd.texture_slot-1)==copy&&views.count()==1,"M34 channel remap cache retains stable texture identity");
+                check(reference_draw(f,64,64)==reference_draw(lowered,64,64),"M34 BGR1 shader output matches remapped draw");
+            }
+            auto alpha_texture=std::make_shared<const Texture>(Texture{2,2,{0x002030f0,0xff20d040,0xffe04030,0x20b040d0}});
+            f.textures[0]=alpha_texture;p->samplers[0].texture=alpha_texture;p->pixel=single;
+            d.alpha_test=Depth::greater_equal;d.alpha_ref=.5f;
+            d.stencil_front.write_mask=d.stencil_back.write_mask=255;
+            f.draws.back()=d;lowered=f;
+            auto alpha=lower_native_draw(f,d,lowered,native,profiles,&views);
+            check(alpha==NativeLower::supported&&native.clip_position&&native.alpha_test==Depth::greater_equal&&native.tinted,
+                "M34 alpha rejected texture shader lowers to GXM kill profile");
+            if(alpha==NativeLower::supported){
+                lowered.draws.back()=native;
+                ReferenceSurface a,b,meta;reference_submit(f,a,64,64,false,true);reference_submit(lowered,b,64,64,false,true);
+                reference_submit(clear_frame(0xff191919),meta,64,64,false,true);
+                reference_submit(lowered,meta,64,64,true,true,true,true);
+                check(a.color.rgba==b.color.rgba&&a.depth==b.depth&&a.stencil==b.stencil&&
+                    meta.depth==b.depth&&meta.stencil==b.stencil,"M34 alpha rejection preserves depth/stencil shadow");
+                auto start=std::chrono::steady_clock::now();ReferenceSurface slow,fast;
+                reference_submit(f,slow,640,480,false);
+                auto slow_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
+                start=std::chrono::steady_clock::now();reference_submit(lowered,fast,640,480,false);
+                auto fast_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
+                check(slow.color.rgba==fast.color.rgba,"M34 640x480 lowered-alpha reference parity");
+                std::printf("BENCH 640x480 alpha interpreter=%lld us lowered=%lld us\n",(long long)slow_us,(long long)fast_us);
+                if(argc==2){
+                    auto image=reference_draw(lowered,320,180);
+                    std::ofstream ppm(std::string(argv[1])+".m34-alpha-clip.ppm",std::ios::binary);
+                    ppm<<"P6\n320 180\n255\n";
+                    for(auto c:image){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}
+                    check(bool(ppm),"M34 homogeneous alpha-cut synthetic image");
+                }
+            }
+            // Scalar KILL_EQ on sample alpha before exporting the texture.
+            // Raw instructions exercise the same decoder as normal shaders.
+            auto kill=decode_program(shader({
+                1u|(3u<<12)|(1u<<16),0x2000u,0,
+                1u|(2u<<12)|(1u<<19)|(1u<<28),0x0002f688u,0x4000u,
+                35u<<26,0,2u|(1u<<29),
+                write_export|mask|retain,0,(2u<<16)|(2u<<8)|maxv|(3u<<30)}),false,error);
+            p->pixel=kill;d.alpha_test.reset();f.draws.back()=d;lowered=f;
+            auto kr=kill?lower_native_draw(f,d,lowered,native,profiles,&views):NativeLower::unsupported;
+            check(kr==NativeLower::supported&&native.alpha_test==Depth::greater&&native.alpha_ref==0,
+                "M34 scalar shader KILL_EQ alpha converts to native discard");
+            if(kr==NativeLower::supported){
+                lowered.draws.back()=native;
+                check(reference_draw(f,64,64)==reference_draw(lowered,64,64),"M34 inline shader kill agrees with native alpha cutoff");
+            }
+
         }else check(false,"M33 single texture shader decodes");
         auto multi=shader({
             1u|(3u<<12)|(5u<<16),0x2000u,0,

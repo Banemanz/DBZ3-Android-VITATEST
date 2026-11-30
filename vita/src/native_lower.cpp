@@ -28,6 +28,11 @@ Lane affine(Lane a,float s,float b){
 Lane add(Lane a,Lane b){
     if(a.kind==Kind::constant)return affine(b,1,a.bias);
     if(b.kind==Kind::constant)return affine(a,1,b.bias);
+    if(a.kind!=Kind::invalid&&a.kind==b.kind&&a.reg==b.reg&&a.component==b.component){
+        a.scale+=b.scale;a.bias+=b.bias;
+        if(!std::isfinite(a.scale)||!std::isfinite(a.bias))return {};
+        return a.scale==0?number(a.bias):a;
+    }
     return {};
 }
 Lane mul(Lane a,Lane b){
@@ -57,8 +62,11 @@ bool alpha_pass(Depth d,float a,float b){
         case Depth::greater_equal:return a>=b;case Depth::always:return true;}
     return false;
 }
+struct AlphaKill {Lane alpha;Depth pass;float cut;};
 struct PixelPlan {
     Vec color{};
+    bool always_discard=false;
+    std::optional<AlphaKill> kill;
     uint8_t mask=0;
     int sampler=-1;
     Lane u,v;
@@ -71,10 +79,9 @@ std::optional<PixelPlan> pixel_plan(const ProgrammableDraw& p){
     PixelPlan out;
     if(!p.pixel){out.color.fill(number(1));out.mask=15;return out;}
     const auto& ps=*p.pixel;
-    if(ps.may_discard)return {};
     if(!(ps.input_read_mask&p.varying_mask)&&!ps.texture_mask){
         auto r=execute_program(ps,ShaderBindings{&p.uniforms});
-        if(r.discarded)return {};
+        if(r.discarded){out.always_discard=true;return out;}
         for(unsigned j=0;j<4;++j)out.color[j]=number(r.color[j]);
         out.mask=r.color_mask;return out;
     }
@@ -86,6 +93,13 @@ std::optional<PixelPlan> pixel_plan(const ProgrammableDraw& p){
             bool uniform=std::all_of(p.vertices.begin(),p.vertices.end(),[&](const auto& v){return v.varying[j][k]==n;});
             r[j][k]=uniform?number(n):Lane{Kind::varying,uint8_t(j),uint8_t(k),1,0};
         }
+    auto kill=[&](Lane a,Depth pass,float cut){
+        if(a.kind!=Kind::sample||a.scale<0||a.bias!=0||!unit(a.scale)||!std::isfinite(cut))return false;
+        if(out.kill&&!(out.kill->alpha==a))return false;
+        if(!out.kill||cut>out.kill->cut||(cut==out.kill->cut&&pass==Depth::greater))
+            out.kill=AlphaKill{a,pass,cut};
+        return true;
+    };
     Lane previous=number(0);
     for(const auto& clause:ps.clauses){
         unsigned kind=clause.kind&3;bool cond=(clause.kind&4)!=0;
@@ -123,7 +137,7 @@ std::optional<PixelPlan> pixel_plan(const ProgrammableDraw& p){
             unsigned vop=(i.c>>24)&31,sop=i.a>>26,vm=(i.a>>16)&15,sm=(i.a>>20)&15;
             // These operations mutate predicate or relative address;
             // never reason over unknown control flow or side effects.
-            if((vop>=20&&vop<=27)||vop==29||(sop>=23&&sop<=24)||(sop>=27&&sop<=39))return {};
+            if((vop>=20&&vop<=23)||vop==29||(sop>=23&&sop<=24)||(sop>=27&&sop<=34))return {};
             bool ex=i.a&0x8000;
             unsigned mv=ex?vm&~sm:vm,ms=ex?sm&~vm:sm;
             auto src=[&](unsigned n,unsigned lane)->Lane{
@@ -139,8 +153,24 @@ std::optional<PixelPlan> pixel_plan(const ProgrammableDraw& p){
                 }
                 return (i.b&(1u<<(26-n)))?affine(a,-1,0):a;
             };
+            // Recognize only provable discard predicates. The kill
+            // comparison must ultimately address exactly the exported alpha
+            // expression; no substitution with an unrelated sampled lane.
+            bool vector_kill=vop>=24&&vop<=27;
+            if(vector_kill)for(unsigned j=0;j<4;++j){
+                auto a=src(0,j),b=src(1,j);
+                if(a.kind==Kind::constant&&b.kind==Kind::constant){
+                    bool discard=vop==24?a.bias==b.bias:vop==25?a.bias>b.bias:vop==26?a.bias>=b.bias:a.bias!=b.bias;
+                    if(discard){out.always_discard=true;return out;}
+                }else if((vop==25||vop==26)&&a.kind==Kind::constant){
+                    if(!kill(b,vop==25?Depth::greater_equal:Depth::greater,a.bias))return {};
+                }else if(vop==24&&((a.kind==Kind::constant&&a.bias==0)||(b.kind==Kind::constant&&b.bias==0))){
+                    if(!kill(a.kind==Kind::constant?b:a,Depth::greater,0))return {};
+                }else return {};
+            }
             Vec vec{};
-            if(mv)for(unsigned j=0;j<4;++j){
+            if(vector_kill)vec.fill(number(0)); // surviving fragments have kill result zero
+            else if(mv)for(unsigned j=0;j<4;++j){
                 auto a=src(0,j),b=src(1,j),c=src(2,j);
                 switch(vop){
                     case 0:vec[j]=add(a,b);break;
@@ -159,7 +189,15 @@ std::optional<PixelPlan> pixel_plan(const ProgrammableDraw& p){
             // accurately when the scalar unit participates in common ALU.
             Lane scalar{};
             if(sop==50)scalar=previous;
-            else if(sop<42){
+            else if(sop>=35&&sop<=39){
+                auto a=src(2,3);
+                if(a.kind==Kind::constant){
+                    float x=a.bias;bool discard=sop==35?x==0:sop==36?x>0:sop==37?x>=0:sop==38?x!=0:x==1;
+                    if(discard){out.always_discard=true;return out;}
+                }else if(sop==35){if(!kill(a,Depth::greater,0))return {};}
+                else return {};
+                scalar=number(0);
+            }else if(sop<42){
                 auto a=src(2,3),b=src(2,0);
                 switch(sop){case 0:scalar=add(a,b);break;case 1:scalar=add(a,previous);break;
                     case 2:scalar=mul(a,b);break;case 3:scalar=mul(a,previous);break;
@@ -201,19 +239,48 @@ bool native_needs_depth(const Draw& d) noexcept{
     return native_writes_depth(d)||d.depth!=Depth::always||
            d.stencil_front.test!=Depth::always||d.stencil_back.test!=Depth::always;
 }
-NativeLower lower_native_draw(const Frame& source,const Draw& d,Frame& destination,Draw& lowered){
+std::shared_ptr<const Texture> NativeTextureViews::get(const std::shared_ptr<const Texture>& src,uint16_t channels){
+    if(!src||src->depth24)return {};
+    if(channels==0x688)return src;
+    for(auto it=entries_.begin();it!=entries_.end();){
+        if(it->source.expired()){
+            bytes_-=texture_storage(*it->view);it=entries_.erase(it);
+        }else if(it->channels==channels&&it->source.lock()==src){
+            auto entry=std::move(*it);entries_.erase(it);entries_.push_back(std::move(entry));return entries_.back().view;
+        }else ++it;
+    }
+    constexpr size_t budget=4*1024*1024;
+    const auto bytes=texture_storage(*src);if(bytes>budget)return {};
+    for(unsigned j=0;j<4;++j)if(((channels>>(3*j))&7)>5)return {};
+    while(!entries_.empty()&&(entries_.size()>=16||bytes_+bytes>budget)){
+        bytes_-=texture_storage(*entries_.front().view);entries_.erase(entries_.begin());
+    }
+    auto image=std::make_shared<Texture>();image->width=src->width;image->height=src->height;image->rgba.resize(src->rgba.size());
+    for(size_t i=0;i<image->rgba.size();++i){
+        uint32_t pixel=0,c=src->rgba[i];
+        for(unsigned j=0;j<4;++j){unsigned k=(channels>>(3*j))&7;
+            pixel|=(k<4?((c>>(8*k))&255u):k==5?255u:0u)<<(8*j);}
+        image->rgba[i]=pixel;
+    }
+    entries_.push_back({src,channels,image});bytes_+=bytes;return image;
+}
+NativeLower lower_native_draw(const Frame& source,const Draw& d,Frame& destination,Draw& lowered,
+                             NativeCapabilities caps,NativeTextureViews* views){
     lowered=d;
     if(!d.programmable)return NativeLower::supported;
     const auto& p=*d.programmable;
     auto plan=pixel_plan(p);
-    if(!plan||(plan->mask&d.color_mask)!=d.color_mask||(d.alpha_test&&!(plan->mask&8)))return NativeLower::unsupported;
-    const unsigned needed=d.color_mask&&effective_blend_word(d)!=0x00010001?15u:d.color_mask;
+    if(!plan)return NativeLower::unsupported;
+    if(plan->always_discard)return NativeLower::invisible;
+    if((plan->mask&d.color_mask)!=d.color_mask||((d.alpha_test||plan->kill)&&!(plan->mask&8)))return NativeLower::unsupported;
+    const unsigned needed=(d.color_mask&&effective_blend_word(d)!=0x00010001?15u:d.color_mask)|((d.alpha_test||plan->kill)?8u:0u);
     if((plan->mask&needed)!=needed)return NativeLower::unsupported;
     // Stock shaders use float3 position + a matrix. With one common W,
     // dividing every position preserves both raster and interpolator math.
-    // Varying-W geometry remains on the reference path for now.
+    // Textured varying-W geometry can use the homogeneous UV profile.
     float w=p.vertices.front().position[3];
-    if(!(w>0)||!std::isfinite(w))return NativeLower::unsupported;
+    if(!(w>=1e-5f)||!std::isfinite(w))return NativeLower::unsupported;
+    bool common_w=std::all_of(p.vertices.begin(),p.vertices.end(),[&](const auto& v){return v.position[3]==w;});
     if(d.viewport){auto v=*d.viewport;if(v.xs<=0||v.ys>=0||v.zs<0||v.zo<0||v.zs+v.zo>1)return NativeLower::unsupported;}
     bool textured=false;
     for(unsigned j=0;j<4;++j){
@@ -222,47 +289,83 @@ NativeLower lower_native_draw(const Frame& source,const Draw& d,Frame& destinati
         if(a.kind==Kind::invalid)return NativeLower::unsupported;
         textured|=a.kind==Kind::sample;
     }
-    // Alpha-test emulation is safe only when output alpha is uniform.
-    if(d.alpha_test){
-        const auto a=plan->color[3];
-        if(a.kind!=Kind::constant)return NativeLower::unsupported;
-        if(!alpha_pass(*d.alpha_test,std::clamp(a.bias,0.f,1.f),d.alpha_ref))return NativeLower::invisible;
+    // Constant alpha comparisons require no fragment kill. The generated
+    // alpha shader implements discard when sampled * tinted alpha < cut.
+    bool alpha_cut=false;
+    std::optional<Depth> compare=d.alpha_test;float cutoff=d.alpha_ref;
+    if(plan->kill){
+        if(!(plan->kill->alpha==plan->color[3]))return NativeLower::unsupported;
+        if(compare&&*compare!=Depth::always&&*compare!=Depth::greater&&*compare!=Depth::greater_equal){
+            if(*compare==Depth::never)return NativeLower::invisible;
+            return NativeLower::unsupported;
+        }
+        if(!compare||*compare==Depth::always||plan->kill->cut>cutoff||
+           (plan->kill->cut==cutoff&&plan->kill->pass==Depth::greater)){
+            compare=plan->kill->pass;cutoff=plan->kill->cut;
+        }
     }
+    if(compare){
+        const auto a=plan->color[3];
+        if(a.kind==Kind::constant){
+            if(!alpha_pass(*compare,std::clamp(a.bias,0.f,1.f),cutoff))return NativeLower::invisible;
+        }else if(*compare==Depth::always){}
+        else if(*compare==Depth::never)return NativeLower::invisible;
+        else if(a.kind==Kind::sample&&(*compare==Depth::greater_equal||*compare==Depth::greater)){
+            if(cutoff>1||(*compare==Depth::greater&&cutoff>=1))return NativeLower::invisible;
+            if(cutoff<0||(*compare==Depth::greater_equal&&cutoff==0)){}
+            else{
+                if(!(common_w?caps.alpha_cut:caps.clip_alpha_cut))return NativeLower::unsupported;
+                alpha_cut=true;
+            }
+        }else return NativeLower::unsupported;
+    }
+    if(!common_w&&!textured){
+        // Uniform color/depth-only geometry has no varying interpolation.
+        for(unsigned j=0;j<4;++j)if((needed&(1u<<j))&&plan->color[j].kind!=Kind::constant)
+            return NativeLower::unsupported;
+    }
+    const bool clip=textured&&!common_w;
+    if(clip&&!caps.clip_uv)return NativeLower::unsupported;
     std::shared_ptr<const Texture> texture;
-    ShaderVec tint{1,1,1,1};
+    ShaderVec tint{1,1,1,1};uint16_t channels=0;
     if(textured){
         if(plan->sampler<0)return NativeLower::unsupported;
         const auto& s=p.samplers[plan->sampler];
         texture=s.texture;
         for(unsigned j=0;j<4;++j){
-            if(!(needed&(1u<<j)))continue;
-            auto a=plan->color[j];
-            // Native texture shader preserves its four channels. Uniform
-            // multiplication is implemented with the stock tint shader.
-            if(a.kind==Kind::constant&&a.bias==0){tint[j]=0;continue;}
-            if(a.kind!=Kind::sample||a.component!=j||a.bias!=0||!unit(a.scale))
-                return NativeLower::unsupported;
-            tint[j]=a.scale;
+            auto a=plan->color[j];unsigned component=j;
+            if(needed&(1u<<j)){
+                if(a.kind==Kind::constant){
+                    component=5;tint[j]=std::clamp(a.bias,0.f,1.f);
+                    if(a.bias==0){component=j;tint[j]=0;}
+                }else if(a.kind==Kind::sample&&a.bias==0&&unit(a.scale)){
+                    component=a.component;tint[j]=a.scale;
+                }else return NativeLower::unsupported;
+            }
+            channels|=uint16_t(component<<(3*j));
         }
-        auto it=std::find(destination.textures.begin(),destination.textures.end(),texture);
-        if(it==destination.textures.end())return NativeLower::unsupported;
-        lowered.material=Material::texture;lowered.texture_slot=uint16_t(it-destination.textures.begin()+1);
+        if(channels!=0x688){
+            if(!views)return NativeLower::unsupported;
+            texture=views->get(texture,channels);
+            if(!texture)return NativeLower::unsupported;
+        }
+        lowered.material=Material::texture;
         lowered.filter=plan->filter;lowered.address_u=s.u;lowered.address_v=s.v;
-        lowered.tint=tint;lowered.tinted=tint!=ShaderVec{1,1,1,1};
+        lowered.tint=tint;lowered.tinted=tint!=ShaderVec{1,1,1,1}||alpha_cut;
     }else{lowered.material=Material::color;lowered.texture_slot=0;lowered.tinted=false;}
     // Keep lowered vertices transactional: a rejected draw must never
     // alter vertices used by any other draw or fallback.
     std::vector<Vertex> vertices;vertices.reserve(p.vertices.size());
     for(const auto& v:p.vertices){
         const auto& pos=v.position;
-        if(pos[3]!=w)return NativeLower::unsupported;
-        float x=pos[0]/w,y=pos[1]/w,z=pos[2]/w;
+        if(!(pos[3]>=1e-5f)||!std::isfinite(pos[3]))return NativeLower::unsupported;
+        float x=pos[0]/pos[3],y=pos[1]/pos[3],z=pos[2]/pos[3];
         // Clipping-disabled depth is only representable when all vertex
         // depths are in range; then clipping and clamp give same result.
         if(d.depth_clamp&&(z<0||z>1))return NativeLower::unsupported;
         if(!std::isfinite(x)||!std::isfinite(y)||!std::isfinite(z)||
            std::abs(x)>1e6f||std::abs(y)>1e6f||std::abs(z)>1e6f)return NativeLower::unsupported;
-        Vertex out{x,y,z,0xffffffff,0,0};
+        Vertex out{clip?pos[0]:x,clip?pos[1]:y,clip?pos[2]:z,0xffffffff,0,0,clip?pos[3]:1.f};
         if(textured){out.u=value(plan->u,v);out.v=value(plan->v,v);
             if(!std::isfinite(out.u)||!std::isfinite(out.v)||std::abs(out.u)>1e6f||std::abs(out.v)>1e6f)
                 return NativeLower::unsupported;
@@ -283,8 +386,20 @@ NativeLower lower_native_draw(const Frame& source,const Draw& d,Frame& destinati
     }
     if(uint64_t(p.first_vertex)+vertices.size()>destination.vertices.size()||
        uint64_t(p.first_vertex)+vertices.size()>source.vertices.size())return NativeLower::unsupported;
+    if(textured){
+        auto it=std::find(destination.textures.begin(),destination.textures.end(),texture);
+        if(it==destination.textures.end()){
+            if(destination.textures.size()>=max_frame_textures)return NativeLower::unsupported;
+            size_t bytes=texture_storage(*texture);
+            if(!destination.texture.rgba.empty())bytes+=texture_storage(destination.texture);
+            for(const auto& item:destination.textures)bytes+=texture_storage(*item);
+            if(bytes>max_texture_bytes)return NativeLower::unsupported;
+            destination.textures.push_back(texture);lowered.texture_slot=uint16_t(destination.textures.size());
+        }else lowered.texture_slot=uint16_t(it-destination.textures.begin()+1);
+    }
     std::copy(vertices.begin(),vertices.end(),destination.vertices.begin()+p.first_vertex);
-    lowered.programmable.reset();lowered.alpha_test.reset();lowered.depth_clamp=false;
+    lowered.programmable.reset();lowered.alpha_test=alpha_cut?compare:std::nullopt;lowered.alpha_ref=cutoff;
+    lowered.clip_position=clip;lowered.depth_clamp=false;
     lowered.transform=identity;
     return NativeLower::supported;
 }

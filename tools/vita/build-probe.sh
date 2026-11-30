@@ -39,7 +39,7 @@ if [[ -n "${VITA_GXM_SHADERS:-}" ]]; then
         EXTRA_SOURCES+=("$shader_dir/${name}_gxp.o")
     done
     EXTRA_LIBS+=(-lSceGxm_stub)
-    VPK_FILES+=(-a "vita/third_party/libvita2d-LICENSE.txt=licenses/libvita2d.txt")
+    VPK_FILES+=(-a "vita/third_party/libvita2d-LICENSE.txt=licenses/libvita2d.txt" -a "vita/third_party/open-shacccg-LICENSE.txt=licenses/open-shacccg.txt")
 fi
 if [[ -n "${VITA_XMA_FFMPEG:-}" ]]; then
     ff="$VITA_XMA_FFMPEG"

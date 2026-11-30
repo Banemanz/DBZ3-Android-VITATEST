@@ -20,8 +20,14 @@ constexpr bool bounded_surface(uint32_t w,uint32_t h) noexcept {
     return w&&h&&w<=max_surface_dimension&&h<=max_surface_dimension&&
            uint64_t((w+7u)&~7u)*h<=max_surface_pixels;
 }
-struct Vertex {float x,y,z;uint32_t rgba;float u,v;};
-static_assert(sizeof(Vertex)==24);
+struct Vertex {
+    // Four contiguous floats for the optional homogeneous GXM stream.
+    float x=0,y=0,z=0,w=1;uint32_t rgba=0;float u=0,v=0;
+    constexpr Vertex()=default;
+    constexpr Vertex(float x_,float y_,float z_,uint32_t c,float u_,float v_,float w_=1):
+        x(x_),y(y_),z(z_),w(w_),rgba(c),u(u_),v(v_){}
+};
+static_assert(sizeof(Vertex)==28);
 using Matrix=std::array<float,16>;
 constexpr Matrix identity={1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
 enum class Material:uint8_t {color,texture};
@@ -77,6 +83,7 @@ struct Draw {
     std::shared_ptr<const ProgrammableDraw> programmable{};
     std::optional<Depth> alpha_test{};
     float alpha_ref=0;
+    bool clip_position=false; // native float4 position / UV passthrough
     bool depth_clamp=false; // programmable D24 depth when guest clipping is disabled
 };
 uint32_t effective_blend_word(const Draw&) noexcept;
@@ -145,7 +152,7 @@ struct ReferenceSurface {
     // bits8..15 stencil write bits. Used by physical EDRAM backing.
     std::vector<uint16_t> writes;
 };
-void reference_submit(const Frame&,ReferenceSurface&,uint32_t w,uint32_t h,bool preserve,bool track_writes=false,bool metadata_only=false);
+void reference_submit(const Frame&,ReferenceSurface&,uint32_t w,uint32_t h,bool preserve,bool track_writes=false,bool metadata_only=false,bool track_color=false);
 Frame clear_frame(uint32_t rgba);
 // Proof for the leading two triangles: can skip preservation of prior color.
 bool fully_overwrites_target(const Frame&) noexcept;

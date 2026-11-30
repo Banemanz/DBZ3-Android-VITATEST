@@ -115,7 +115,8 @@ void validate_draw(const Draw& d){
        d.cull>Cull::counterclockwise||d.filter>Filter::linear||d.address_u>Address::mirror_once||d.address_v>Address::mirror_once||
        d.color_mask>15||!valid_blend_word(effective_blend_word(d)))
         throw std::invalid_argument("invalid draw state");
-    if(d.alpha_test&&(!d.programmable||*d.alpha_test>Depth::always||!std::isfinite(d.alpha_ref)))throw std::invalid_argument("invalid alpha test");
+    if(d.alpha_test&&((!d.programmable&&(d.material!=Material::texture||(*d.alpha_test!=Depth::greater_equal&&*d.alpha_test!=Depth::greater)))||*d.alpha_test>Depth::always||!std::isfinite(d.alpha_ref)))throw std::invalid_argument("invalid alpha test");
+    if(d.clip_position&&(d.programmable||d.material!=Material::texture||d.transform!=identity))throw std::invalid_argument("invalid native clip draw");
     if(d.depth_clamp&&!d.programmable)throw std::invalid_argument("depth clamp needs programmable path");
     if(d.viewport){
         auto v=*d.viewport;
@@ -135,7 +136,7 @@ void validate(const Frame& f){
        f.indices.size()>max_indices||f.draws.empty()||f.draws.size()>max_draws||f.textures.size()>max_frame_textures)
         throw std::invalid_argument("invalid frame packet size");
     for(const auto& v:f.vertices)
-        for(float a:{v.x,v.y,v.z,v.u,v.v})if(!std::isfinite(a)||std::abs(a)>1e6f)throw std::invalid_argument("invalid vertex");
+        for(float a:{v.x,v.y,v.z,v.u,v.v,v.w})if(!std::isfinite(a)||std::abs(a)>1e6f)throw std::invalid_argument("invalid vertex");
     for(auto i:f.indices)if(i>=f.vertices.size())throw std::invalid_argument("vertex index outside packet");
     size_t total=0;
     if(f.texture.width||f.texture.height||!f.texture.rgba.empty())total=texture_storage(f.texture);
@@ -149,6 +150,10 @@ void validate(const Frame& f){
         validate_draw(d);
         if(!d.count||d.count%3||uint64_t(d.first)+d.count>f.indices.size())
             throw std::invalid_argument("invalid draw range");
+        if(!d.programmable)for(uint32_t i=d.first;i<d.first+d.count;++i){
+            float w=f.vertices[f.indices[i]].w;
+            if(w<=0||(!d.clip_position&&w!=1.f))throw std::invalid_argument("invalid native vertex W");
+        }
         if(d.programmable){
             const auto& p=*d.programmable;
             program_bytes+=sizeof(p)+p.vertices.size()*sizeof(ShaderVertex);
@@ -213,10 +218,10 @@ Frame status_frame(const uint32_t* pixels,uint32_t pitch){
 namespace {
 struct Clip {float x,y,z,w,u,v;Pixel c;ShaderVaryings varying{};};
 Clip transform(Vertex v,const Matrix& m){
-    return {v.x*m[0]+v.y*m[4]+v.z*m[8]+m[12],
-            v.x*m[1]+v.y*m[5]+v.z*m[9]+m[13],
-            v.x*m[2]+v.y*m[6]+v.z*m[10]+m[14],
-            v.x*m[3]+v.y*m[7]+v.z*m[11]+m[15],v.u,v.v,unpack(v.rgba)};
+    return {v.x*m[0]+v.y*m[4]+v.z*m[8]+v.w*m[12],
+            v.x*m[1]+v.y*m[5]+v.z*m[9]+v.w*m[13],
+            v.x*m[2]+v.y*m[6]+v.z*m[10]+v.w*m[14],
+            v.x*m[3]+v.y*m[7]+v.z*m[11]+v.w*m[15],v.u,v.v,unpack(v.rgba)};
 }
 Clip lerp(const Clip& a,const Clip& b,float t,uint16_t mask=0){
     auto f=[&](float x,float y){return x+(y-x)*t;};
@@ -235,6 +240,11 @@ bool passes(Depth f,float a,float b){
         case Depth::equal:return std::abs(a-b)<=eps;case Depth::less_equal:return a<=b+eps;
         case Depth::greater:return a>b+eps;case Depth::not_equal:return std::abs(a-b)>eps;
         case Depth::greater_equal:return a>=b-eps;default:return true;}
+}
+bool alpha_passes(Depth f,float a,float b){
+    switch(f){case Depth::never:return false;case Depth::less:return a<b;case Depth::equal:return a==b;
+        case Depth::less_equal:return a<=b;case Depth::greater:return a>b;case Depth::not_equal:return a!=b;
+        case Depth::greater_equal:return a>=b;default:return true;}
 }
 int wrapped(int x,int n,Address mode){
     if(mode==Address::clamp)return std::clamp(x,0,n-1);
@@ -371,7 +381,7 @@ std::optional<PlaneClear> uniform_plane_clear(const Frame& f,std::optional<Plane
     if(known!=7u)return {};
     return value;
 }
-void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32_t h,bool preserve,bool track_writes,bool metadata_only){
+void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32_t h,bool preserve,bool track_writes,bool metadata_only,bool track_color){
     validate(f);if(!bounded_surface(w,h))throw std::invalid_argument("invalid reference target");
     auto& pixels=surface.color.rgba;auto& depth=surface.depth;auto& stencil=surface.stencil;
     if(preserve){
@@ -394,7 +404,7 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
     auto edge=[](const P& a,const P& b,float x,float y){return (x-a.x)*(b.y-a.y)-(y-a.y)*(b.x-a.x);};
     // Constant fragment output depends only on immutable per-draw bindings,
     // not screen position. It can be evaluated once, including discard.
-    struct ConstantFragment {bool eligible=false,ready=false,discarded=false;Pixel color{};};
+    struct ConstantFragment {bool eligible=false,ready=false,discarded=false;Pixel color{};ShaderVaryings input{};};
     auto triangle=[&](P a,P b,P c,const Draw& d,const Texture* tex,ConstantFragment& constant){
         float area=edge(a,b,c.x,c.y);if(std::abs(area)<1e-6f)return;
         // Screen-space clockwise gives a negative edge area (Y down).
@@ -410,7 +420,7 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
         // No shader depth exports are supported. When no instruction can
         // discard and alpha test is off, early tests are equivalent and
         // avoid expensive interpreted shading of occluded fragments.
-        const bool early=!d.programmable||(!d.alpha_test&&(!d.programmable->pixel||!d.programmable->pixel->may_discard));
+        const bool early=!d.alpha_test&&(!d.programmable||!d.programmable->pixel||!d.programmable->pixel->may_discard);
         int minx=std::max(int(sc.left),int(std::floor(std::min({a.x,b.x,c.x})))),
             maxx=std::min(int(sc.right)-1,int(std::ceil(std::max({a.x,b.x,c.x}))));
         int miny=std::max(int(sc.top),int(std::floor(std::min({a.y,b.y,c.y})))),
@@ -443,9 +453,9 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                 return true;
             };
             if(early&&!tests())continue;
-            if(metadata_only){
-                if(!early)throw std::logic_error("discarding shader in metadata-only raster");
-                if(d.depth_write){depth[at]=z;if(track_writes)writes[at]|=16u;}
+            if(metadata_only&&early){
+                if(d.depth_write)depth[at]=z;
+                if(track_writes)writes[at]|=(d.depth_write?16u:0u)|(track_color?d.color_mask:0u);
                 continue;
             }
             // Attributes are perspective-correct; depth is post-divide linear.
@@ -468,7 +478,7 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                         for(unsigned j=0;j<16;++j)if(inputs&(1u<<j))for(unsigned k=0;k<4;++k)
                             varying[j][k]=wa*a.varying[j][k]+wb*b.varying[j][k]+wc*c.varying[j][k];
                         ShaderBindings bindings{&p.uniforms,&p,nullptr,program_sample};
-                        auto r=execute_program(*p.pixel,bindings,0,constant.eligible?nullptr:&varying);
+                        auto r=execute_program(*p.pixel,bindings,0,constant.eligible?&constant.input:&varying);
                         if(r.discarded){
                             if(constant.eligible){constant.ready=true;constant.discarded=true;}
                             continue;
@@ -479,12 +489,17 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                         if(constant.eligible){constant.ready=true;constant.color=src;}
                     }
                 }
-                if(d.alpha_test&&!passes(*d.alpha_test,src.a/255.f,d.alpha_ref))continue;
-                if(!early&&!tests())continue;
             }else if(tex)src=sample(*tex,wa*a.u+wb*b.u+wc*c.u,wa*a.v+wb*b.v+wc*c.v,d.filter,d.address_u,d.address_v);
             else src={wa*a.c.r+wb*b.c.r+wc*c.c.r,wa*a.c.g+wb*b.c.g+wc*c.c.g,
                       wa*a.c.b+wb*b.c.b+wc*c.c.b,wa*a.c.a+wb*b.c.a+wc*c.c.a};
             if(d.tinted){src.r*=d.tint[0];src.g*=d.tint[1];src.b*=d.tint[2];src.a*=d.tint[3];}
+            if(d.alpha_test&&!alpha_passes(*d.alpha_test,src.a/255.f,d.alpha_ref))continue;
+            if(!early&&!tests())continue;
+            if(metadata_only){
+                if(d.depth_write)depth[at]=z;
+                if(track_writes)writes[at]|=(d.depth_write?16u:0u)|(track_color?d.color_mask:0u);
+                continue;
+            }
             uint32_t color=pack(src);
             if(word!=0x00010001){
                 auto dst=unpack(pixels[at]);const float sv[]={src.r,src.g,src.b,src.a},dv[]={dst.r,dst.g,dst.b,dst.a};
@@ -510,9 +525,31 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
         if(metadata_only){
             const auto writes_stencil=[](const StencilFace& s){return s.write_mask&&
                 (s.fail!=StencilOp::keep||s.pass!=StencilOp::keep||s.depth_fail!=StencilOp::keep);};
-            if(!d.depth_write&&!writes_stencil(d.stencil_front)&&!writes_stencil(d.stencil_back))continue;
-            if(d.alpha_test||(d.programmable&&d.programmable->pixel&&d.programmable->pixel->may_discard))
-                throw std::invalid_argument("discarding metadata draw");
+            if(!d.depth_write&&!writes_stencil(d.stencil_front)&&!writes_stencil(d.stencil_back)&&!(track_color&&d.color_mask))continue;
+            if(d.programmable)throw std::invalid_argument("unlowered metadata draw");
+            // Common full-plane clear/restore: no per-fragment coverage loop.
+            if(full_quad(f,d)){
+                auto first=transform(f.vertices[f.indices[d.first]],d.transform);
+                float z=first.z/first.w;bool uniform=true;
+                for(unsigned j=1;j<6;++j){
+                    auto next=transform(f.vertices[f.indices[d.first+j]],d.transform);uniform&=next.z/next.w==z;
+                }
+                const auto& front=d.stencil_front;const auto& back=d.stencil_back;
+                bool no_stencil=!writes_stencil(front)&&!writes_stencil(back);
+                bool uniform_stencil=front==back&&(front.pass==StencilOp::zero||front.pass==StencilOp::replace);
+                if((!d.depth_write||uniform)&&(no_stencil||uniform_stencil)){
+                    if(d.depth_write)std::fill(depth.begin(),depth.end(),z);
+                    uint16_t dirty=(d.depth_write?16u:0u)|(track_color?d.color_mask:0u);
+                    if(!no_stencil){
+                        auto value=front.pass==StencilOp::zero?uint8_t(0):front.reference;
+                        if(front.write_mask==255)std::fill(stencil.begin(),stencil.end(),value);
+                        else for(auto& old:stencil)old=uint8_t((old&~front.write_mask)|(value&front.write_mask));
+                        dirty|=uint16_t(front.write_mask)<<8;
+                    }
+                    if(track_writes&&dirty)for(auto& mask:writes)mask|=dirty;
+                    continue;
+                }
+            }
         }
         // Full-screen solid color fills are common in D3D clears and
         // resolve resets. Preserve depth/stencil and partial write masks.
@@ -528,8 +565,15 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
             }
         }
         ConstantFragment constant;
-        constant.eligible=d.programmable&&(!d.programmable->pixel||
-            !(d.programmable->varying_mask&d.programmable->pixel->input_read_mask));
+        if(d.programmable){
+            const auto& p=*d.programmable;
+            constant.eligible=true;
+            const auto mask=p.pixel?(p.varying_mask&p.pixel->input_read_mask):0;
+            for(unsigned j=0;j<16;++j)if(mask&(1u<<j)){
+                constant.input[j]=p.vertices.front().varying[j];
+                for(const auto& v:p.vertices)if(v.varying[j]!=constant.input[j]){constant.eligible=false;break;}
+            }
+        }
         const auto& vp=d.viewport;
         const Texture* tex=d.material==Material::texture?&texture_for(f,d.texture_slot):nullptr;
         for(uint32_t i=d.first;i<d.first+d.count;i+=3){
@@ -593,7 +637,7 @@ Frame clip_scissors(const Frame& frame,uint32_t w,uint32_t h){
                 if(t==1)return b;
                 auto f=[&](float x,float y){return float(double(x)+(double(y)-x)*t);};
                 auto v=lerp(a.transformed,b.transformed,float(t));
-                Vertex p={f(a.v.x,b.v.x),f(a.v.y,b.v.y),f(a.v.z,b.v.z),pack(v.c),f(a.v.u,b.v.u),f(a.v.v,b.v.v)};
+                Vertex p={f(a.v.x,b.v.x),f(a.v.y,b.v.y),f(a.v.z,b.v.z),pack(v.c),f(a.v.u,b.v.u),f(a.v.v,b.v.v),f(a.v.w,b.v.w)};
                 // Keep intermediate color in floating point across successive planes.
                 return Point{p,v,generated};
             };

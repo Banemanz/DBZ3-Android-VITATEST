@@ -20,7 +20,7 @@
 #else
 struct PPCContext {
     uint32_t last_indirect_target = 0;
-    struct { uint64_t u64=0; } r1,r3,r4,r5,r6,r7,r8,r13;
+    struct { uint64_t u64=0; } r1,r3,r4,r5,r6,r7,r8,r9,r10,r13;
 };
 #endif
 #include "vita_recomp/codegen_adapter.hpp"
@@ -232,6 +232,72 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
             km->write(scratch+128,"abc",4);call(0x12c,scratch+144,scratch+128);
             t.expect("RtlInitAnsiString guest descriptor",km->load<uint16_t>(scratch+144)==3&&
                 km->load<uint16_t>(scratch+146)==4&&km->load<uint32_t>(scratch+148)==scratch+128);
+            // Kernel object and pool semantics execute on both Linux and Vita.
+            uint32_t out=scratch+256,prev=scratch+260,time=scratch+264;
+            auto arg=[&](uint16_t id,KernelArgs a){KernelAbi::Result result;if(!kernel.invoke(id,a,result))throw std::runtime_error("unsupported test API");return result.value;};
+            km->store<uint64_t>(time,0);
+            t.expect("manual reset event creation",arg(0xd1,{out,0,0,1})==0);
+            auto manual=km->load<uint32_t>(out);
+            t.expect("manual event persists across waits",arg(0xfd,{manual,0,0,time})==0&&arg(0xfd,{manual,0,0,time})==0);
+            t.expect("clear event polls timeout",arg(0xce,{manual})==0&&arg(0xfd,{manual,0,0,time})==0x102);
+            t.expect("set event previous state",arg(0xf6,{manual,prev})==0&&km->load<uint32_t>(prev)==0);
+            t.expect("auto reset event creation",arg(0xd1,{out,0,1,1})==0);
+            auto automatic=km->load<uint32_t>(out);
+            t.expect("auto reset consumes signal",arg(0xfd,{automatic,0,0,time})==0&&arg(0xfd,{automatic,0,0,time})==0x102);
+            t.expect("unsignaled indefinite wait explicit",arg(0xfd,{automatic,0,0,0})==0xc00000bb);
+            t.expect("semaphore create and count",arg(0xd5,{out,0,1,2})==0);
+            auto semaphore=km->load<uint32_t>(out);
+            km->store<uint32_t>(scratch+272,semaphore);km->store<uint32_t>(scratch+276,automatic);
+            t.expect("wait all does not partially consume",arg(0xfe,{2,scratch+272,0,0,0,time})==0x102&&arg(0xfd,{semaphore,0,0,time})==0);
+            t.expect("semaphore release previous and overflow",arg(0xf3,{semaphore,2,prev})==0&&km->load<uint32_t>(prev)==0&&arg(0xf3,{semaphore,1,prev})==0xc000012b);
+            t.expect("wait any returns index",arg(0xfe,{2,scratch+272,1,0,0,time})==0);
+            t.expect("duplicate shares signal object",arg(0xda,{manual,out,1})==0&&arg(0xfd,{manual,0,0,time})==0xc0000008);
+            auto duplicate=km->load<uint32_t>(out);
+            t.expect("duplicate lives after source close",arg(0xfd,{duplicate,0,0,time})==0);
+            arg(0xcf,{duplicate});arg(0xcf,{automatic});arg(0xcf,{semaphore});
+            t.expect("close reclaims guest dispatcher memory",km->committed_bytes()==before);
+            auto cs=scratch+320;
+            arg(0x12f,{cs,513});arg(0x125,{cs});arg(0x125,{cs});
+            t.expect("critical section recursion and owner",km->load<uint32_t>(cs+20)==2&&km->load<uint32_t>(cs+24)==th.kthread&&km->load<uint8_t>(cs+1)==3);
+            arg(0x130,{cs});arg(0x130,{cs});
+            t.expect("critical section fully released",km->load<uint32_t>(cs+16)==UINT32_MAX&&km->load<uint32_t>(cs+24)==0);
+            t.expect("try enter succeeds",arg(0x141,{cs})==1);arg(0x130,{cs});
+            auto a=arg(0xb,{15,0x41424344,1}),b=arg(0xb,{47,0,0});
+            t.expect("pool slabs share backing",a&&b>a&&!(a&15)&&km->committed_bytes()==before+65536);
+            km->store<uint32_t>(a,0x12345678);arg(0xf,{a});
+            auto c=arg(0xb,{15,0,1});
+            t.expect("pool reuse zeroes requested allocation",c==a&&km->load<uint32_t>(c)==0);
+            arg(0xf,{b});arg(0xf,{c});
+            t.expect("pool releases empty slabs",km->committed_bytes()==before);
+            uint32_t text=scratch+500,wide=scratch+520,desc=scratch+540,ad=scratch+548;
+            km->write(text,"ABCD",4);
+            t.expect("RTL bounded ANSI to UTF16",arg(0x133,{wide,8,prev,text,4})==0&&km->load<uint32_t>(prev)==8&&km->load<uint16_t>(wide+6)=='D');
+            km->store<uint16_t>(desc,8);km->store<uint16_t>(desc+2,8);km->store<uint32_t>(desc+4,wide);
+            t.expect("RTL allocates UTF8 string",arg(0x142,{ad,desc,1})==0&&km->load<uint16_t>(ad)==4&&km->read_string(km->load<uint32_t>(ad+4),4)=="ABCD");
+            arg(0x127,{ad});
+            t.expect("RTL free clears descriptor",km->load<uint64_t>(ad)==0&&km->committed_bytes()==before);
+            km->write(text+8,"abcd",4);
+            t.expect("RTL case-insensitive compare",arg(0x11d,{text,4,text+8,4,1})==0&&arg(0x11d,{text,4,text+8,4,0})!=0);
+            uint32_t fields=scratch+576;
+            uint16_t dt[]={2000,2,29,12,34,56,789,0};
+            for(unsigned i=0;i<8;++i)km->store<uint16_t>(fields+i*2,dt[i]);
+            t.expect("RTL Gregorian FILETIME leap date",arg(0x13f,{fields,time})==1);
+            arg(0x140,{time,fields+16});
+            t.expect("RTL FILETIME roundtrip",km->load<uint16_t>(fields+16)==2000&&km->load<uint16_t>(fields+20)==29&&km->load<uint16_t>(fields+28)==789&&km->load<uint16_t>(fields+30)==2);
+            km->store<uint16_t>(fields,1900);
+            t.expect("RTL rejects invalid leap date",arg(0x13f,{fields,time})==0&&arg(0x135,{0xc0000008})==6);
+            GamepadState gp{0x1000,0,0,100,-100,0,0};
+            kernel.platform().input_provider([](void* p,GamepadState& g){g=*static_cast<GamepadState*>(p);return true;},&gp);
+            KernelObjects::Result xr;
+            auto xam=[&](uint16_t id,KernelArgs args){return kernel.platform().invoke(id,args,xr)&&xr.value==0;};
+            uint32_t input=scratch+400;
+            t.expect("XAM gamepad serialization",xam(0x191,{0,1,input})&&km->load<uint16_t>(input+4)==0x1000&&km->load<uint16_t>(input+10)==uint16_t(-100));
+            auto packet=km->load<uint32_t>(input);
+            t.expect("XAM packet stable when unchanged",xam(0x191,{0,1,input})&&km->load<uint32_t>(input)==packet);
+            gp.buttons=0x2000;
+            t.expect("XAM packet changes on input",xam(0x191,{0,1,input})&&km->load<uint32_t>(input)==packet+1);
+            t.expect("native 544p mode ABI",xam(0x3d1,{input})&&km->load<uint32_t>(input)==960&&km->load<uint32_t>(input+4)==544&&km->load<uint32_t>(input+20)==0x42700000);
+
         }
         TlsSlots tls;
         TlsSlots::Thread a{},b{};

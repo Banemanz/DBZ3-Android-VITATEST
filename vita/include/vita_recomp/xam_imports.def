@@ -1,0 +1,4 @@
+VITA_XAM_IMPORT(0x190,XamInputGetCapabilities)
+VITA_XAM_IMPORT(0x191,XamInputGetState)
+VITA_XAM_IMPORT(0x192,XamInputSetState)
+VITA_XAM_IMPORT(0x3d1,XGetVideoMode)

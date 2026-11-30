@@ -10,6 +10,8 @@ for tool in arm-vita-eabi-g++ arm-vita-eabi-readelf vita-elf-create vita-make-fs
 done
 FLAGS=(-std=c++17)
 EXTRA_SOURCES=()
+EXTRA_LIBS=()
+VPK_FILES=()
 if [[ -n "${VITA_REXSDK:-}" ]]; then
     python3 tools/vita/prepare_sdk_headers.py "$VITA_REXSDK" "$OUT/sdk-headers"
     test -f "$VITA_REXSDK/thirdparty/simde/simde/x86/sse2.h"
@@ -26,18 +28,31 @@ if [[ -n "${VITA_REXSDK:-}" ]]; then
     FLAGS+=(-DVITA_RECOMP_OWNED_IMAGE -I app/src/main/cpp/loader)
     EXTRA_SOURCES+=(vita/src/owned_image.cpp "$OUT/lzxd-vita.o" "$OUT/xex-image-vita.o")
 fi
+if [[ -n "${VITA_GXM_SHADERS:-}" ]]; then
+    # Only MIT-licensed generic color/texture programs from pinned libvita2d.
+    test "$(git -C "$VITA_GXM_SHADERS" rev-parse HEAD)" = a8f15ab09d5233f0a4e4ad0e8f6ade0da888cbed
+    shader_dir="$VITA_GXM_SHADERS/libvita2d/shader/compiled"
+    FLAGS+=(-DVITA_RECOMP_GXM)
+    EXTRA_SOURCES+=(vita/src/gxm_renderer.cpp vita/src/render_core.cpp)
+    for name in color_v color_f texture_v texture_f; do
+        test -f "$shader_dir/${name}_gxp.o"
+        EXTRA_SOURCES+=("$shader_dir/${name}_gxp.o")
+    done
+    EXTRA_LIBS+=(-lSceGxm_stub)
+    VPK_FILES+=(-a "vita/third_party/libvita2d-LICENSE.txt=licenses/libvita2d.txt")
+fi
 "$BIN/arm-vita-eabi-g++" "${FLAGS[@]}" -O2 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
   -ffp-contract=off -Wall -Wextra -Werror -I vita/include -I vita/tests \
-  vita/src/guest_memory.cpp vita/src/kernel_memory.cpp vita/src/kernel_abi.cpp vita/src/disc_io.cpp vita/src/image_loader.cpp vita/src/xex_layout.cpp vita/src/data_check.cpp vita/src/media_install.cpp vita/src/screen.cpp vita/tests/self_test.cpp "${EXTRA_SOURCES[@]}" vita/src/vita_main.cpp \
+  vita/src/guest_memory.cpp vita/src/kernel_memory.cpp vita/src/kernel_abi.cpp vita/src/kernel_objects.cpp vita/src/kernel_pool.cpp vita/src/platform_abi.cpp vita/src/kernel_module.cpp vita/src/kernel_rtl.cpp vita/src/disc_io.cpp vita/src/image_loader.cpp vita/src/xex_layout.cpp vita/src/data_check.cpp vita/src/media_install.cpp vita/src/screen.cpp vita/tests/self_test.cpp "${EXTRA_SOURCES[@]}" vita/src/vita_main.cpp \
   -Wl,-Map,"$OUT/armv7-probe.map" -o "$OUT/armv7-probe.elf" \
-  -lSceDisplay_stub -lSceCtrl_stub -lSceSysmem_stub -lSceIofilemgr_stub -lSceProcessmgr_stub -lSceKernelThreadMgr_stub
+  -lSceDisplay_stub -lSceCtrl_stub -lSceSysmem_stub -lSceIofilemgr_stub -lSceProcessmgr_stub -lSceKernelThreadMgr_stub "${EXTRA_LIBS[@]}"
 "$BIN/arm-vita-eabi-readelf" -h "$OUT/armv7-probe.elf" | tee "$OUT/armv7-probe-elf.txt"
 grep -q 'ELF32' "$OUT/armv7-probe-elf.txt"
 grep -q 'Machine:.*ARM' "$OUT/armv7-probe-elf.txt"
 "$BIN/vita-elf-create" "$OUT/armv7-probe.elf" "$OUT/armv7-probe.velf"
 "$BIN/vita-make-fself" -s "$OUT/armv7-probe.velf" "$OUT/eboot.bin"
 "$BIN/vita-mksfoex" -s TITLE_ID=VRTP00001 "Vita Recomp Runtime Probe" "$OUT/param.sfo"
-"$BIN/vita-pack-vpk" -s "$OUT/param.sfo" -b "$OUT/eboot.bin" "$OUT/VitaRecompProbe.vpk"
+"$BIN/vita-pack-vpk" -s "$OUT/param.sfo" -b "$OUT/eboot.bin" "${VPK_FILES[@]}" "$OUT/VitaRecompProbe.vpk"
 python3 - "$OUT/VitaRecompProbe.vpk" <<'PY'
 import sys, zipfile
 with zipfile.ZipFile(sys.argv[1]) as f:

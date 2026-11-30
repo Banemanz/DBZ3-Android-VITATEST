@@ -3,7 +3,7 @@
 
 namespace vita_recomp {
 struct XexPageRange { uint32_t size; uint8_t type; };
-struct XexImportLibrary { std::string name; std::vector<uint32_t> records; };
+struct XexImportLibrary { std::string name; std::vector<uint32_t> records; uint32_t version=0; };
 struct XexImport { std::string library; uint16_t ordinal; uint32_t value_address,thunk_address; };
 struct XexLayout {
     LoadedImage image;
@@ -12,6 +12,7 @@ struct XexLayout {
     uint32_t import_records=0;
     std::vector<XexImportLibrary> libraries;
     std::vector<XexPageRange> ranges;
+    std::vector<uint8_t> header_bytes;
 };
 // Read only public executable-header metadata; no decryption or codegen.
 XexLayout read_xex_layout(const uint8_t* xex,size_t length);

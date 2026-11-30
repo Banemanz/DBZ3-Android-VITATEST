@@ -4,7 +4,7 @@ This target is independent of the Android build. It is an early native media ins
 recompilation on a 32-bit ARMv7 host, not a playable game. The VPK
 contains no game binary, generated game code, shader bytecode or assets.
 
-## Status (M1–M4)
+## Status (M1–M5)
 
 - Sparse 32-bit guest address space with a 4 KiB-page two-level table; handles
   endian scalar loads/stores, unaligned accesses, non-contiguous page crossings
@@ -51,6 +51,31 @@ contains no game binary, generated game code, shader bytecode or assets.
 - Original ISO is required for a fresh import, producing the completion
   receipt only after transactional extraction. Legacy extraction requires
   byte-for-byte revalidation against the ISO; no file overwrite.
+- M5 adds a guest slab pool, named/unnamed manual-reset and auto-reset
+  dispatcher events, semaphores, handle duplication/close, typed pointer
+  references, wait-any/all and recursive critical sections. The bootstrap
+  executor supports immediate and bounded finite waits; no APC delivery or
+  guest secondary-thread scheduler yet. Contended/infinite unsignaled
+  waits are explicit unsupported operations, not fabricated success.
+- Read-only mounted files support case-insensitive explicit guest paths,
+  synchronous open/read/seek/info, partial/EOF results, event completion
+  and shared handle cursors. No arbitrary host path resolution, writes,
+  asynchronous callbacks, or directory enumeration. Native NT call
+  dispatch now extracts r3–r10 plus the ninth argument at stack+0x54.
+- Main module records and verified original XEX header are mapped into
+  guest memory, with typed object descriptors, actual command line,
+  imported ABI version, virtual hardware info, device pointer slots
+  and an initialized video critical section. Nine of the twelve actual
+  variable imports have storage; missing exports still prevent binding.
+- Native input adapts a Vita gamepad to the big-endian XAM structures,
+  with packet numbering, capability masks and disconnect handling.
+  No rumble hardware or L2/R2 emulation. Calendar and Unicode/string
+  conversions, pool ownership and basic NT status mappings also work.
+- Native GXM backend: validated clip-space indexed draw packets, two
+  CDRAM display surfaces, depth/stencil, color and texture shader
+  patching, opaque/alpha states, CPU upload and vblank presentation.
+  Separate host reference renderer tests packet semantics. This is a
+  reusable graphics backend, **not** an Xbox D3D/Xenos translator.
 - Synthetic host tests and a cross-compiled, independently installable VPK.
 
 ## Build and test
@@ -68,7 +93,10 @@ For the real SDK instruction context, not just a synthetic context:
 git clone --depth 1 --branch v0.10.0 https://github.com/rexglue/rexglue-sdk.git /path/to/rexglue
 git -C /path/to/rexglue submodule update --init --depth 1 thirdparty/simde thirdparty/libmspack
 VITA_REXSDK=/path/to/rexglue bash tools/vita/test-host.sh
-VITA_REXSDK=/path/to/rexglue VITASDK=/path/to/vitasdk bash tools/vita/build-probe.sh
+git clone https://github.com/xerpi/libvita2d.git /path/to/libvita2d
+git -C /path/to/libvita2d checkout --detach a8f15ab09d5233f0a4e4ad0e8f6ade0da888cbed
+VITA_GXM_SHADERS=/path/to/libvita2d VITA_REXSDK=/path/to/rexglue \
+  VITASDK=/path/to/vitasdk bash tools/vita/build-probe.sh
 ```
 
 The VitaSDK toolchain used for the initial cross-build was the hard-float
@@ -77,6 +105,12 @@ checksum. The output is `out/vita/VitaRecompProbe.vpk`; the GitHub Actions
 workflow builds and uploads it. No external game binaries or Android SDK are
 needed. Omitting VITA_REXSDK builds a smaller stand-alone synthetic probe.
 The VPK is intentionally not checked into the repository.
+The GXM build uses only four generic color/texture shader object files from
+MIT-licensed [libvita2d](https://github.com/xerpi/libvita2d/tree/a8f15ab09d5233f0a4e4ad0e8f6ade0da888cbed).
+The pinned source also contains the corresponding Cg shader sources. The
+license is in `vita/third_party/libvita2d-LICENSE.txt` and in the VPK.
+Omitting VITA_GXM_SHADERS builds the runtime without the native GXM backend.
+No game GPU program or asset is packaged.
 
 ## Vita3K: install original data once
 
@@ -107,6 +141,19 @@ The VPK is intentionally not checked into the repository.
    "EXECUTABLE IMAGE MAPPED" means exactly that, not game execution.
    There is no linked title AOT core yet. Start exits. Logs are at
    `ux0:data/vita-recomp-probe/probe.log`.
+
+### Native GXM test
+
+Press Triangle from the setup screen to enter the native GXM path. The
+procedural scene draws a textured quad, layered depth-tested geometry,
+alpha blending and color samples at 960×544. Circle returns to the setup
+screen. No original disc is required for this *standalone graphics test*;
+the original media import gate still applies to actual title data. The
+Linux reference image is written by the host suite to
+`out/vita/host-import-screen.ppm.gxm-reference.ppm`. It verifies scene packet
+semantics, not the actual Vita GPU output (which needs Vita3K/device testing).
+The renderer uses synchronous GPU finish/present for bring-up; it is not
+a performance measurement or final asynchronous display queue.
 
 Vita3K storage docs: https://vita3k.org/quickstart and https://vita3k.org/faq
 The bitmap status screen is only for setup/progress; it is not the game
@@ -189,8 +236,13 @@ also identifies 12 guest variable imports requiring memory patching.
   `base + guest_address` anywhere in hooks, SDK or Renut must be migrated.
   The current adapter audits generated C++ only, not external SDK/hook files.
   `raw_read/write` pointers become invalid when their final backing is freed.
-- KernelAbi is single-threaded. No process object, handles, waits/APCs,
-  filesystem kernel calls, exception unwinding, XAM, or graphics yet.
+- KernelAbi is single-executor. Basic handles/events/semaphores,
+  file I/O, XAM input and GXM native drawing are implemented, but there
+  is no secondary guest thread scheduling, APC delivery, exception unwind,
+  dynamic XEX modules, guest file writes, or Xbox graphics API translation.
+  File metadata timestamps are unspecified; unopened/unauthorized paths
+  return errors. The exported kernel version is the required import ABI
+  version, not a claim of full kernel completeness.
   Memory APIs support the ordinary read-only/read-write cases and subset
   of guest heaps; unimplemented allocation flags fail rather than lying.
   The disc receipt is a local progress/version marker, not cryptographic
@@ -209,26 +261,29 @@ also identifies 12 guest variable imports requiring memory patching.
   lifecycle still need implementation and differential testing.
 - VFP FPSCR mapping and SIMD shifts compile for ARMv7; floating-point edge
   cases and the full instruction corpus need device validation.
-- No Xenos GPU emulation, no Vulkan/D3D renderer, and no fake success stubs.
-  The graphics work follows successful CPU/runtime bring-up.
+- Native GXM renders the small validated packet format only. No Xenos GPU
+  emulation, Direct3D API state/resource translation, title shader execution,
+  audio translation, or fake success stubs. Current GXM texture row alignment
+  is 8 pixels; only RGBA8, U16 indices and clip-space geometry are supported.
 
 ## Next milestones
 
-1. Extend first-thread kernel services beyond M4. Implement the remaining
-   import functions and all 12 variable objects, process/handle/synchronization
-   and filesystem services. The local AOT object audit passes; link remains
-   blocked by remaining imports and full runtime initialization.
-2. Implement a bounded image/heap loader, native synchronization, clocks,
-   filesystem, audio/input and explicit import dispatch for headless boot.
-   Test original code only from the owner's local disc files.
-3. Add the native GXM renderer beneath the verified Direct3D hook interface
-   from `docs/renut/HOOKMAP_BUDOKAI.md`, with a synthetic render test first.
-   Renut Vulkan/Plume is not assumed to run on Vita. Translate only the used
-   shaders offline from the owner's local files and validate render-target
-   and texture lifetimes; never ship original assets.
-4. Target Vita native 960×544 at 60 Hz display output; keep simulation cadence
-   independent of rendering and profile before promising 60 FPS. Effects
-   such as bloom/specular highlights follow measured GPU and RAM budgets.
+1. Guest secondary thread creation/resume/suspend/termination with per-thread
+   PCR/KTHREAD/TLS and synchronized memory mappings, real wait wakeups, APCs,
+   exception/unwind and runtime module/heap lifetimes. Expand the read-only
+   file service to directory queries and scatter reads; implement separate
+   permission-scoped save storage rather than writing to mounted disc data.
+2. Remaining imported APIs and three unresolved variable exports. No
+   guessed pointers or bypasses: complete graphics/clock/cert monitor
+   contracts only where their actual semantics are known.
+3. Build an independent D3D-style resource/state translation layer over the
+   native GXM packet backend. Use synthetic textured indexed/depth/blend
+   fixtures before adding render-target lifetimes, shader lowering,
+   Xenos-specific texture layouts and synchronization. No title shader
+   output is distributed.
+4. 960×544 / 60 Hz presentation target; simulation cadence independent
+   of frame rate. Optimize after Vita3K/physical device validation.
+   Add audio, texture caching, effects with measured budgets.
 
 For reference, the fork's Renut hook census identifies 27 mapped hooks out of
 29 in the source reference, and 108 unique shader containers for B3 (34 VS,

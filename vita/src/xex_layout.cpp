@@ -62,7 +62,7 @@ XexLayout read_xex_layout(const uint8_t* data,size_t n) {
                 need(out.import_records<=UINT32_MAX-records,"IMPORT COUNT OVERFLOW");
                 const auto index=be16(data+value+off+36)&0xff;
                 need(size_t(index)<names.size(),"INVALID IMPORT LIBRARY NAME INDEX");
-                XexImportLibrary library{names[index],{}};
+                XexImportLibrary library{names[index],{},be(data+value+off+28)};
                 for(uint32_t j=0;j<records;++j){
                     auto a=be(data+value+off+40+4*j);
                     need(!a||(!(a&3)&&a>=out.image.base&&uint64_t(a)+4<=uint64_t(out.image.base)+out.image.size),
@@ -78,6 +78,7 @@ XexLayout read_xex_layout(const uint8_t* data,size_t n) {
          !(out.image.entry&3),"INVALID XEX ENTRY POINT");
     uint64_t offset=out.image.entry-out.image.base;
     for(auto r:out.ranges){if(offset<r.size){need(r.type==1,"ENTRY NOT IN CODE PAGES");break;}offset-=r.size;}
+    out.header_bytes.assign(data,data+limit);
     return out;
 }
 std::vector<XexImport> read_xex_imports(const XexLayout& layout,const GuestMemory& mem){

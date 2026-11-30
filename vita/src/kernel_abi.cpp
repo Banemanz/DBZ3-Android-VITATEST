@@ -52,6 +52,7 @@ KernelAbi::Thread KernelAbi::bootstrap(const XexLayout& l,uint32_t stack_base,ui
         for(uint32_t off:{0x74u,0x7cu,0x144u,0x154u}){w(k,off,k+off);w(k,off+4,k+off);}
         memory_.store<uint64_t>(k+0x130,filetime());
         w(k,0x14c,1);w(k,0x150,l.image.entry);w(k,0x17c,1);
+        objects_.set_bootstrap_thread(t.kthread);
     } catch(...){memory_.unmap(state_base,state_bytes);memory_.unmap(stack.base,stack.size);throw;}
     tls_used_.swap(slot_state);thread_=t;return t;
 }
@@ -110,11 +111,51 @@ bool KernelAbi::supports(uint16_t id) noexcept {
         default:return false;
     }
 }
-bool KernelAbi::invoke(uint16_t id,const std::array<uint32_t,6>& a,Result& r){
+bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r){
     if(!supports(id))return false;
     if(!thread_.pcr)throw std::logic_error("kernel ABI requires initialized guest thread");
     r={};
+    KernelObjects::Result object_result;
+    if(objects_.invoke(id,a,object_result)||rtl_.invoke(id,a,object_result)){r={object_result.value,object_result.writes_r3};return true;}
     switch(id){
+        case 0x12b:r.value=module_.header_field(a[0],a[1]);break;
+        case 0x194:r.value=module_.privilege(a[0]);break;
+        case 0x195:
+            if(!a[1]){r.value=160;break;}
+            {auto h=module_.module_handle(a[0]);memory_.store<uint32_t>(a[1],h);r.value=h?0:1168;break;}
+        case 0x1ca:platform_.video_mode(a[0]);r.writes_r3=false;break;
+        case 0xb:r.value=pool_.allocate(a[0],a[1],a[2]!=0);break;
+        case 0xf:if(a[0]&&!pool_.release(a[0]))throw std::runtime_error("invalid pool free");r.writes_r3=false;break;
+        case 0x5f:case 0x7d:{
+            auto ptr=thread_.kthread+0xb0;
+            // APC disable count is guest-visible; no APC is delivered yet.
+            int32_t count=int32_t(memory_.load<uint32_t>(ptr));
+            if(id==0x5f&&count==INT32_MIN)throw std::runtime_error("critical region overflow");
+            if(id==0x7d&&count>=0)throw std::runtime_error("critical region underflow");
+            memory_.store<uint32_t>(ptr,uint32_t(id==0x5f?count-1:count+1));
+            r.writes_r3=false;break;}
+        case 0x12e:case 0x12f:{
+            uint32_t p=a[0];std::array<uint8_t,28> zero{};memory_.write(p,zero.data(),zero.size());
+            memory_.store<uint8_t>(p,1);memory_.store<uint8_t>(p+1,uint8_t(id==0x12f?std::min<uint64_t>((uint64_t(a[1])+255)/256,255):0));
+            memory_.store<uint32_t>(p+8,p+8);memory_.store<uint32_t>(p+12,p+8);
+            memory_.store<uint32_t>(p+16,UINT32_MAX);r.writes_r3=id==0x12f;break;}
+        case 0x125:case 0x141:case 0x130:{
+            uint32_t p=a[0];memory_.raw_write(p,28,4);
+            uint32_t owner=memory_.load<uint32_t>(p+24),depth=memory_.load<uint32_t>(p+20);
+            if(id==0x130){
+                if(owner!=thread_.kthread||!depth)throw std::runtime_error("critical section not owned");
+                --depth;memory_.store<uint32_t>(p+20,depth);
+                memory_.store<uint32_t>(p+16,depth-1);
+                if(!depth)memory_.store<uint32_t>(p+24,0);
+                r.writes_r3=false;break;
+            }
+            if(owner&&owner!=thread_.kthread){
+                if(id==0x141){r.value=0;break;}
+                throw std::runtime_error("contended critical section requires guest scheduler");
+            }
+            if(depth==UINT32_MAX||(!owner&&depth))throw std::runtime_error("invalid critical section state");
+            ++depth;memory_.store<uint32_t>(p+16,depth-1);memory_.store<uint32_t>(p+20,depth);
+            memory_.store<uint32_t>(p+24,thread_.kthread);r.value=1;r.writes_r3=id==0x141;break;}
         case 0x66:r.value=memory_.load<uint8_t>(thread_.kthread+0x73);break;
         case 0x83:r.value=50000000;break;
         case 0x84:if(a[0])memory_.store<uint64_t>(a[0],filetime());r.writes_r3=false;break;
@@ -183,6 +224,7 @@ bool KernelAbi::invoke(uint16_t id,const std::array<uint32_t,6>& a,Result& r){
             }break;
         case 0x154:if(a[0]<tls_used_.size())r.value=memory_.load<uint32_t>(thread_.dynamic_tls+4*a[0]);break;
         case 0x155:if(a[0]<tls_used_.size()){memory_.store<uint32_t>(thread_.dynamic_tls+4*a[0],a[1]);r.value=1;}break;
+        default:throw std::logic_error("registered export without implementation");
     }
     return true;
 }

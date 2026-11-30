@@ -112,3 +112,59 @@ commands, exact toolchain/SDK pins, limitations and milestones.
   ELF32 ARM build defines the 19 corresponding previously unresolved AOT
   symbols, without linking the AOT objects. VPK archive verified locally.
   This is still a compatibility probe, not a playable port.
+
+
+## M5 — kernel object/file/module ABI and native GXM
+
+- Same PR #1 branch, no changes to Android and no copyrighted executable,
+  recompilation objects, shaders or game data checked in or packaged.
+- Real SDK namespace wrappers now use r3–r10 plus the ninth argument at
+  r1+0x54 (PPC64 right-justified word). 71 ABI exports in total, including
+  66 of the 180 actual function imports (62/148 xboxkrnl, 4/32 XAM).
+  These are scoped implementations, not full parity for all inputs.
+- Guest handles in Xbox-style high handle space; dispatcher events,
+  semaphore counts, duplicate/close, named objects, typed references and
+  reference lifetimes, native pointer waits, wait-any/all; finite timeout
+  respects duration. No scheduler or alertable APCs; unsignaled infinite
+  waits fail explicitly. Pool uses 64 KiB slabs and 16-byte extents,
+  reclaims empty slabs. Critical sections are recursive for the bootstrap
+  thread only; contended enter needs actual scheduling.
+- Explicit verified read-only mount catalog game: => extracted files.
+  NtOpenFile/NtCreateFile (read-only), NtReadFile, file position, standard
+  and network metadata, full attributes query, EOF and duplicate cursor.
+  No writes or arbitrary host paths. File timestamps unspecified.
+- KernelModule preserves original XEX header bytes in read-only guest
+  memory and creates LDR record, command line, typed object descriptors,
+  basic hardware/import ABI version and writable video pointer fields.
+  9/12 actual variable imports have storage. Remaining KeTimeStampBundle,
+  VdGpuClockInMHz, KeCertMonitorData intentionally unresolved. Variable
+  relocator still fails closed on any missing import; no title launch.
+- XAM input provider serialization + Vita controller mapping; native video
+  mode 960x544/60 Hz. No rumble/l2/r2 emulation. UTF16/UTF8 conversions,
+  Gregorian FILETIME and a subset of status-to-error conversions.
+- GxmBackend uses real VitaSDK GXM context/render target, shader patcher,
+  two CDRAM buffers, GPU vertex/index/texture storage, depth/stencil and
+  alpha blending, verified canonical draw packets. Synchronous GPU finish
+  and vblank; not a performance claim. Generic MIT libvita2d shader objects
+  from pinned commit a8f15ab09d5233f0a4e4ad0e8f6ade0da888cbed, only color
+  and texture programs; license copied into VPK. Triangle starts original
+  procedural texture/depth/alpha scene, Circle returns to main.
+  Linux reference renderer consumes the same frame packet; preview is
+  not a GPU capture. D3D/Xenos state and shader translation not yet done.
+- Next: true guest thread scheduling, APC/waits, remaining imports and
+  exception handling, read/scatter/directory/save layer, audio, and
+  D3D-style resource/state translation above GxmBackend. Original disc
+  gate still mandatory for actual title data. Do not link/ship game-derived
+  objects or claim in-game boot; the native runtime and reference tests
+  are independently useful.
+
+### M5 final verification
+- Linux final: 114/114 runtime, 60/60 loader/render, 7/7 Python tests.
+- Address/undefined-behavior sanitizer pass: 109/109 runtime, 60/60
+  loader/render, 7/7 Python tests (leak detection disabled on this host).
+- Local owned-image layout: 7,143,424 image bytes / 7,430,144 backing
+  bytes, 66/180 function handlers and 9/12 variable storage; code
+  read-only checks passed. No game-derived code linked or distributed.
+- VitaSDK final ELF32 ARM hard-float build and VPK ZIP integrity passed.
+  Archive contains eboot.bin, sce_sys/param.sfo, shader MIT notice.
+  Native GXM runtime execution in Vita3K has not been verified.

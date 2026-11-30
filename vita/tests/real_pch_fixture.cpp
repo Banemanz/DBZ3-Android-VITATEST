@@ -44,5 +44,12 @@ bool upstream_pch_fixture() {
         {0x82000100,vita_recomp::kernel_export(0x83)}};
     if(!boot->install(import_entries,2)||vita_recomp::kernel_export(0xffff))return false;
     boot->call(0x82000000,ctx);
-    return ctx.r3.u64==50000000&&boot->memory.load<uint32_t>(th.dynamic_tls)==0x12345678;
+    if(ctx.r3.u64!=50000000||boot->memory.load<uint32_t>(th.dynamic_tls)!=0x12345678)return false;
+    // PPC ABI has eight register args and one right-justified stack word.
+    auto a=th.stack.base+32;ctx.r1.u64=th.stack.sp-0x70;
+    boot->memory.store<uint32_t>(uint32_t(ctx.r1.u64)+0x54,1); // FILE_DIRECTORY_FILE
+    ctx.r3.u64=a;ctx.r4.u64=0x80000000;ctx.r5.u64=a+16;ctx.r6.u64=a+32;
+    ctx.r7.u64=0;ctx.r8.u64=0;ctx.r9.u64=0;ctx.r10.u64=1;
+    __imp__NtCreateFile(ctx,boot->token());
+    return ctx.r3.u64==0xc0000022&&boot->memory.load<uint32_t>(a+32)==0xc0000022;
 }

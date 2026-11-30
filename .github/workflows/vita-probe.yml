@@ -46,7 +46,12 @@ jobs:
           echo "VITA_REXSDK=$RUNNER_TEMP/rexglue" >> "$GITHUB_ENV"
       - name: Host tests using actual ReXGlue context
         run: bash tools/vita/test-host.sh
-      - name: Compile diagnostic VPK with real PPCContext (no game files)
+      - name: Fetch pinned MIT generic GXM shader objects
+        run: |
+          git clone https://github.com/xerpi/libvita2d.git "$RUNNER_TEMP/libvita2d"
+          git -C "$RUNNER_TEMP/libvita2d" checkout --detach a8f15ab09d5233f0a4e4ad0e8f6ade0da888cbed
+          echo "VITA_GXM_SHADERS=$RUNNER_TEMP/libvita2d" >> "$GITHUB_ENV"
+      - name: Compile native GXM/runtime VPK with real PPCContext (no game files)
         run: bash tools/vita/build-probe.sh
       - uses: actions/upload-artifact@v4
         with:

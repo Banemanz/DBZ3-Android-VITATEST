@@ -41,6 +41,14 @@ bool installed_media_ready(const std::string& dir,std::string& detail) {
         return true;
     } catch(const std::exception& e){detail=e.what();return false;}
 }
+std::vector<std::string> installed_media_paths(const std::string& dir){
+    std::string detail;
+    if(!installed_media_ready(dir,detail))throw std::runtime_error(detail);
+    std::vector<std::string> paths{executable};
+    for(auto n:required)paths.push_back("us/"+std::string(n));
+    for(auto n:optional){auto p="us/"+std::string(n);if(has_file(dir+"/"+p))paths.push_back(p);}
+    return paths;
+}
 void import_owned_media(const std::string& iso,const std::string& dest,Progress cb,void* ud) {
     const ReadOnlyDisc disc(iso);
     const auto entries=read_xdvdfs(disc);

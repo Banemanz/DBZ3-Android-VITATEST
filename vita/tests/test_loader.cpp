@@ -3,6 +3,8 @@
 #include "vita_recomp/media_install.hpp"
 #include "vita_recomp/image_loader.hpp"
 #include "vita_recomp/xex_layout.hpp"
+#include "vita_recomp/kernel_abi.hpp"
+#include "vita_recomp/render_core.hpp"
 #include "vita_recomp/screen.hpp"
 #include <filesystem>
 #include <fstream>
@@ -125,6 +127,24 @@ int main(int argc,char** argv){
     auto mapped=map_xex_image(layout,pe.data(),pe.size(),page_mem);
     check(mapped.entry==0x82001000&&layout.stack_size==0x2000&&page_mem.load<uint32_t>(0x82002000)==42,"security descriptor mapping");
     rejects([&]{page_mem.store<uint32_t>(0x82001000,0);},"XEX security code page read-only");
+    {
+        auto more=xex;b32(more,20,4);
+        b32(more,40,0x30000);b32(more,44,0x40);
+        b32(more,48,0x50001);b32(more,52,123);
+        auto meta=read_xex_layout(more.data(),more.size());
+        GuestMemory gm(512*1024);KernelAbi kernel(gm);
+        auto thread=kernel.bootstrap(meta);kernel.load_module(meta,"fixture.xex");
+        auto h=kernel.module().module_handle(0),p=gm.load<uint32_t>(h+0x58);
+        check(h&&gm.load<uint32_t>(h+0x1c)==meta.image.base&&gm.load<uint32_t>(h+0x3c)==meta.image.entry,"guest loader module descriptor");
+        check(kernel.module().header_field(p,0x30000)==0x40&&kernel.module().privilege(6)==1&&kernel.module().privilege(7)==0,"original XEX header scalar and privilege");
+        check(gm.load<uint32_t>(kernel.module().header_field(p,0x50001))==123,"XEX immediate pointer field");
+        rejects([&]{gm.store<uint32_t>(p,0);},"guest header remains read-only");
+        auto out=thread.stack.base;KernelAbi::Result result;
+        check(kernel.invoke(0x110,{0xfffffffe,kernel.module().thread_type(),out},result)&&result.value==0&&gm.load<uint32_t>(out)==thread.kthread,"typed reference current thread");
+        check(kernel.invoke(0x110,{0xfffffffe,kernel.module().event_type(),out},result)&&result.value==0xc0000024,"typed object mismatch");
+        check(kernel.invoke(0x105,{thread.kthread},result)&&result.value==0,"balanced object dereference");
+        rejects([&]{kernel.invoke(0x105,{thread.kthread},result);},"reject unbalanced dereference");
+    }
     // Import pairing and all-or-nothing variable relocation, including
     // read-only slots in the mapped image.
     auto import_layout=layout;
@@ -146,6 +166,58 @@ int main(int argc,char** argv){
     rejects([&]{read_xex_layout(xex.data(),32);},"truncated XEX headers");
     w32(pe,sec+40+12,0x1000);write(tmp.dir/"overlap.pe",pe);
     rejects([&]{load_mapped_pe(ReadOnlyDisc((tmp.dir/"overlap.pe").string()),tiny);},"reject overlapping sections");
+    // Mounted media I/O uses only registered paths; PPC pointers are decoded
+    // as guest big-endian fields, and duplicated handles share position.
+    {
+        GuestMemory m(512*1024);m.commit(0x20000,8192);
+        KernelObjects obj(m);obj.mount_read_only("game:",dest.string(),{"first.bin","data/other.bin"});
+        constexpr uint32_t base=0x20000,desc=base+32,attrs=base+48,name=base+96,ios=base+128;
+        auto path=[&](const std::string& text){
+            m.write(name,text.data(),text.size());m.store<uint16_t>(desc,uint16_t(text.size()));
+            m.store<uint16_t>(desc+2,uint16_t(text.size()));m.store<uint32_t>(desc+4,name);
+            m.store<uint32_t>(attrs,0);m.store<uint32_t>(attrs+4,desc);
+        };
+        auto call=[&](uint16_t id,KernelArgs args){KernelObjects::Result r;if(!obj.invoke(id,args,r))throw std::runtime_error("missing object handler");return r.value;};
+        path("GAME:\\FIRST.BIN");
+        check(call(0xdf,{base,0x80000000,attrs,ios,0x20})==0&&m.load<uint32_t>(ios+4)==1,"NtOpenFile case-insensitive registered path");
+        auto h=m.load<uint32_t>(base);
+        check(call(0xf0,{h,0,0,0,ios,base+4095,2,0})==0&&m.read_string(base+4095,2)=="ab"&&m.load<uint32_t>(ios+4)==2,"NtReadFile cross-page synchronous read");
+        check(call(0xda,{h,base+4,0})==0,"duplicate file handle");
+        auto d=m.load<uint32_t>(base+4);
+        check(call(0xf0,{d,0,0,0,ios,base+200,8,0})==0&&m.read_string(base+200,1)=="c"&&m.load<uint32_t>(ios+4)==1,"duplicate file shares cursor and partial EOF");
+        check(call(0xf0,{h,0,0,0,ios,base+200,1,0})==0xc0000011,"file EOF status");
+        check(call(0xe8,{h,ios,base+208,24,5})==0&&m.load<uint64_t>(base+216)==3,"file standard info length");
+        m.store<uint64_t>(base+208,0);
+        check(call(0xf7,{h,ios,base+208,8,14})==0&&call(0xf0,{h,0,0,0,ios,base+200,3,0})==0&&m.read_string(base+200,3)=="abc","file position seek");
+        path("game:/data/other.bin");
+        check(call(0xe7,{attrs,base+512})==0&&m.load<uint64_t>(base+552)==3,"NtQueryFullAttributesFile actual file size");
+        check(call(0xd2,{base+8,0x80000000,attrs,ios,0,0,0,1,0x20})==0,"NtCreateFile nine argument open path");
+        check(call(0xd2,{base+12,0x40000000,attrs,ios,0,0,0,1,0x20})==0xc0000022,"deny write requested access");
+        path("game:/../disc.iso");
+        check(call(0xdf,{base+12,0x80000000,attrs,ios,0})==0xc000000d,"guest traversal rejected");
+        path("game:/unregistered.bin");
+        check(call(0xdf,{base+12,0x80000000,attrs,ios,0})==0xc0000034,"unregistered path not exposed");
+        call(0xcf,{h});call(0xcf,{d});call(0xcf,{m.load<uint32_t>(base+8)});
+    }
+    // Host reference consumes the same indexed packet as native GXM.
+    {
+        auto frame=render::test_scene();
+        auto pixels=render::reference_draw(frame);
+        check(pixels.size()==960*544&&pixels[0]!=pixels[543*960],"544p gradient packet");
+        check(pixels[270*960+480]!=pixels[160*960+120],"texture and layered geometry drawn");
+        auto bad=frame;bad.indices[0]=65535;
+        rejects([&]{render::validate(bad);},"reject invalid GPU indices");
+        bad=frame;bad.texture.width=65535;
+        rejects([&]{render::validate(bad);},"reject invalid texture extent");
+        bad=frame;bad.draws[0].count=UINT32_MAX;
+        rejects([&]{render::validate(bad);},"reject invalid draw range");
+        if(argc==2){
+            std::ofstream ppm(std::string(argv[1])+".gxm-reference.ppm",std::ios::binary);
+            ppm<<"P6\n960 544\n255\n";
+            for(uint32_t color:pixels){char rgb[]={char(color),char(color>>8),char(color>>16)};ppm.write(rgb,3);}
+            check(bool(ppm),"host reference frame saved");
+        }
+    }
     // Optional native host preview uses the exact framebuffer renderer.
     if(argc==2){
         std::vector<uint32_t> frame(960*544);

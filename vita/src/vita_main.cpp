@@ -3,6 +3,9 @@
 #include "vita_recomp/media_install.hpp"
 #include "vita_recomp/owned_image.hpp"
 #include "vita_recomp/kernel_abi.hpp"
+#ifdef VITA_RECOMP_GXM
+#include "vita_recomp/render_core.hpp"
+#endif
 #include <memory>
 #include <psp2/ctrl.h>
 #include <psp2/display.h>
@@ -68,24 +71,27 @@ int main() {
                 auto memory=std::make_unique<GuestMemory>(32*1024*1024);
                 const auto layout=load_verified_owned_image(std::string(destination)+"/yae3_xenon.xex",*memory);
                 KernelAbi kernel(*memory);
+                kernel.platform().input_provider(vita_gamepad);
                 auto thread=kernel.bootstrap(layout);
+                kernel.load_module(layout,"yae3_xenon.xex");
+                kernel.objects().mount_read_only("game:",destination,installed_media_paths(destination));
                 auto imports=read_xex_imports(layout,*memory);
-                unsigned supported=0,variables=0;
+                unsigned supported=0,variables=0,bound=0;
                 for(const auto& i:imports) {
-                    if(!i.thunk_address)++variables;
-                    else if(i.library=="xboxkrnl.exe"&&KernelAbi::supports(i.ordinal))++supported;
+                    if(!i.thunk_address){++variables;for(auto& v:kernel.module().variables())if(v.library==i.library&&v.ordinal==i.ordinal)++bound;}
+                    else if((i.library=="xboxkrnl.exe"&&KernelAbi::supports(i.ordinal))||(i.library=="xam.xex"&&PlatformAbi::supports(i.ordinal)))++supported;
                 }
                 if(log) {
                     std::fprintf(log,"IMAGE %08x size=%u entry=%08x stack=%08x imports=%u tls=%u\n",
                                  layout.image.base,layout.image.size,layout.image.entry,thread.stack.sp,layout.import_records,layout.tls_slots);
-                    std::fprintf(log,"BOOTSTRAP pcr=%08x kthread=%08x tls=%08x dynamic=%08x supported=%u variables=%u\n",thread.pcr,thread.kthread,thread.tls,thread.dynamic_tls,supported,variables);
+                    std::fprintf(log,"BOOTSTRAP pcr=%08x kthread=%08x tls=%08x dynamic=%08x supported=%u variables=%u available=%u\n",thread.pcr,thread.kthread,thread.tls,thread.dynamic_tls,supported,variables,bound);
                     std::fflush(log);
                 }
                 screen.message("EXECUTABLE IMAGE MAPPED",
                     std::to_string(layout.image.size/1024)+" KIB IMAGE + "+
                     std::to_string(layout.stack_size/1024)+" KIB STACK",
                     std::to_string(layout.import_records)+" IMPORT RECORDS. AOT CORE NOT LINKED YET.",
-                    "START TO EXIT. NO ISO REQUIRED NOW.");
+                    "TRIANGLE: GXM   START: EXIT.");
             } catch(const std::exception& e) {
                 if(log){std::fprintf(log,"IMAGE LOAD FAILED %s\n",e.what());std::fflush(log);}
                 screen.message("IMAGE LOAD FAILED",e.what(),"ORIGINAL FILES RETAINED. SEE PROBE.LOG.","START TO EXIT");
@@ -93,13 +99,14 @@ int main() {
 #else
             screen.message("MEDIA INSTALLED",summary+"ORIGINAL DATA FOUND.",
                         "NO IMAGE DECODER OR AOT CORE LINKED.",
-                        "START TO EXIT. NO ISO REQUIRED NOW.");
+                        "TRIANGLE: GXM   START: EXIT.");
 #endif
         }
         else screen.message("INSTALL ORIGINAL DISC DATA","COPY YOUR USA XBOX 360 DISC TO:\n"+std::string(iso),
-                        detail+"\n"+summary,"CROSS: IMPORT DISC   START: EXIT");
+                        detail+"\n"+summary,"CROSS: IMPORT   TRIANGLE: GXM   START: EXIT");
     };
     refresh();
+    sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
     uint32_t last=0;
     for(;;) {
         SceCtrlData pad{};
@@ -107,6 +114,18 @@ int main() {
         const auto pressed=pad.buttons&~last;
         last=pad.buttons;
         if(pressed&SCE_CTRL_START)break;
+#ifdef VITA_RECOMP_GXM
+        if(pressed&SCE_CTRL_TRIANGLE){
+            try{
+                render::show_gxm_scene(address);
+                if(log){std::fprintf(log,"GXM SCENE RETURNED\n");std::fflush(log);}
+                refresh();
+            }catch(const std::exception& e){
+                if(log){std::fprintf(log,"GXM FAILED %s\n",e.what());std::fflush(log);}
+                screen.message("GXM INITIALIZATION OR DRAW FAILED",e.what(),"SEE PROBE.LOG","TRIANGLE RETRY, START EXIT");
+            }
+        }
+#endif
         if(!failed&&!ready&&(pressed&SCE_CTRL_CROSS)) {
             try {
                 screen.message("READING DISC","CHECKING DISC DIRECTORY AND EXECUTABLE","ONLY DBZ3 DATA WILL BE COPIED","PLEASE WAIT");

@@ -4,6 +4,7 @@
 #include <array>
 #include <bitset>
 #include <memory>
+#include <functional>
 #include <vector>
 
 namespace vita_recomp {
@@ -26,8 +27,13 @@ public:
         // Default asynchronous sink still blocks; an executing backend may
         // submit and retire pending work synchronously before acknowledging.
         virtual bool synchronize(){return complete();}
+        // A successful swap must have actually presented the guest frontbuffer.
+        virtual bool present(const GpuRing&,uint32_t,uint32_t,uint32_t){return false;}
     };
     void set_draw_sink(DrawSink* sink)noexcept{sink_=sink;}
+    // Enqueue an ordered guest IRQ; never call into generated code under
+    // the scheduler's pump lock. False means the consumer is backpressured.
+    void set_interrupt_sink(std::function<bool(uint32_t)> sink){irq_=std::move(sink);}
     Shader shader(unsigned stage)const{return stage<2?shaders_[stage]:Shader{};}
     const uint8_t* physical_read(uint32_t address,uint32_t bytes)const;
     // Guarded write span: rejects overlap with command and writeback memory.
@@ -37,6 +43,14 @@ public:
         reg_readback=0x1c3,reg_read=0x1c4,reg_write=0x1c5;
     explicit GpuRing(GuestMemory& m,PhysicalArena& p):memory_(m),physical_(p){}
     ~GpuRing(){if(installed_)memory_.set_mmio({});}
+    static constexpr uint32_t swap_signature=0x53574150; // "SWAP", ReXGlue/Xenia PM4 extension.
+    // Translate the D3D frontbuffer fetch base from a CPU alias into GPU
+    // physical space and build exactly the 64 reserved PM4 words.
+    std::array<uint32_t,64> swap_commands(std::array<uint32_t,6> fetch,uint32_t guest_base,
+                                         uint32_t format,uint32_t colorspace,uint32_t w,uint32_t h)const;
+    bool has_sink()const noexcept{return sink_!=nullptr;}
+    uint64_t presented_frames()const noexcept{return presented_frames_;}
+    void shutdown();
     void initialize(uint32_t physical,uint32_t size_log2);
     void enable_writeback(uint32_t physical,uint32_t block_log2);
     void submit(uint32_t wptr);
@@ -58,8 +72,10 @@ private:
     std::array<Shader,2> shaders_{};
     std::array<std::vector<Shader>,2> shader_cache_{};
     DrawSink* sink_=nullptr;
+    std::function<bool(uint32_t)> irq_;
     uint32_t address_=0,capacity_=0,read_=0,write_=0,writeback_=0,frequency_=0,since_writeback_=0;
     bool installed_=false;
+    uint64_t presented_frames_=0;
     uint32_t mapped(uint32_t p,uint32_t bytes,bool writable)const;
     uint32_t available()const;
     uint32_t word(uint32_t offset)const;

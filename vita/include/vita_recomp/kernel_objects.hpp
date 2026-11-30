@@ -10,7 +10,7 @@
 #include <deque>
 
 namespace vita_recomp {
-using KernelArgs=std::array<uint32_t,9>;
+using KernelArgs=std::array<uint32_t,11>;
 // Serialized guest execution token; waits cooperate with native guest workers.
 class KernelObjects {
 public:

@@ -60,6 +60,13 @@ Frame texture_frame(Texture image){
     f.draws[0].depth=Depth::always;
     validate(f);return f;
 }
+Frame texture_frame(std::shared_ptr<const Texture> image){
+    if(!image)throw std::invalid_argument("missing presentation image");
+    Frame f;f.textures.push_back(std::move(image));
+    quad(f,-1,1,2,2,.5f,0xffffffff,Material::texture,Blend::opaque,false);
+    f.draws[0].texture_slot=1;f.draws[0].depth=Depth::always;
+    validate(f);return f;
+}
 uint32_t texture_pitch(uint32_t w){
     if(!w||w>1024)throw std::invalid_argument("invalid texture width");
     return (w+7u)&~7u;

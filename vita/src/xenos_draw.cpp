@@ -323,7 +323,7 @@ Frame Pm4Fixture::frame(float phase){
 // A separate original, non-title multipass fixture exercises target switching,
 // shader events, resolves, cleared depth, and texture reuse from guest RAM.
 EdramFixture::EdramFixture(TargetRenderer& renderer)
-    :memory_(512*1024),physical_(memory_),ring_(memory_,physical_),backend_(renderer),bridge_(renderer){
+    :memory_(4*1024*1024),physical_(memory_),ring_(memory_,physical_),backend_(renderer),bridge_(renderer){
     virt_=physical_.allocate(0x20000,4,0,0xffffffff,4096);
     if(!virt_)throw std::runtime_error("EDRAM fixture allocation");
     base_=physical_.physical_address(virt_);
@@ -429,6 +429,33 @@ void EdramFixture::render(float phase,bool clip_composite){
         throw std::runtime_error("EDRAM fixture did not retire");
 }
 Texture EdramFixture::frame(float phase){render(phase);return backend_.snapshot(big_target);}
+void EdramFixture::present(){
+    const auto& t=big_target;
+    if(!scanout_){
+        scanout_=physical_.allocate(t.width*t.height*4,4,0,0xffffffff,4096);
+        if(!scanout_)throw std::runtime_error("frontbuffer allocation");
+    }
+    auto p=physical_.physical_address(scanout_);
+    float rectangle[6]={-.5f,-.5f,float(t.width)-.5f,-.5f,-.5f,float(t.height)-.5f};
+    for(unsigned i=0;i<6;++i)memory_.store<uint32_t>(virt_+0x2300+i*4,bits(rectangle[i]));
+    registers(commands_,0x2000,{t.pitch,t.color_base,t.depth_base});
+    registers(commands_,0x200e,{0,t.width|(t.height<<16)});
+    registers(commands_,0x2080,{0,0x80000000u,t.width|(t.height<<16)});
+    registers(commands_,0x2208,{6});registers(commands_,0x2302,{0});
+    registers(commands_,0x2318,{0x100000u,p,t.width|(t.height<<16),6u<<7|2u});
+    packet(commands_,0x2d,{1u<<16,(base_+0x2300)|3u,(6u<<2)|2u});
+    packet(commands_,0x36,{(3u<<16)|8u|(2u<<6)});
+    auto words=ring_.swap_commands({2u|((t.width/32)<<22)|(1u<<31),scanout_|6u|(2u<<6),
+        (t.width-1)|((t.height-1)<<13),0x688u<<1,0,1u<<9},scanout_,6,0,t.width,t.height);
+    commands_.insert(commands_.end(),words.begin(),words.end());
+    execute();
+}
+Texture EdramFixture::frontbuffer()const{
+    if(!scanout_)throw std::logic_error("frontbuffer not allocated");
+    TextureFetch f{};f.physical=physical_.physical_address(scanout_);f.width=big_target.width;
+    f.height=big_target.height;f.pitch=f.width;f.endian=2;f.swizzle=0x688;f.tiled=true;
+    return read_texture(ring_,f);
+}
 Texture EdramFixture::resolved_texture()const{
     TextureFetch f{};f.physical=base_+0x8000;f.width=128;f.height=96;f.pitch=128;f.endian=2;
     f.swizzle=0x688;f.tiled=true;return read_texture(ring_,f);

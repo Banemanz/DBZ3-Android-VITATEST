@@ -20,9 +20,29 @@ if [[ "${SANITIZE:-0}" == 1 ]]; then
 else
     FLAGS+=(-O2)
 fi
-"$CXX" "${FLAGS[@]}" vita/src/guest_memory.cpp vita/src/kernel_memory.cpp vita/src/gpu_ring.cpp vita/src/guest_scheduler.cpp vita/src/kernel_deferred.cpp vita/src/audio_transport.cpp vita/src/kernel_abi.cpp vita/src/kernel_objects.cpp vita/src/save_file.cpp vita/src/kernel_pool.cpp vita/src/platform_abi.cpp vita/src/kernel_content.cpp vita/src/kernel_module.cpp vita/src/kernel_rtl.cpp vita/src/kernel_format.cpp vita/src/disc_io.cpp vita/src/image_loader.cpp vita/src/xex_layout.cpp vita/src/data_check.cpp vita/src/media_install.cpp vita/src/screen.cpp vita/src/render_core.cpp vita/src/graphics_device.cpp vita/src/xenos_fetch.cpp vita/src/xenos_shader.cpp vita/src/xenos_draw.cpp vita/src/edram.cpp vita/tests/self_test.cpp "${EXTRA_SOURCES[@]}" vita/tests/host_main.cpp -o "$OUT/host-probe"
+COMMON=(vita/src/guest_memory.cpp vita/src/kernel_memory.cpp vita/src/gpu_ring.cpp vita/src/guest_scheduler.cpp vita/src/kernel_deferred.cpp vita/src/audio_transport.cpp vita/src/kernel_abi.cpp vita/src/kernel_objects.cpp vita/src/save_file.cpp vita/src/kernel_pool.cpp vita/src/platform_abi.cpp vita/src/kernel_content.cpp vita/src/kernel_module.cpp vita/src/kernel_rtl.cpp vita/src/kernel_format.cpp vita/src/disc_io.cpp vita/src/image_loader.cpp vita/src/xex_layout.cpp vita/src/data_check.cpp vita/src/media_install.cpp vita/src/screen.cpp vita/src/render_core.cpp vita/src/graphics_device.cpp vita/src/xenos_fetch.cpp vita/src/xenos_shader.cpp vita/src/xenos_draw.cpp vita/src/edram.cpp)
+JOBS="${VITA_TEST_JOBS:-1}"
+[[ "$JOBS" =~ ^[1-9][0-9]*$ ]] && (( JOBS <= 16 )) || { echo "Invalid VITA_TEST_JOBS" >&2; exit 1; }
+mkdir -p "$OUT/host-objects"
+OBJECTS=()
+PIDS=()
+drain() {
+    local failed=0 p
+    for p in "${PIDS[@]}"; do wait "$p" || failed=1; done
+    PIDS=()
+    (( failed == 0 )) || { echo "Host object compilation failed" >&2; exit 1; }
+}
+for src in "${COMMON[@]}"; do
+    obj="$OUT/host-objects/$(basename "$src").o"
+    OBJECTS+=("$obj")
+    "$CXX" "${FLAGS[@]}" -c "$src" -o "$obj" &
+    PIDS+=("$!")
+    if (( ${#PIDS[@]} >= JOBS )); then drain; fi
+done
+drain
+"$CXX" "${FLAGS[@]}" "${OBJECTS[@]}" vita/tests/self_test.cpp "${EXTRA_SOURCES[@]}" vita/tests/host_main.cpp -o "$OUT/host-probe"
 "$OUT/host-probe"
-"$CXX" "${FLAGS[@]}" vita/src/guest_memory.cpp vita/src/kernel_memory.cpp vita/src/gpu_ring.cpp vita/src/guest_scheduler.cpp vita/src/kernel_deferred.cpp vita/src/audio_transport.cpp vita/src/kernel_abi.cpp vita/src/kernel_objects.cpp vita/src/save_file.cpp vita/src/kernel_pool.cpp vita/src/platform_abi.cpp vita/src/kernel_content.cpp vita/src/kernel_module.cpp vita/src/kernel_rtl.cpp vita/src/kernel_format.cpp vita/src/disc_io.cpp vita/src/image_loader.cpp vita/src/xex_layout.cpp vita/src/data_check.cpp vita/src/media_install.cpp vita/src/screen.cpp vita/src/render_core.cpp vita/src/graphics_device.cpp vita/src/xenos_fetch.cpp vita/src/xenos_shader.cpp vita/src/xenos_draw.cpp vita/src/edram.cpp vita/tests/test_loader.cpp -o "$OUT/host-loader"
+"$CXX" "${FLAGS[@]}" "${OBJECTS[@]}" vita/tests/test_loader.cpp -o "$OUT/host-loader"
 "$OUT/host-loader" "$OUT/host-import-screen.ppm"
 python3 -m unittest discover -s vita/tests -p 'test_*.py' -v
 

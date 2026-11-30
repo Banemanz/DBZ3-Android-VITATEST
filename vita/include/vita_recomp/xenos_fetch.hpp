@@ -14,6 +14,7 @@ struct TextureFetch {
     Filter filter=Filter::point;
 };
 TextureFetch texture_fetch(const GpuRing&,unsigned slot);
+TextureFetch scanout_fetch(const GpuRing&,uint32_t physical,uint32_t w,uint32_t h);
 uint32_t xenos_tiled_offset(uint32_t x,uint32_t y,uint32_t pitch_blocks,uint32_t block_bytes);
 uint32_t texture_extent(const TextureFetch&);
 Texture read_texture(const GpuRing&,const TextureFetch&);

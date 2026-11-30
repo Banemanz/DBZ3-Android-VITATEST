@@ -67,6 +67,7 @@ public:
     virtual ~TargetRenderer()=default;
     virtual void submit(const TargetSpec&,const Frame&,bool preserve)=0;
     virtual Texture snapshot(const TargetSpec&)=0;
+    virtual bool present(std::shared_ptr<const Texture>){return false;}
     // Optional backend association with the immutable captured CPU image.
     // Guest-visible bytes remain authoritative; backends may discard the
     // association and fall back to uploading the CPU image at any time.
@@ -83,6 +84,7 @@ Frame clear_frame(uint32_t rgba);
 // Proof for the leading two triangles: can skip preservation of prior color.
 bool fully_overwrites_target(const Frame&) noexcept;
 Frame texture_frame(Texture image);
+Frame texture_frame(std::shared_ptr<const Texture> image);
 uint32_t texture_pitch(uint32_t width);
 size_t texture_storage(const Texture&);
 const Texture& texture_for(const Frame&,uint16_t slot);
@@ -108,13 +110,14 @@ public:
     void submit(const TargetSpec&,const Frame&,bool preserve) override;
     Texture snapshot(const TargetSpec&) override;
     std::shared_ptr<const Texture> capture(const TargetSpec&) override;
+    bool present(std::shared_ptr<const Texture>) override;
     void present_target(const TargetSpec&);
     size_t native_resolve_samples() const noexcept;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
-struct GxmSceneStats {size_t frames,submits,resolves,resolve_hits,native_samples;};
+struct GxmSceneStats {size_t frames,submits,resolves,resolve_hits,native_samples,presents;};
 GxmSceneStats show_gxm_scene(GxmBackend&);
 GxmSceneStats show_gxm_scene(void* restore_framebuffer);
 #endif

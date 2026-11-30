@@ -63,7 +63,7 @@ void display_callback(const void* data){
     auto& d=*static_cast<const DisplayData*>(data);
     d.result->store(set_display(d.pixels),std::memory_order_release);
 }
-void present(void* p){check(set_display(p),"display framebuffer/vblank");}
+void present_display(void* p){check(set_display(p),"display framebuffer/vblank");}
 
 struct Pipeline {
     SceGxmShaderPatcherId v_id=nullptr,f_id=nullptr;
@@ -480,7 +480,7 @@ struct GxmBackend::Impl {
     Renderer renderer;
     void* restore=nullptr;
     explicit Impl(void* p):restore(p){if(!p)throw std::invalid_argument("restore framebuffer required");renderer.init();}
-    ~Impl(){if(restore){try{renderer.finish_display();present(restore);}catch(...){}}}
+    ~Impl(){if(restore){try{renderer.finish_display();present_display(restore);}catch(...){}}}
 };
 GxmBackend::GxmBackend(void* restore):impl_(std::make_unique<Impl>(restore)){}
 GxmBackend::~GxmBackend()=default;
@@ -488,6 +488,9 @@ void GxmBackend::draw(const Frame& frame){impl_->renderer.draw(frame);}
 void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve){impl_->renderer.submit(spec,frame,preserve);}
 Texture GxmBackend::snapshot(const TargetSpec& spec){return impl_->renderer.snapshot(spec);}
 std::shared_ptr<const Texture> GxmBackend::capture(const TargetSpec& spec){return impl_->renderer.capture(spec);}
+bool GxmBackend::present(std::shared_ptr<const Texture> image){
+    draw(texture_frame(std::move(image)));return true;
+}
 void GxmBackend::present_target(const TargetSpec& spec){impl_->renderer.present_target(spec);}
 size_t GxmBackend::native_resolve_samples()const noexcept{return impl_->renderer.native_resolve_samples();}
 GxmSceneStats show_gxm_scene(GxmBackend& backend){
@@ -497,10 +500,10 @@ GxmSceneStats show_gxm_scene(GxmBackend& backend){
     for(;;++frame){
         SceCtrlData pad{};sceCtrlPeekBufferPositive(0,&pad,1);
         if(pad.buttons&(SCE_CTRL_CIRCLE|SCE_CTRL_START))break;
-        fixture.render(float(frame)*.035f,true);backend.present_target(EdramFixture::big_target);
+        fixture.render(float(frame)*.035f,true);fixture.present();
     }
     auto& bridge=fixture.bridge();
-    return {frame,bridge.submissions(),bridge.resolves(),bridge.resolved_texture_hits(),backend.native_resolve_samples()-initial};
+    return {frame,bridge.submissions(),bridge.resolves(),bridge.resolved_texture_hits(),backend.native_resolve_samples()-initial,bridge.presents()};
 }
 GxmSceneStats show_gxm_scene(void* restore){
     GxmBackend backend(restore);

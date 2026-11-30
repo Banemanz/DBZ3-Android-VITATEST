@@ -35,7 +35,7 @@ void entry(std::vector<uint8_t>& b,size_t o,uint16_t left,uint16_t right,uint32_
 void write(const fs::path& p,const std::vector<uint8_t>& b){
     std::ofstream f(p,std::ios::binary);f.write(reinterpret_cast<const char*>(b.data()),b.size());if(!f)throw std::runtime_error("fixture write");
 }
-struct Context {struct {uint64_t u64;} r1{},r3{};};
+struct Context {struct {uint64_t u64;} r1{},r3{},r4{},r5{},r6{},r7{},r8{},r9{},r10{};};
 void synthetic_entry(Context& c,uint8_t* token){
     auto& mem=Execution<Context>::from(token).memory;
     c.r3.u64=mem.load<uint32_t>(0x82002000)+c.r1.u64;
@@ -660,6 +660,117 @@ int main(int argc,char** argv){
     }
     {
         using namespace render;
+        // Independently exercise the actual kernel VdSwap ABI (including
+        // PPC64 stack arguments), BE emission, virtual-to-physical alias
+        // translation, ordered PM4 retirement and guest pixel presentation.
+        auto mem=std::make_unique<GuestMemory>(1024*1024);
+        KernelAbi kernel(*mem);XexLayout layout{};layout.stack_size=8192;layout.tls_slots=64;
+        auto thread=kernel.bootstrap(layout);
+        auto call=[&](uint16_t id,KernelArgs a){
+            KernelAbi::Result r{};if(!kernel.invoke(id,a,r))throw std::runtime_error("video ABI missing");
+            return r.value;
+        };
+        auto v=call(0xba,{0,0x8000,4,0,0xffffffff,4096}),p=call(0xbe,{v});
+        ReferenceTargetRenderer backend;EdramBridge bridge(backend);
+        auto& ring=kernel.gpu();
+        check(call(0x1c2,{})==0,"engine init requires actual graphics backend");
+        ring.set_draw_sink(&bridge);
+        check(call(0x1c2,{})==1,"engine init accepts registered graphics backend");
+        call(0x1c3,{p,6});call(0x1b6,{p+0x1000,2});
+        call(0x1ba,{v+0x1100});
+        check(mem->load<uint16_t>(v+0x1100)==960&&mem->load<uint16_t>(v+0x1102)==544&&
+              mem->load<uint32_t>(v+0x114c)==0x42700000,"native display info reports 960x544 progressive 60 Hz");
+        call(0x1b9,{v+0x1160,v+0x1164});
+        check(mem->load<uint32_t>(v+0x1160)==0&&mem->load<uint32_t>(v+0x1164)==0x3f800000,
+              "display gamma reflects linear output");
+        call(0x1bd,{v+0x1200,v+0x1300});
+        check(mem->load<uint32_t>(v+0x1200)==0xbeef0000&&mem->load<uint32_t>(v+0x1300)==0xbeef0001,
+              "system command buffer tokens written");
+        auto wh=32u|(32u<<16);
+        check(call(0x1c5,{0,wh,0,wh,wh,1,0,1,0,v+0x1400,8})==8&&
+              mem->load<uint32_t>(v+0x141c)==0x80000000,"identity scaler emits bounded NOP sequence");
+        check(call(0x1c5,{0,wh,0,wh+1,wh,1,0,1,0,v+0x1400,8})==0,
+              "nonidentity hardware scaler unsupported");
+        const std::array<uint32_t,6> fetch{2u|(1u<<22)|(1u<<31),(v+0x2000)|6u|(2u<<6),
+            31u|(31u<<13),0x688u<<1,0,1u<<9};
+        for(unsigned i=0;i<6;++i)mem->store<uint32_t>(v+0x1500+4*i,fetch[i]);
+        std::vector<uint32_t> expected(1024);
+        for(unsigned y=0;y<32;++y)for(unsigned x=0;x<32;++x){
+            auto c=0xff000000u|(x*7)|(y*7<<8)|((x+y)*3<<16);
+            expected[y*32+x]=c;mem->store<uint32_t>(v+0x2000+xenos_tiled_offset(x,y,32,4),c);
+        }
+        auto params=v+0x1600;
+        for(unsigned i=0;i<5;++i)mem->store<uint32_t>(params+4*i,std::array<uint32_t,5>{v+0x2000,6,0,32,32}[i]);
+        Context c{};c.r1.u64=thread.stack.sp;c.r3.u64=v;c.r4.u64=v+0x1500;
+        c.r8.u64=params;c.r9.u64=params+4;c.r10.u64=params+8;
+        // The actual ABI has 64-byte reserved stack area; allocate it
+        // inside the mapped guest stack before writing arguments.
+        auto sp=thread.stack.sp-128;c.r1.u64=sp;
+        mem->store<uint32_t>(sp+0x54,params+12);mem->store<uint32_t>(sp+0x5c,params+16);
+        check(kernel.dispatch(0x25b,c)&&mem->load<uint32_t>(v)==0x00054800u&&
+              (mem->load<uint32_t>(v+8)&0xfffff000u)==p+0x2000&&
+              mem->load<uint32_t>(v+28)==0xc0036400u&&mem->load<uint32_t>(v+32)==GpuRing::swap_signature&&
+              mem->load<uint32_t>(v+252)==0x80000000u,"VdSwap encodes exact 64-word packet using stack width/height");
+        ring.submit(64);
+        check(ring.pump().state==GpuRing::State::idle&&ring.presented_frames()==1&&backend.presents()==1&&
+              backend.last_presented()->rgba==expected&&mem->load<uint32_t>(v+0x1000)==64,
+              "actual guest scanout pixels presented before readback completion");
+        auto old=backend.last_presented();
+        // A guest write via the C alias must invalidate immutable scanout.
+        mem->store<uint32_t>(0xc0000000u+p+0x2000,0xff112233u);
+        c.r3.u64=v+256;kernel.dispatch(0x25b,c);ring.submit(0);
+        check(ring.pump().state==GpuRing::State::idle&&backend.last_presented()!=old&&
+              backend.last_presented()->rgba[0]==0xff112233u&&old->rgba[0]==expected[0],
+              "scanout cache invalidates changed physical-alias bytes");
+        // GPU events are delivered on a dedicated serialized guest worker,
+        // not reentrantly while the PM4 parser holds the scheduler lock.
+        std::vector<uint32_t> irq_sources;
+        bool irq_context_ok=true;
+        kernel.thread_runner([](uint32_t address){return address==0x82001000;},
+            [&](uint32_t routine,const std::array<uint32_t,4>& a){
+                irq_context_ok&=routine==0x82001000&&a[1]==0x12345678&&
+                    kernel.thread().kthread!=thread.kthread&&mem->load<uint8_t>(kernel.thread().pcr+0x18)==2;
+                irq_sources.push_back(a[0]);return 0u;
+            });
+        call(0x1d5,{0x82001000,0x12345678});
+        mem->store<uint32_t>(v,0xc0005400);mem->store<uint32_t>(v+4,5);
+        ring.submit(2);
+        check(ring.pump().state==GpuRing::State::idle&&irq_sources.empty(),
+              "PM4 interrupt queued rather than run inside ring pump");
+        auto completed=kernel.scheduler().wait([&]()->std::optional<uint32_t>{
+            return std::count(irq_sources.begin(),irq_sources.end(),1)==2&&
+                   std::find(irq_sources.begin(),irq_sources.end(),0)!=irq_sources.end()?std::optional<uint32_t>(0):std::nullopt;
+        },GuestScheduler::Clock::now()+std::chrono::milliseconds(250));
+        check(completed==0&&irq_context_ok,"two ordered PM4 IRQs and virtual vblank delivered at guest IRQL2");
+        call(0x1d5,{0,0});kernel.scheduler().yield();
+        auto sentinel=mem->load<uint32_t>(v);
+        mem->store<uint32_t>(params+12,31);
+        c.r3.u64=v;rejects([&]{kernel.dispatch(0x25b,c);},"reject swap with mismatched dimensions");
+        check(mem->load<uint32_t>(v)==sentinel&&backend.presents()==2,
+              "invalid VdSwap leaves output commands and presentation untouched");
+        call(0x1dc,{});
+        check(!ring.active(),"shutdown removes completed ring transport");
+        // Full 544p render -> guest tiled resolve -> ordered swap, with
+        // the exact captured image retained through the native interface.
+        ReferenceTargetRenderer full_backend;EdramFixture fixture(full_backend);
+        for(unsigned n=0;n<4;++n){fixture.render(n*.3f,true);fixture.present();}
+        auto final=full_backend.snapshot(EdramFixture::big_target);
+        check(fixture.bridge().presents()==4&&full_backend.presents()==4&&
+              full_backend.last_presented()->rgba==final.rgba&&fixture.frontbuffer().rgba==final.rgba,
+              "full 544p PM4 resolve and swap preserves composite across ring wraps");
+        check(fixture.bridge().texture_decodes()==1&&fixture.bridge().resolved_texture_hits()==8,
+              "full 544p scanout reuses captured texture without decode");
+        if(argc==2){
+            auto frame=texture_frame(full_backend.last_presented());
+            auto pixels=reference_draw(frame);
+            std::ofstream ppm(std::string(argv[1])+".swap.ppm",std::ios::binary);
+            ppm<<"P6\n960 544\n255\n";
+            for(auto p:pixels){char rgb[]={char(p),char(p>>8),char(p>>16)};ppm.write(rgb,3);}
+            check(bool(ppm)&&pixels==final.rgba,"presented 544p image saved and matches guest scanout");
+        }
+    }
+    {
+        using namespace render;
         auto mem=std::make_unique<GuestMemory>(256*1024);
         PhysicalArena physical(*mem);GpuRing ring(*mem,physical);
         uint32_t v=physical.allocate(0x10000,4,0,0xffffffff,4096),p=physical.physical_address(v);
@@ -697,6 +808,7 @@ int main(int argc,char** argv){
         check(ring.shader(0)!=old&&*ring.shader(0)==*old,"eviction preserves held snapshot and correct re-upload");
         struct Sink final:GpuRing::DrawSink{
             bool done=true;std::vector<uint32_t> data;
+            bool present(const GpuRing&,uint32_t,uint32_t,uint32_t)override{return false;}
             bool draw(const GpuRing& r,const GpuRing::DrawPacket& d)override{data=r.indices(d);done=false;return true;}
             bool complete()const noexcept override{return done;}
         } sink;
@@ -714,6 +826,16 @@ int main(int argc,char** argv){
         sink.done=true;
         check(ring.pump().state==GpuRing::State::idle&&mem->load<uint32_t>(v+0x2008)==0xabcdef12&&read(0x21f9)==3,
               "retired draw publishes real shader event writeback");
+        sink.done=false;rptr=ring.read_pointer();
+        packet(0x64,{GpuRing::swap_signature,p+0x4000,32,32});
+        check(ring.pump().state==GpuRing::State::blocked&&ring.read_pointer()==rptr&&ring.presented_frames()==0,
+              "swap cannot retire before prior work completes");
+        sink.done=true;
+        check(ring.pump().state==GpuRing::State::unsupported&&ring.read_pointer()==rptr&&ring.presented_frames()==0,
+              "backend refusal never acknowledges swap or increments presented frames");
+        // Replace the unconsumed rejected command in the synthetic fixture.
+        mem->store<uint32_t>(v+4*rptr,0xc0031000);
+        check(ring.pump().state==GpuRing::State::idle,"ring resumes after rejected fixture packet is replaced");
         // BC1 tiled base level (5x5 spans four blocks). R5G6B5 raw
         // interpretation and descriptor swizzle verified independently.
         TextureFetch f{};f.physical=p+0x4000;f.width=5;f.height=5;f.pitch=32;f.format=TextureFormat::bc1;f.tiled=true;f.swizzle=0x688;

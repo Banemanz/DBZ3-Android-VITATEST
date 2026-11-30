@@ -1,5 +1,6 @@
 #include "vita_recomp/kernel_abi.hpp"
 #include "vita_recomp/host_services.hpp"
+#include "vita_recomp/render_core.hpp"
 #include "vita_recomp/unicode_upper.hpp"
 #include <chrono>
 #include <algorithm>
@@ -215,6 +216,47 @@ void KernelAbi::ensure_dpc_worker(uint32_t routine){
     });
     if(status)throw std::runtime_error("cannot create DPC worker");
     dpc_worker_=true;
+}
+
+void KernelAbi::graphics_interrupt(uint32_t routine,uint32_t data){
+    if(!routine){video_irq_=video_irq_data_=video_irq_pending_=0;gpu_.set_interrupt_sink({});return;}
+    if(!video_engines_||!lookup_||!run_||!lookup_(routine))
+        throw std::invalid_argument("graphics interrupt requires initialized backend and callable guest routine");
+    if(!video_irq_worker_){
+        auto status=create_worker({0,0,0,0,routine,0,0},[this]{
+            using Clock=GuestScheduler::Clock;
+            constexpr auto period=std::chrono::microseconds(16667);
+            auto next=Clock::now()+period;
+            for(;;){
+                auto result=scheduler_.wait([this]()->std::optional<uint32_t>{
+                    return !video_irq_||video_irq_pending_?std::optional<uint32_t>(0):std::nullopt;
+                },next);
+                if(!video_irq_){video_irq_worker_=false;return 0u;}
+                if(result&&result!=GuestScheduler::timeout){video_irq_worker_=false;return result;}
+                uint32_t source;
+                auto now=Clock::now();
+                if(now>=next){source=0;next=now+period;} // virtual 60 Hz vblank, no backlog flood
+                else if(video_irq_pending_){source=1;--video_irq_pending_;}
+                else continue;
+                auto irql=thread().pcr+0x18;
+                memory_.store<uint8_t>(irql,2);
+                try{run_(video_irq_,{source,video_irq_data_,0,0});}
+                catch(...){memory_.store<uint8_t>(irql,0);video_irq_worker_=false;throw;}
+                memory_.store<uint8_t>(irql,0);
+                scheduler_.yield();
+            }
+        });
+        if(status)throw std::runtime_error("graphics interrupt worker creation failed");
+        video_irq_worker_=true;
+    }
+    video_irq_=routine;video_irq_data_=data;video_irq_pending_=0;
+    gpu_.set_interrupt_sink([this](uint32_t mask){
+        if(!video_irq_)return false;
+        uint32_t count=0;
+        for(;mask;mask>>=1)count+=mask&1;
+        if(count>64-video_irq_pending_)return false;
+        video_irq_pending_+=count;return true;
+    });
 }
 
 uint32_t KernelAbi::register_audio(uint32_t desc,uint32_t out){
@@ -496,6 +538,62 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
         case 0x1ff:
             if(!a[0]){r.value=0x80070057;break;}
             memory_.store<uint32_t>(a[0],0x00010001);break; // stereo
+        case 0x1b9:
+            // Virtual display's linear output path: no gamma LUT emulation.
+            memory_.raw_write(a[0],4,4);memory_.raw_write(a[1],4,4);
+            memory_.store<uint32_t>(a[0],0);memory_.store<uint32_t>(a[1],0x3f800000);
+            r.writes_r3=false;break;
+        case 0x1ba:{
+            // Public 0x58-byte X_DISPLAY_INFO ABI. Fixed native output,
+            // identity scaler, zero overscan, progressive RGB.
+            constexpr uint32_t w=render::width,h=render::height;
+            memory_.raw_write(a[0],0x58,4);
+            std::array<uint8_t,0x58> info{};memory_.write(a[0],info.data(),info.size());
+            auto half=[&](uint32_t o,uint16_t v){memory_.store<uint16_t>(a[0]+o,v);};
+            auto word=[&](uint32_t o,uint32_t v){memory_.store<uint32_t>(a[0]+o,v);};
+            half(0,w);half(2,h);word(0x10,w);word(0x14,h);word(0x18,w);word(0x1c,h);
+            word(0x20,1);word(0x30,1);
+            half(0x48,w);half(0x4a,h);word(0x4c,0x42700000);half(0x56,w);
+            r.writes_r3=false;break;}
+        case 0x1bc:r.value=0x11;break; // Virtual Xenos ASIC profile, not the Vita GPU ID.
+        case 0x1bd:{
+            // ReXGlue/Xenia's system-buffer tokens used by VdSwap. The
+            // virtual GPU executes host PM4, not Xbox microcontroller code.
+            memory_.raw_write(a[0],0x94,4);memory_.raw_write(a[1],4,4);
+            std::array<uint8_t,0x94> data{};memory_.write(a[0],data.data(),data.size());
+            memory_.store<uint32_t>(a[0],0xbeef0000);memory_.store<uint32_t>(a[1],0xbeef0001);
+            r.writes_r3=false;break;}
+        case 0x1c2:
+            // Backend registration is required before reporting initialized
+            // engines; no claim to execute Xbox PFP/ME hardware microcode.
+            video_engines_=gpu_.has_sink();r.value=video_engines_?1:0;break;
+        case 0x1c5:{
+            // Identity scanout scaler. No generated hardware scaling
+            // microcode; reject nonidentity geometry or nonzero origins.
+            if(a[0]||a[2]||!a[1]||a[1]!=a[3]||a[1]!=a[4]||
+               (a[1]&0xffff)>1024||(a[1]>>16)>1024||!(a[1]&0xffff)||!(a[1]>>16)||
+               !a[10]||a[10]>4096){r.value=0;break;}
+            memory_.raw_write(a[9],4*a[10],4);
+            for(uint32_t n=0;n<a[10];++n)memory_.store<uint32_t>(a[9]+4*n,0x80000000);
+            r.value=a[10];break;}
+        case 0x1d3:
+            // Fixed RGB32 progressive display only. Other physical display
+            // modes aren't represented by this backend.
+            r.value=(a[0]&~0x40000000u)?invalid:0;break;
+        case 0x1d5:graphics_interrupt(a[0],a[1]);r.writes_r3=false;break;
+        case 0x1dc:gpu_.shutdown();graphics_interrupt(0,0);video_engines_=false;r.writes_r3=false;break;
+        case 0x25b:{
+            // buffer, D3D fetch, three system tokens, frontbuffer pointer,
+            // texture format pointer, color space pointer, width*, height*.
+            std::array<uint32_t,6> fetch{};
+            memory_.raw_read(a[1],24,4);
+            for(unsigned j=0;j<6;++j)fetch[j]=memory_.load<uint32_t>(a[1]+4*j);
+            auto words=gpu_.swap_commands(fetch,memory_.load<uint32_t>(a[5]),
+                memory_.load<uint32_t>(a[6]),memory_.load<uint32_t>(a[7]),
+                memory_.load<uint32_t>(a[8]),memory_.load<uint32_t>(a[9]));
+            memory_.raw_write(a[0],words.size()*4,4);
+            for(unsigned j=0;j<words.size();++j)memory_.store<uint32_t>(a[0]+4*j,words[j]);
+            r.writes_r3=false;break;}
         case 0x1c3:gpu_.initialize(a[0],a[1]);gpu_.install_mmio();r.writes_r3=false;break;
         case 0x1b6:gpu_.enable_writeback(a[0],a[1]);r.writes_r3=false;break;
         case 0x1c9:r.value=1;break; // 960x544 widescreen, no 1024/1920 modes

@@ -6,7 +6,7 @@ contains no game binary, generated game code, game-derived shaders or assets.
 M15 additionally supports an explicit local link with an existing, user-supplied
 ARMv7 AOT object set; that build is for private owner testing, not CI or distribution.
 
-## Status (M1–M15)
+## Status (M1–M16)
 
 - Sparse 32-bit guest address space with a 4 KiB-page two-level table; handles
   endian scalar loads/stores, unaligned accesses, non-contiguous page crossings
@@ -627,3 +627,40 @@ shader and presentation operations remain blockers; a successful native
 link is not proof of playable game execution.
 
 Do not commit generated code, local objects, local AOT VPKs or disc files.
+
+
+## M16 — direct boot UI, ordered PM4 scanout and GPU callbacks
+
+The startup/status/ISO menu uses the CPU framebuffer directly. No GXM
+context, mapped executable, native worker self-tests or AOT entry runs
+automatically during boot. Select runs the separate runtime tests;
+Triangle initializes GXM only for the graphics experiment. Returning from
+the graphics experiment restores the CPU screen. Local AOT remains
+opt-in, with the same original-disc and exact-image checks.
+
+VdSwap now reads all ten PPC arguments, including the ninth and tenth
+low-word save-area values, validates a resident RGBA8 2D frontbuffer and
+translates its guest virtual alias into a physical fetch address. It writes
+the 64-word ReXGlue/Xenia PM4 swap sequence (fetch register packet, swap
+marker, NOP padding). The ring acknowledges a swap only after prior
+accepted draws retire and the backend really presents the decoded image.
+The native renderer uses the existing immutable texture cache and
+captured GXM surface association, preserving correctness if the guest
+writes through any physical alias. It does not present an arbitrary
+current render target in place of the requested frontbuffer.
+
+Triangle now exercises an actual final 960x544 tiled resolve followed by
+that ordered swap packet, in addition to the existing offscreen resolve
+and clipped composition. Current supported scanout is single-layer
+RGBA8, with 2D tiling or linear pitch, endian and swizzle decode. Other
+frontbuffer formats are explicitly unsupported. Guest-visible resolves
+still incur CPU readback and retiling; no measured Vita performance claim.
+
+The virtual fixed 960x544/60 Hz display info/gamma, engine lifecycle,
+system-command-buffer tokens, identity scaler and display-mode APIs
+are implemented for the represented subset. Graphics callbacks run on
+a dedicated cooperative guest worker at IRQL2. The virtual vblank
+cadence is approximately 60 Hz; ordered PM4 interrupt source-1 events
+are queued with finite backpressure after preceding work retires.
+No actual Xbox microcontroller, hardware interrupt registers, multi-CPU
+interrupt affinity, or arbitrary graphics notification API emulation.

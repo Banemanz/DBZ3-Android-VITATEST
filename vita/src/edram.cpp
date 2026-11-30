@@ -89,6 +89,16 @@ bool EdramBridge::synchronize(){
     pending_.retire();pending_.begin(0,entry->spec.width,entry->spec.height,false);
     return true;
 }
+bool EdramBridge::present(const GpuRing& r,uint32_t physical,uint32_t w,uint32_t h){
+    std::shared_ptr<const Texture> image;
+    try{image=pending_.scanout(r,scanout_fetch(r,physical,w,h));}
+    catch(const std::invalid_argument&){return false;}
+    catch(const Fault&){return false;}
+    // GPU submission has already been synchronized by the ordered swap
+    // packet. Native presentation errors propagate, never advance the cursor.
+    if(!backend_.present(std::move(image)))return false;
+    ++presents_;return true;
+}
 bool EdramBridge::draw(const GpuRing& r,const GpuRing::DrawPacket& packet){
     try{
         auto mode=need(r,0x2208);

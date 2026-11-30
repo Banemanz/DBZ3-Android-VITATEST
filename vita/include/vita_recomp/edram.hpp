@@ -6,11 +6,17 @@ class ReferenceTargetRenderer final:public TargetRenderer {
 public:
     void submit(const TargetSpec&,const Frame&,bool preserve) override;
     Texture snapshot(const TargetSpec&) override;
+    bool present(std::shared_ptr<const Texture> image) override{
+        last_presented_=std::move(image);++presents_;return true;
+    }
+    const std::shared_ptr<const Texture>& last_presented()const noexcept{return last_presented_;}
+    size_t presents()const noexcept{return presents_;}
     size_t submissions()const noexcept{return submissions_;}
 private:
     struct Entry {TargetSpec spec;ReferenceSurface surface;};
     std::vector<Entry> targets_;
-    size_t submissions_=0;
+    size_t submissions_=0,presents_=0;
+    std::shared_ptr<const Texture> last_presented_;
 };
 // Bounded single-sample EDRAM adapter. Persistent target identity, partial
 // scene retirement, rectangle resolves to guest-visible tiled texture memory.
@@ -20,6 +26,8 @@ public:
     bool draw(const GpuRing&,const GpuRing::DrawPacket&) override;
     bool complete()const noexcept override{return pending_.complete();}
     bool synchronize() override;
+    bool present(const GpuRing&,uint32_t,uint32_t,uint32_t) override;
+    size_t presents()const noexcept{return presents_;}
     size_t submissions()const noexcept{return submissions_;}
     size_t resolves()const noexcept{return resolves_;}
     size_t target_count()const noexcept{return targets_.size();}
@@ -32,7 +40,7 @@ private:
     XenosDrawBridge pending_;
     std::vector<Entry> targets_;
     std::optional<TargetSpec> active_;
-    size_t submissions_=0,resolves_=0;
+    size_t submissions_=0,resolves_=0,presents_=0;
     Entry* find(const TargetSpec&);
     bool resolve(const GpuRing&,const GpuRing::DrawPacket&);
 };
@@ -44,6 +52,8 @@ public:
     explicit EdramFixture(TargetRenderer&);
     void render(float phase,bool clip_composite=false);
     Texture frame(float phase);
+    void present();
+    Texture frontbuffer()const;
     Texture resolved_texture()const;
     Texture resample_resolve(bool overwrite);
     uint32_t fence_value()const;
@@ -58,7 +68,7 @@ private:
     GpuRing ring_;
     TargetRenderer& backend_;
     EdramBridge bridge_;
-    uint32_t base_=0,virt_=0,wptr_=0;
+    uint32_t base_=0,virt_=0,wptr_=0,scanout_=0;
     std::vector<uint32_t> commands_;
     void execute();
     void partial_commands(uint32_t dest);

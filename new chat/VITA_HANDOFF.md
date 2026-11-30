@@ -852,3 +852,55 @@ commands, exact toolchain/SDK pins, limitations and milestones.
   overlay tests and 124,584 independent math comparisons passed.
   The viewport/scissor reference image is 960x544; actual game execution
   and Vita GXM hardware/emulator behavior are not yet verified.
+
+## M16 — eliminate pre-menu stall; ordered frontbuffer swap and interrupts
+
+- User's M15 Vita3K report: last line `GXM SETUP PRESENTED`, black
+  screen at about 1 FPS. No evidence that the AOT entry ran. Removed
+  eager GXM setup, native self-tests and XEX image mapping from startup.
+  Direct framebuffer always owns the menu; Triangle creates a scoped
+  GXM context and displays the actual swap fixture, Select runs optional
+  tests, Cross still imports verified ISO media. GXM teardown restores
+  the menu framebuffer. Startup log uses line buffering.
+- General GPU transport implements ReXGlue/Xenia's `XE_SWAP` (0x64) and
+  `PM4_INTERRUPT` (0x54). `VdSwap` receives the BE PPC64 parameter slots
+  at SP+0x54 and SP+0x5c and emits exact 64-dword commands with translated
+  frontbuffer fetch base; no software-generated game frame replacement.
+  Invalid descriptors do not emit commands. Incomplete retirement and
+  unsupported scanout do not acknowledge or increment frame count.
+- EDRAM bridge decodes actual requested physical frontbuffer, not just
+  the current target. Native presents an immutable shared texture through
+  the existing GXM alias cache, including exact-byte validation against
+  guest writes via A/C/E aliases. Triangle resolves the final 960x544
+  composition to real tiled guest bytes, then submits swap; original
+  small offscreen pass and scissor path remain in use. Presentation
+  currently supports RGBA8 level zero only, linear or tiled, all existing
+  endian modes and swizzles. Capture still needs CPU readback/retiling.
+- Added fixed virtual display info, gamma, engine init/shutdown,
+  ASIC profile, system command buffer tokens, identity scaler,
+  fixed RGB display mode, graphics interrupt callback and swap ABI.
+  PPC kernel argument capacity extends to 11 (ninth through eleventh
+  arguments at right-justified low words with stride eight).
+  GPU callbacks run on a dedicated serialized guest worker with IRQL2;
+  source 0 = virtual vblank paced at 60 Hz, source 1 = queued PM4 IRQ
+  per set CPU-mask bit after draw synchronization. IRQ queue capped at
+  64, no native GPU interrupt emulation, no six-core affinity emulation.
+  No exact hardware timing or general scaler claim.
+- User wants to continue without another AOT package at this early
+  stage. Default native probe links no game code. Preserve private local
+  AOT and ISO gate unchanged. Host test script builds shared runtime
+  objects once and accepts VITA_TEST_JOBS for parallel compilation.
+- Primary ABI reference: pinned ReXGlue xboxkrnl_video.cpp and
+  graphics command_processor.cpp/graphics_system.cpp; VitaSDK GXM
+  display queue and framebuffer samples.
+- Final Linux host tests: runtime 209/209, loader/graphics 245/245,
+  overlay 7/7, 124,584 math cases. New independent VdSwap ABI test
+  checks guest stack argument extraction, virtual address translation,
+  exact packet encoding, presentation and writeback, source pixel
+  equality, changed C alias bytes, rejected dimension mismatch, and
+  real IRQ worker and virtual vblank callback context. Four consecutive
+  544p final resolves/swaps match the host composition bit-for-bit
+  and reuse both captured surfaces. Blocking/failing swap does not
+  advance the command cursor. Native final ELF32 ARM EABI5 hard-float
+  and VPK archive verified; no title mapping symbols linked. Native
+  Vita3K/hardware execution not available in the build environment.

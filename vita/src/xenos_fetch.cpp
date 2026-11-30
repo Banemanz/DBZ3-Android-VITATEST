@@ -120,6 +120,23 @@ TextureFetch texture_fetch(const GpuRing& ring,unsigned slot){
     for(unsigned i=0;i<4;++i)if(((f.swizzle>>(3*i))&7)>5)throw std::invalid_argument("texture fetch swizzle");
     return f;
 }
+TextureFetch scanout_fetch(const GpuRing& ring,uint32_t physical,uint32_t w,uint32_t h){
+    // Scanout uses only level zero of an RGBA8 2D surface. Sampling/filter
+    // fields in the D3D texture header are not relevant to display.
+    uint32_t v[6];for(unsigned i=0;i<6;++i)v[i]=reg(ring,0x4800+i);
+    if((v[0]&3)!=2||(v[0]&0x3fcu)||(v[1]&63)!=6||(v[1]&0x400u)||
+       (v[1]&0xfffff000u)!=physical||((v[5]>>9)&3)!=1||
+       (v[2]&8191)+1!=w||((v[2]>>13)&8191)+1!=h)
+        throw std::invalid_argument("unsupported swap fetch state");
+    TextureFetch f{};f.physical=physical;f.width=w;f.height=h;
+    f.pitch=((v[0]>>22)&511)*32;f.tiled=(v[0]>>31)!=0;f.endian=(v[1]>>6)&3;
+    f.swizzle=(v[3]>>1)&4095;
+    for(unsigned i=0;i<4;++i)if(((f.swizzle>>(3*i))&7)>5)
+        throw std::invalid_argument("unsupported swap channel swizzle");
+    // No alpha blending on scanout. Decoder validates pitch and span.
+    (void)ring.physical_read(f.physical,texture_extent(f));
+    return f;
+}
 uint32_t xenos_tiled_offset(uint32_t x,uint32_t y,uint32_t pitch,uint32_t bytes){
     // Public Xenos 2D macro/microtile address mapping: 32x32 blocks,
     // low y bit and pipe/bank interleave around the byte address.

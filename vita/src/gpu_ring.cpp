@@ -23,6 +23,29 @@ uint32_t GpuRing::mapped(uint32_t p,uint32_t bytes,bool writable)const{
     else (void)memory_.raw_read(address,bytes,4);
     return address;
 }
+std::array<uint32_t,64> GpuRing::swap_commands(std::array<uint32_t,6> f,uint32_t guest_base,
+                                                       uint32_t format,uint32_t colorspace,uint32_t w,uint32_t h)const{
+    if(!active()||format!=6||colorspace||!w||!h||w>1024||h>1024||
+       (f[0]&3)!=2||(f[1]&63)!=format||(f[1]&0xfffff000u)!=guest_base||
+       (f[2]&8191)+1!=w||((f[2]>>13)&8191)+1!=h||((f[5]>>9)&3)!=1)
+        throw std::invalid_argument("unsupported swap frontbuffer descriptor");
+    uint32_t p=physical_.physical_address(guest_base);
+    if(p==UINT32_MAX||!p||(p&4095))throw std::invalid_argument("invalid swap physical address");
+    // Validate actual resident backing before emitting any guest commands.
+    (void)physical_read(p,4);
+    f[1]=(f[1]&4095)|p;
+    std::array<uint32_t,64> out;out.fill(0x80000000);
+    out[0]=(5u<<16)|0x4800;
+    std::copy(f.begin(),f.end(),out.begin()+1);
+    out[7]=0xc0036400;out[8]=swap_signature;out[9]=p;out[10]=w;out[11]=h;
+    return out;
+}
+void GpuRing::shutdown(){
+    if(pending()||(sink_&&!sink_->complete()))throw std::runtime_error("GPU shutdown with pending work");
+    if(installed_){memory_.set_mmio({});installed_=false;}
+    regs_.reset();indirect_.clear();shaders_={};shader_cache_={};
+    address_=capacity_=read_=write_=writeback_=frequency_=since_writeback_=0;
+}
 void GpuRing::initialize(uint32_t physical,uint32_t log2){
     if(log2<3||log2>17)throw std::invalid_argument("GPU ring size");
     uint32_t bytes=1u<<(log2+3);
@@ -257,6 +280,15 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
                 if(!sink_->synchronize()){writeback(false);return {State::blocked,consumed,header};}
                 memory_.store<uint32_t>(dst,bswap(gpu_swap(word(3),p&3)));
                 store_register(0x21f9,word(1));
+            }else if(op==0x54){ // ordered GPU interrupt request
+                if(count!=1||(word(1)&~63u)||!irq_||!sink_)return unsupported();
+                if(!sink_->synchronize()||!irq_(word(1))){writeback(false);return {State::blocked,consumed,header};}
+            }else if(op==0x64){ // ordered guest frontbuffer presentation (XE_SWAP)
+                if(count!=4||word(1)!=swap_signature||!sink_||!word(2)||(word(2)&4095)||
+                   !word(3)||!word(4)||word(3)>1024||word(4)>1024)return unsupported();
+                if(!sink_->synchronize()){writeback(false);return {State::blocked,consumed,header};}
+                if(!sink_->present(*this,word(2),word(3),word(4)))return unsupported();
+                ++presented_frames_;
             }else if(op==0x26){ // WAIT_FOR_IDLE
                 if(count!=1||word(1)||!sink_)return unsupported();
                 if(!sink_->synchronize()){writeback(false);return {State::blocked,consumed,header};}

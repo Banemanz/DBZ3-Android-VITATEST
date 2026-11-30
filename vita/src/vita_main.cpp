@@ -59,6 +59,7 @@ int main() {
     fb.size=sizeof(fb);fb.base=address;fb.pitch=pitch;
     fb.pixelformat=SCE_DISPLAY_PIXELFORMAT_A8B8G8R8;fb.width=width;fb.height=height;
     FILE* log=std::fopen("ux0:data/vita-recomp-probe/probe.log","w");
+    if(log)std::setvbuf(log,nullptr,_IOLBF,0);
     int last_display_error=0;
     auto direct_present=[&]{
         const int rc=sceDisplaySetFrameBuf(&fb,SCE_DISPLAY_SETBUF_NEXTFRAME);
@@ -67,33 +68,13 @@ int main() {
         sceDisplayWaitVblankStart();
     };
     direct_present();
-#ifdef VITA_RECOMP_GXM
-    std::unique_ptr<render::GxmBackend> graphics;
-    try{
-        graphics=std::make_unique<render::GxmBackend>(address);
-        graphics->draw(render::status_frame(static_cast<uint32_t*>(address),pitch));
-        if(log){std::fprintf(log,"GXM SETUP PRESENTED\n");std::fflush(log);}
-    }catch(const std::exception& e){
-        if(log){std::fprintf(log,"GXM SETUP FALLBACK %s\n",e.what());std::fflush(log);}
-        graphics.reset();
-    }
-#endif
-    auto present_status=[&]{
-#ifdef VITA_RECOMP_GXM
-        if(graphics){
-            try{graphics->draw(render::status_frame(static_cast<uint32_t*>(address),pitch));return;}
-            catch(const std::exception& e){
-                if(log){std::fprintf(log,"GXM STATUS FALLBACK %s\n",e.what());std::fflush(log);}
-                graphics.reset();
-            }
-        }
-#endif
-        direct_present();
-    };
-    ProbeReport report;
-    const int failed=run_vita_self_tests(log?log:stdout,&report);
-    std::string summary="RUNTIME "+std::to_string(report.passed)+"/"+
-                   std::to_string(report.passed+report.failed)+" CHECKS PASSED. ";
+    // Boot UI never depends on GXM, native worker tests or mapping the XEX.
+    // Vita3K can stall in any of those paths; keep each behind a deliberate
+    // button action and release GXM before returning to the CPU framebuffer.
+    if(log)std::fprintf(log,"DIRECT MENU READY\n");
+    auto present_status=[&]{direct_present();};
+    int failed=0;
+    std::string summary="RUNTIME TESTS ON SELECT. ";
     bool ready=false;
     std::string detail;
     auto refresh=[&]{
@@ -104,48 +85,14 @@ int main() {
 #ifdef VITA_RECOMP_LOCAL_AOT
             screen.message("ORIGINAL MEDIA VERIFIED",summary,"LOCAL AOT CORE LINKED. EXPERIMENTAL BOOT.",
                 "SQUARE: LAUNCH   TRIANGLE: GXM   START: EXIT");
-#elif defined(VITA_RECOMP_OWNED_IMAGE)
-            screen.message("LOADING EXECUTABLE IMAGE","CHECKING AND MAPPING ORIGINAL XEX","NO AOT CORE LINKED YET","PLEASE WAIT");
-            present_status();
-            try {
-                auto memory=std::make_unique<GuestMemory>(32*1024*1024);
-                const auto layout=load_verified_owned_image(std::string(destination)+"/yae3_xenon.xex",*memory);
-                KernelAbi kernel(*memory);
-                kernel.platform().input_provider(vita_gamepad);
-                auto thread=kernel.bootstrap(layout);
-                kernel.load_module(layout,"yae3_xenon.xex");
-                kernel.objects().mount_read_only("game:",destination,installed_media_paths(destination));
-                kernel.objects().mount_save("save:",std::string(root)+"/save");
-                kernel.content().mount(std::string(root)+"/content");
-                auto imports=read_xex_imports(layout,*memory);
-                unsigned supported=0,variables=0,bound=0;
-                for(const auto& i:imports) {
-                    if(!i.thunk_address){++variables;for(auto& v:kernel.module().variables())if(v.library==i.library&&v.ordinal==i.ordinal)++bound;}
-                    else if((i.library=="xboxkrnl.exe"&&KernelAbi::supports(i.ordinal))||(i.library=="xam.xex"&&PlatformAbi::supports(i.ordinal)))++supported;
-                }
-                if(log) {
-                    std::fprintf(log,"IMAGE %08x size=%u entry=%08x stack=%08x imports=%u tls=%u\n",
-                                 layout.image.base,layout.image.size,layout.image.entry,thread.stack.sp,layout.import_records,layout.tls_slots);
-                    std::fprintf(log,"BOOTSTRAP pcr=%08x kthread=%08x tls=%08x dynamic=%08x supported=%u variables=%u available=%u\n",thread.pcr,thread.kthread,thread.tls,thread.dynamic_tls,supported,variables,bound);
-                    std::fflush(log);
-                }
-                screen.message("EXECUTABLE IMAGE MAPPED",
-                    std::to_string(layout.image.size/1024)+" KIB IMAGE + "+
-                    std::to_string(layout.stack_size/1024)+" KIB STACK",
-                    std::to_string(layout.import_records)+" IMPORT RECORDS. AOT CORE NOT LINKED YET.",
-                    "TRIANGLE: GXM   START: EXIT.");
-            } catch(const std::exception& e) {
-                if(log){std::fprintf(log,"IMAGE LOAD FAILED %s\n",e.what());std::fflush(log);}
-                screen.message("IMAGE LOAD FAILED",e.what(),"ORIGINAL FILES RETAINED. SEE PROBE.LOG.","START TO EXIT");
-            }
 #else
             screen.message("MEDIA INSTALLED",summary+"ORIGINAL DATA FOUND.",
-                        "NO IMAGE DECODER OR AOT CORE LINKED.",
-                        "TRIANGLE: GXM   START: EXIT.");
+                           "LOCAL AOT NOT LINKED IN THIS BUILD.",
+                           "TRIANGLE: GXM   SELECT: TESTS   START: EXIT");
 #endif
         }
         else screen.message("INSTALL ORIGINAL DISC DATA","COPY YOUR USA XBOX 360 DISC TO:\n"+std::string(iso),
-                        detail+"\n"+summary,"CROSS: IMPORT   TRIANGLE: GXM   START: EXIT");
+                        detail+"\n"+summary,"CROSS: IMPORT   TRIANGLE: GXM   SELECT: TESTS");
         present_status();
     };
     refresh();
@@ -157,19 +104,31 @@ int main() {
         const auto pressed=pad.buttons&~last;
         last=pad.buttons;
         if(pressed&SCE_CTRL_START)break;
+        if(pressed&SCE_CTRL_SELECT){
+            screen.message("RUNNING RUNTIME TESTS","SYNTHETIC TESTS ONLY","WORKER TESTS MAY TAKE TIME","SEE PROBE.LOG");
+            present_status();
+            if(log)std::fprintf(log,"RUNTIME TESTS START\n");
+            ProbeReport report;
+            failed=run_vita_self_tests(log?log:stdout,&report);
+            summary="RUNTIME "+std::to_string(report.passed)+"/"+
+                std::to_string(report.passed+report.failed)+" CHECKS PASSED. ";
+            refresh();
+        }
 #ifdef VITA_RECOMP_GXM
         if(pressed&SCE_CTRL_TRIANGLE){
             try{
-                const auto stats=graphics?render::show_gxm_scene(*graphics):render::show_gxm_scene(address);
+                screen.message("STARTING NATIVE GXM","PM4 SWAP TEST","CIRCLE OR START RETURNS","PLEASE WAIT");
+                present_status();
+                if(log)std::fprintf(log,"GXM SCENE START\n");
+                const auto stats=render::show_gxm_scene(address);
                 if(log){
-                    std::fprintf(log,"GXM EDRAM frames=%zu submits=%zu resolves=%zu cache_hits=%zu native_samples=%zu\n",
-                        stats.frames,stats.submits,stats.resolves,stats.resolve_hits,stats.native_samples);
+                    std::fprintf(log,"GXM EDRAM frames=%zu submits=%zu resolves=%zu cache_hits=%zu native_samples=%zu presents=%zu\n",
+                        stats.frames,stats.submits,stats.resolves,stats.resolve_hits,stats.native_samples,stats.presents);
                     std::fprintf(log,"GXM SCENE RETURNED\n");std::fflush(log);
                 }
                 refresh();
             }catch(const std::exception& e){
                 if(log){std::fprintf(log,"GXM FAILED %s\n",e.what());std::fflush(log);}
-                graphics.reset();
                 screen.message("GXM INITIALIZATION OR DRAW FAILED",e.what(),"SEE PROBE.LOG","TRIANGLE RETRY, START EXIT");
                 present_status();
             }
@@ -180,12 +139,11 @@ int main() {
             screen.message("LAUNCHING LOCAL AOT","ORIGINAL DISC INSTALL VERIFIED","EXPERIMENTAL BOOT. UNIMPLEMENTED IMPORTS STOP.","PLEASE WAIT");
             present_status();
             try{
-                graphics.reset();graphics=std::make_unique<render::GxmBackend>(address);
-                run_local_aot(root,destination,*graphics,log);
+                render::GxmBackend graphics(address);
+                run_local_aot(root,destination,graphics,log);
                 screen.message("AOT ENTRY RETURNED","SEE PROBE.LOG","SQUARE: RETRY","START: EXIT");
             }catch(const std::exception& e){
                 if(log){std::fprintf(log,"AOT STOPPED %s\n",e.what());std::fflush(log);}
-                graphics.reset();
                 screen.message("AOT STOPPED",e.what(),"SEE PROBE.LOG","SQUARE: RETRY   START: EXIT");
             }
             present_status();
@@ -205,15 +163,8 @@ int main() {
                 present_status();
             }
         }
-#ifdef VITA_RECOMP_GXM
-        if(graphics)sceDisplayWaitVblankStart();else direct_present();
-#else
-        direct_present();
-#endif
+        sceDisplayWaitVblankStart();
     }
-#ifdef VITA_RECOMP_GXM
-    graphics.reset();
-#endif
     if(log)std::fclose(log);
     sceKernelExitProcess(failed?1:0);
     return failed?1:0;

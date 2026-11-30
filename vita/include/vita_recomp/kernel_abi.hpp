@@ -102,11 +102,13 @@ public:
         KernelArgs args{uint32_t(c.r3.u64),uint32_t(c.r4.u64),uint32_t(c.r5.u64),
                         uint32_t(c.r6.u64),uint32_t(c.r7.u64),uint32_t(c.r8.u64),
                         uint32_t(c.r9.u64),uint32_t(c.r10.u64),0};
-        if(ordinal==0xd2||ordinal==0xe4){
-            // PPC64 ABI ninth 32-bit arg: right-justified save-area word.
-            uint64_t slot=uint64_t(uint32_t(c.r1.u64))+0x54;
+        unsigned stack_args=ordinal==0x1c5?3:ordinal==0x25b?2:
+                            ordinal==0xd2||ordinal==0xe4?1:0;
+        for(unsigned i=0;i<stack_args;++i){
+            // PPC64 parameter save slots 9-11: low 32 bits at +54,+5c,+64.
+            uint64_t slot=uint64_t(uint32_t(c.r1.u64))+0x54+8*i;
             if(slot+4>GuestMemory::address_limit)throw Fault(FaultCode::range,uint32_t(slot),4);
-            args[8]=memory_.load<uint32_t>(uint32_t(slot));
+            args[8+i]=memory_.load<uint32_t>(uint32_t(slot));
         }
         if(!invoke(ordinal,args,r,c.r4.u64))return false;
         if(r.value==0xc0&&(ordinal==0x5a||ordinal==0xb0||ordinal==0xaf||ordinal==0xfd||ordinal==0xfe)){
@@ -138,7 +140,9 @@ private:
     KernelFormat format_;
     KernelDeferred deferred_;
     AudioTransport audio_;
-    bool dpc_worker_=false;
+    bool dpc_worker_=false,video_engines_=false,video_irq_worker_=false;
+    uint32_t video_irq_=0,video_irq_data_=0,video_irq_pending_=0;
+    void graphics_interrupt(uint32_t routine,uint32_t data);
     Thread thread_{};
     GuestScheduler scheduler_;
     XexLayout thread_layout_{};

@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+: "${VITASDK:?Set VITASDK to the installed VitaSDK directory}"
+BIN="$VITASDK/bin"
+OUT=out/vita
+mkdir -p "$OUT"
+for tool in arm-vita-eabi-g++ arm-vita-eabi-readelf vita-elf-create vita-make-fself vita-mksfoex vita-pack-vpk; do
+    [[ -x "$BIN/$tool" ]] || { echo "Missing $BIN/$tool" >&2; exit 1; }
+done
+FLAGS=(-std=c++17)
+if [[ -n "${VITA_REXSDK:-}" ]]; then
+    python3 tools/vita/prepare_sdk_headers.py "$VITA_REXSDK" "$OUT/sdk-headers"
+    test -f "$VITA_REXSDK/thirdparty/simde/simde/x86/sse2.h"
+    FLAGS=(-std=c++23 -DVITA_RECOMP_REAL_CONTEXT -isystem "$OUT/sdk-headers" -isystem "$VITA_REXSDK/thirdparty/simde")
+fi
+"$BIN/arm-vita-eabi-g++" "${FLAGS[@]}" -O2 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
+  -ffp-contract=off -Wall -Wextra -Werror -I vita/include -I vita/tests \
+  vita/src/guest_memory.cpp vita/tests/self_test.cpp vita/src/vita_main.cpp \
+  -Wl,-Map,"$OUT/armv7-probe.map" -o "$OUT/armv7-probe.elf" \
+  -lSceDisplay_stub -lSceCtrl_stub -lSceSysmem_stub -lSceIofilemgr_stub -lSceProcessmgr_stub -lSceKernelThreadMgr_stub
+"$BIN/arm-vita-eabi-readelf" -h "$OUT/armv7-probe.elf" | tee "$OUT/armv7-probe-elf.txt"
+grep -q 'ELF32' "$OUT/armv7-probe-elf.txt"
+grep -q 'Machine:.*ARM' "$OUT/armv7-probe-elf.txt"
+"$BIN/vita-elf-create" "$OUT/armv7-probe.elf" "$OUT/armv7-probe.velf"
+"$BIN/vita-make-fself" -s "$OUT/armv7-probe.velf" "$OUT/eboot.bin"
+"$BIN/vita-mksfoex" -s TITLE_ID=VRTP00001 "Vita Recomp Runtime Probe" "$OUT/param.sfo"
+"$BIN/vita-pack-vpk" -s "$OUT/param.sfo" -b "$OUT/eboot.bin" "$OUT/VitaRecompProbe.vpk"
+python3 - "$OUT/VitaRecompProbe.vpk" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as f:
+    assert f.testzip() is None
+    assert {"eboot.bin","sce_sys/param.sfo"} <= set(f.namelist()), f.namelist()
+    print("VPK archive verified:", f.namelist())
+PY

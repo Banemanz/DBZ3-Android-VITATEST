@@ -1,0 +1,227 @@
+#include "self_test.hpp"
+#include "vita_recomp/bridge.hpp"
+#include "vita_recomp/armv7_fpscr.hpp"
+#include "vita_recomp/arithmetic.hpp"
+
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <random>
+
+// Synthetic generated-function ABI, no game executable or data needed.
+#ifdef VITA_RECOMP_REAL_CONTEXT
+#include <rex/ppc/context.h>
+#include <rex/ppc/intrinsics.h>
+#else
+struct PPCContext {
+    uint32_t last_indirect_target = 0;
+    struct { uint64_t u64=0; } r3;
+};
+#endif
+#include "vita_recomp/codegen_adapter.hpp"
+
+using namespace vita_recomp;
+using Exec = Execution<PPCContext>;
+
+static void increment(PPCContext& ctx, uint8_t* base) {
+    ctx.r3.u64 += REX_LOAD_U64(0x82000000);
+    REX_STORE_U32(0x8200000c,ctx.r3.u64);
+}
+static void generated_probe(PPCContext& ctx, uint8_t* base) {
+    REX_STORE_U64(0x82000000,0x1234567800000002ull);
+    REX_CALL_INDIRECT_FUNC(0x82000400);
+    std::memset(REX_VITA_RAW_WRITE(0x82000100,128),0,128);
+    auto ptr=REX_VITA_RAW_READ(0x82000100,16);
+    ctx.r3.u64 += ptr[0];
+}
+
+struct Checks {
+    FILE* out;
+    int failed=0, total=0;
+    void expect(const char* name, bool success) {
+        ++total;
+        failed += !success;
+        std::fprintf(out,"%s %s\n",success?"PASS":"FAIL",name);
+    }
+    template<class F> void fault(const char* name, FaultCode kind, F fn) {
+        try { fn(); expect(name,false); }
+        catch (const Fault& e) { expect(name,e.code()==kind); }
+        catch (...) { expect(name,false); }
+    }
+};
+struct MmioProbe {
+    uint32_t address[4]{};
+    uint32_t value[4]{};
+    unsigned count=0;
+    static bool write(void* p,uint32_t a,unsigned n,uint64_t v) {
+        auto& s=*static_cast<MmioProbe*>(p);
+        if(n!=4 || s.count>=4) return false;
+        s.address[s.count]=a; s.value[s.count++]=uint32_t(v); return true;
+    }
+    static bool read(void* p,uint32_t a,unsigned n,uint64_t& v) {
+        auto& s=*static_cast<MmioProbe*>(p);
+        for(unsigned i=0;i<s.count;++i)
+            if (a==s.address[i] && n==4) { v=s.value[i];return true; }
+        return false;
+    }
+};
+
+int run_vita_self_tests(FILE* out) {
+    Checks t{out};
+    constexpr size_t p=GuestMemory::page_size;
+    std::fprintf(out,"VITA_RECOMP_PROBE 1 pointer_bits=%zu\n",sizeof(void*)*8);
+    try {
+        auto e = std::make_unique<Exec>(8*p);
+        auto& m=e->memory;
+        t.expect("sparse map at low, image and top",m.commit(0x10000,p)&&m.commit(0x82000000,2*p)&&m.commit(0xfffff000,p));
+        t.expect("reject overlap and unaligned",!m.commit(0x82001000,p)&&!m.commit(0x10001,p));
+        t.expect("reject MMIO commit and overflow",!m.commit(0x7f000000,p)&&!m.commit(0xfffff000,2*p));
+        t.expect("zero initialization",m.load<uint64_t>(0x82000000)==0);
+        m.store<uint64_t>(0x82000001,0x0123456789abcdefull);
+        const uint8_t be[]={1,0x23,0x45,0x67,0x89,0xab,0xcd,0xef};
+        t.expect("unaligned big endian 64",!std::memcmp(m.raw_read(0x82000001,8),be,8)
+                 &&m.load<uint64_t>(0x82000001)==0x0123456789abcdefull);
+        m.store<uint16_t>(0x10002,0xbeef);
+        m.store<uint8_t>(0x10000,0x42);
+        t.expect("scalar widths",m.load<uint8_t>(0x10000)==0x42&&m.load<uint16_t>(0x10002)==0xbeef);
+        m.store<uint32_t>(0x82000ffe,0x11223344);
+        t.expect("cross-page store",m.load<uint32_t>(0x82000ffe)==0x11223344);
+        t.expect("raw contiguous crossing",m.raw_read(0x82000ffe,4)[3]==0x44);
+        t.expect("separate backing",m.commit(0x82002000,p));
+        m.store<uint64_t>(0x82001ffc,0xffeeddccbbaa9988ull);
+        t.expect("scatter pages scalar fallback",m.load<uint64_t>(0x82001ffc)==0xffeeddccbbaa9988ull);
+        t.fault("reject noncontiguous raw span",FaultCode::range,[&]{m.raw_read(0x82001ffc,8);});
+        t.expect("protect page",m.protect(0x82002000,p,false));
+        t.fault("read-only cross-page store",FaultCode::protection,[&]{m.store<uint64_t>(0x82001ffc,0);});
+        t.expect("failed store leaves prefix intact",m.load<uint32_t>(0x82001ffc)==0xffeeddcc);
+        t.fault("raw alignment",FaultCode::unaligned,[&]{m.raw_read(0x82000001,16,16);});
+        t.fault("raw readonly write",FaultCode::protection,[&]{m.raw_write(0x82002000,16);});
+        t.fault("unmapped memory",FaultCode::unmapped,[&]{m.load<uint32_t>(0x40000000);});
+        t.fault("wrapping memory access",FaultCode::range,[&]{m.load<uint32_t>(0xfffffffe);});
+        m.store<uint8_t>(0xffffffff,0x09);
+        t.expect("last byte address",m.load<uint8_t>(0xffffffff)==9);
+        t.expect("physical alias commit",commit_physical(m,0,2*p));
+        m.store<uint32_t>(0xa0001004,0x98765432);
+        t.expect("A C E alias offset",m.load<uint32_t>(0xc0001004)==0x98765432&&m.load<uint32_t>(0xe0000004)==0x98765432);
+        t.expect("alias no duplicate backing",m.committed_bytes()==7*p);
+        t.expect("budget exhaustion",!m.commit(0x20000,2*p));
+        t.expect("protect alias independently",m.protect(0xc0001000,p,false)&&!m.alias(0x60000000,0xc0001000,p,true));
+        t.fault("alias readonly",FaultCode::protection,[&]{m.store<uint32_t>(0xc0001004,0);});
+        t.expect("unmap source keeps alias",m.unmap(0xa0000000,2*p)&&m.load<uint32_t>(0xe0000004)==0x98765432);
+        t.expect("last alias releases backing",m.unmap(0xc0000000,2*p)&&m.unmap(0xe0000000,p)&&m.committed_bytes()==5*p);
+        t.expect("commit again",commit_physical(m,0x1000,p));
+        t.expect("physical map rollback",m.commit(0xc0002000,p)&&!commit_physical(m,0x2000,p)&&m.committed_bytes()==7*p);
+        t.fault("rollback freed original",FaultCode::unmapped,[&]{m.load<uint32_t>(0xa0002000);});
+        t.fault("ordinary MMIO faults",FaultCode::mmio,[&]{m.load<uint32_t>(0x7fc80000);});
+        t.fault("missing MMIO handler",FaultCode::mmio,[&]{m.mm_load<uint32_t>(0x7fc80000);});
+        MmioProbe io;
+        m.set_mmio({&io,MmioProbe::read,MmioProbe::write});
+        m.mm_store<uint64_t>(0x7fc80000,0x12345678abcdef01ull);
+        t.expect("MMIO qword high word first",io.count==2&&io.address[1]==0x7fc80004&&io.value[0]==0x12345678&&m.mm_load<uint64_t>(0x7fc80000)==0x12345678abcdef01ull);
+        t.expect("MMIO fallback RAM",m.mm_load<uint8_t>(0x10000)==0x42);
+        t.fault("MMIO boundary",FaultCode::range,[&]{m.mm_store<uint64_t>(0x7ffffffc,0);});
+        t.expect("register indirect functions",e->install(std::array<Exec::Mapping,2>{{
+            {0x82000400,increment},{0x82000100,generated_probe}}}.data(),2));
+        t.expect("reject duplicate function table",!e->install(std::array<Exec::Mapping,2>{{
+            {0x82000400,increment},{0x82000400,generated_probe}}}.data(),2));
+        PPCContext ctx{};
+        e->call(0x82000100,ctx);
+        t.expect("generated macro roundtrip",ctx.r3.u64==0x1234567800000002ull&&ctx.last_indirect_target==0x82000400&&m.load<uint32_t>(0x8200000c)==2);
+        t.fault("missing indirect function",FaultCode::bad_function,[&]{e->call(0x91000000,ctx);});
+        t.expect("string across scattered pages",m.read_string(0x82001ffc,4)==std::string("\xff\xee\xdd\xcc",4));
+        // Randomized deterministic endian/unaligned loads across two pages.
+        std::mt19937 rng(20261130);
+        bool good=true;
+        std::array<uint8_t,2*p> model{};
+        m.write(0x82000000,model.data(),model.size());
+        for(unsigned i=0;i<20000;++i) {
+            unsigned off=rng()%(model.size()-8+1);
+            uint64_t value=(uint64_t(rng())<<32)|rng();
+            m.store<uint64_t>(0x82000000+off,value);
+            for(unsigned j=0;j<8;++j) model[off+j]=uint8_t(value>>(56-j*8));
+            unsigned read_off=rng()%(model.size()-8+1);
+            uint64_t ref=0;
+            for(unsigned j=0;j<8;++j) ref=(ref<<8)|model[read_off+j];
+            good &= m.load<uint64_t>(0x82000000+read_off)==ref;
+        }
+        t.expect("20000 randomized reference operations",good);
+        t.expect("randomized full byte comparison",!std::memcmp(m.raw_read(0x82000000,model.size()),model.data(),model.size()));
+        bool mapping=true;
+        for(unsigned i=0;i<4;++i) mapping &= Armv7Fpscr::HostToGuest[Armv7Fpscr::GuestToHost[i]>>22]==i;
+        t.expect("ARMv7 FPSCR rounding mapping",mapping);
+#if defined(__arm__) && !defined(__aarch64__)
+        const auto orig=Armv7Fpscr::getcsr();
+        auto set=(orig&~Armv7Fpscr::RoundMaskVal)|Armv7Fpscr::GuestToHost[1];
+        Armv7Fpscr::setcsr(set);
+        const bool round_ok=(Armv7Fpscr::getcsr()&Armv7Fpscr::RoundMaskVal)==Armv7Fpscr::GuestToHost[1];
+        Armv7Fpscr::setcsr(orig);
+        t.expect("real ARMv7 FPSCR",round_ok);
+#endif
+        bool high_ok=multiply_high_unsigned(~uint64_t{0},~uint64_t{0})==~uint64_t{1}
+            && multiply_high_signed_bits(~uint64_t{0},~uint64_t{0})==0
+            && multiply_high_signed_bits(uint64_t{1}<<63,2)==~uint64_t{0};
+        for(unsigned i=0;i<2000;++i) {
+            uint64_t a=(uint64_t(rng())<<32)|rng(), b=(uint64_t(rng())<<32)|rng();
+            uint64_t hi=0,lo=0,add_hi=0,add_lo=a;
+            for(unsigned bit=0;bit<64;++bit) {
+                if ((b>>bit)&1) { uint64_t next=lo+add_lo; hi+=add_hi+(next<lo); lo=next; }
+                add_hi=(add_hi<<1)|(add_lo>>63); add_lo<<=1;
+            }
+            high_ok &= multiply_high_unsigned(a,b)==hi;
+        }
+        t.expect("64-bit high-product ARMv7 fallback",high_ok);
+#ifdef VITA_RECOMP_REAL_CONTEXT
+        // Exercise the actual SDK PPCContext, SIMD helper and byte-swizzled RAM path.
+        alignas(16) uint8_t vec[16], result[16];
+        for(unsigned i=0;i<16;++i) vec[i]=uint8_t(i);
+        m.write(0x82000100,vec,16);
+        auto v=simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(m.raw_read(0x82000100,16,16)));
+        auto reversed=simde_mm_shuffle_epi8(v,simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(VectorMaskL)));
+        simde_mm_store_si128(reinterpret_cast<simde__m128i*>(result),reversed);
+        bool vector_ok=true;
+        for(unsigned i=0;i<16;++i) vector_ok &= result[i]==15-i;
+        t.expect("real ReXGlue SIMD byte order",vector_ok);
+        bool shift_ok=true;
+        for(unsigned s=1;s<8;++s) {
+            auto count=simde_mm_set1_epi8(char(s));
+            auto shifted=rex::ppc::simde_mm_vsl(v,count);
+            simde_mm_store_si128(reinterpret_cast<simde__m128i*>(result),shifted);
+            for(unsigned i=0;i<16;++i)
+                shift_ok &= result[i]==uint8_t((vec[i]<<s)|(i?vec[i-1]>>(8-s):0));
+        }
+        t.expect("real ReXGlue SIMD cross-lane shift",shift_ok);
+        bool roundtrip=true;
+        const auto saved_csr=ctx.fpscr.getcsr();
+        ctx.fpscr.InitHost();
+        for(unsigned i=0;i<4;++i) {
+            ctx.fpscr.storeFromGuest(i);
+            roundtrip &= ctx.fpscr.loadFromHost()==i;
+        }
+        ctx.fpscr.setcsr(saved_csr);
+        t.expect("real ReXGlue FPSCR roundtrip",roundtrip);
+        t.expect("real context retains 64-bit registers and 128-bit vectors",
+                 sizeof(ctx.r3)==8 && sizeof(ctx.v0)==16 && alignof(PPCContext)>=16);
+#endif
+        // Fixed workload; report host-only observations, not an FPS prediction.
+        const auto start=std::chrono::steady_clock::now();
+        uint32_t sum=0;
+        for(uint32_t i=0;i<1000000;++i) {
+            auto a=0x82000000+(i&1023)*4;
+            auto v=m.load<uint32_t>(a);
+            m.store<uint32_t>(a,v+i);
+            sum+=v;
+        }
+        const auto micros=std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now()-start).count();
+        std::fprintf(out,"BENCH 1000000 load/store pairs: %lld us checksum=%08x\n",(long long)micros,unsigned(sum));
+        std::fprintf(out,"MEM backing=%zu metadata_estimate=%zu mapped_pages=%zu\n",m.committed_bytes(),m.metadata_bytes(),m.mapped_pages());
+    } catch (const std::exception& ex) {
+        std::fprintf(out,"Unexpected exception: %s\n",ex.what());
+        t.expect("no unexpected exception",false);
+    }
+    std::fprintf(out,"RESULT %d/%d passed\n",t.total-t.failed,t.total);
+    std::fflush(out);
+    return t.failed;
+}

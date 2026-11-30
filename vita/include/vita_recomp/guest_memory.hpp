@@ -1,0 +1,175 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+namespace vita_recomp {
+
+enum class Access { read, write };
+enum class FaultCode { unmapped, protection, range, unaligned, mmio, bad_function };
+
+class Fault : public std::runtime_error {
+public:
+    Fault(FaultCode code, uint32_t address, size_t size);
+    FaultCode code() const noexcept { return code_; }
+    uint32_t address() const noexcept { return address_; }
+    size_t size() const noexcept { return size_; }
+private:
+    FaultCode code_;
+    uint32_t address_;
+    size_t size_;
+};
+
+// MMIO values are in guest numeric byte order, not raw host byte order.
+// A false return means unimplemented; it is never silently treated as zero.
+struct Mmio {
+    void* userdata = nullptr;
+    bool (*read)(void*, uint32_t, unsigned, uint64_t&) = nullptr;
+    bool (*write)(void*, uint32_t, unsigned, uint64_t) = nullptr;
+};
+
+// 32-bit guest addresses are identifiers, NOT host pointers. Mappings are
+// changed only with all guest/render workers quiescent. Concurrent RAM access
+// synchronization is the caller's responsibility (as with normal RAM).
+class GuestMemory {
+public:
+    static constexpr size_t page_size = 4096;
+    static constexpr uint64_t address_limit = uint64_t{1} << 32;
+    static constexpr uint32_t mmio_begin = 0x7f000000u;
+    static constexpr uint32_t mmio_end = 0x80000000u;
+    explicit GuestMemory(size_t backing_budget_bytes) : budget_(backing_budget_bytes) {}
+    GuestMemory(const GuestMemory&) = delete;
+    GuestMemory& operator=(const GuestMemory&) = delete;
+
+    // Entire page-aligned range is committed or rejected. Contiguous allocation
+    // for ordinary buffers; aliases don't allocate a second copy of RAM.
+    bool commit(uint32_t address, size_t size, bool writable = true);
+    bool alias(uint32_t destination, uint32_t source, size_t size, bool writable = true);
+    bool unmap(uint32_t address, size_t size);
+    bool protect(uint32_t address, size_t size, bool writable);
+    size_t committed_bytes() const noexcept { return committed_; }
+    size_t mapped_pages() const noexcept { return mapped_; }
+    size_t budget_bytes() const noexcept { return budget_; }
+    size_t metadata_bytes() const noexcept;
+
+    void set_mmio(Mmio mmio) noexcept { mmio_ = mmio; }
+
+    // Raw access only for an explicitly sized, aligned, contiguous span.
+    // A span can cross a page if all constituent pages share one allocation.
+    const uint8_t* raw_read(uint32_t address, size_t size, size_t alignment = 1) const;
+    uint8_t* raw_write(uint32_t address, size_t size, size_t alignment = 1);
+    void read(uint32_t address, void* destination, size_t size) const;
+    void write(uint32_t address, const void* source, size_t size);
+    std::string read_string(uint32_t address, size_t size) const;
+
+    template<class T> T load(uint32_t address) const {
+        static_assert(std::is_unsigned_v<T> && (sizeof(T)==1 || sizeof(T)==2 || sizeof(T)==4 || sizeof(T)==8));
+        T raw;
+        if (auto p = fast_page(address, sizeof(T), Access::read)) {
+            std::memcpy(&raw, p, sizeof(T));
+        } else {
+            read(address, &raw, sizeof(T));
+        }
+        return endian(raw);
+    }
+    template<class T> void store(uint32_t address, T value) {
+        static_assert(std::is_unsigned_v<T> && (sizeof(T)==1 || sizeof(T)==2 || sizeof(T)==4 || sizeof(T)==8));
+        T raw = endian(value);
+        if (auto p = fast_page(address, sizeof(T), Access::write)) {
+            std::memcpy(p, &raw, sizeof(T));
+        } else {
+            write(address, &raw, sizeof(T));
+        }
+    }
+    template<class T> T mm_load(uint32_t address) const {
+        if (!is_mmio(address)) return load<T>(address);
+        if constexpr (sizeof(T) == 8) {
+            if (uint64_t(address) + 8 > mmio_end) throw Fault(FaultCode::range, address, 8);
+            return (uint64_t(mm_load<uint32_t>(address)) << 32) |
+                   mm_load<uint32_t>(address + 4);
+        } else {
+            uint64_t value = 0;
+            if (uint64_t(address) + sizeof(T) > mmio_end ||
+                !mmio_.read || !mmio_.read(mmio_.userdata, address, sizeof(T), value))
+                throw Fault(FaultCode::mmio, address, sizeof(T));
+            return static_cast<T>(value);
+        }
+    }
+    template<class T> void mm_store(uint32_t address, T value) {
+        if (!is_mmio(address)) { store<T>(address, value); return; }
+        if constexpr (sizeof(T) == 8) {
+            if (uint64_t(address) + 8 > mmio_end) throw Fault(FaultCode::range, address, 8);
+            mm_store<uint32_t>(address, uint32_t(value >> 32));
+            mm_store<uint32_t>(address + 4, uint32_t(value));
+        } else {
+            if (uint64_t(address) + sizeof(T) > mmio_end ||
+                !mmio_.write || !mmio_.write(mmio_.userdata, address, sizeof(T), value))
+                throw Fault(FaultCode::mmio, address, sizeof(T));
+        }
+    }
+
+    static bool is_mmio(uint32_t a) noexcept { return a >= mmio_begin && a < mmio_end; }
+
+private:
+    struct Block {
+        std::unique_ptr<uint8_t[]> storage;
+        uint8_t* data;
+        size_t bytes;
+        size_t refs = 0;
+    };
+    struct Page {
+        uint8_t* data = nullptr;
+        Block* block = nullptr;
+        bool writable = false;
+    };
+    using Table = std::array<Page, 1024>;
+    std::array<std::unique_ptr<Table>, 1024> tables_{};
+    std::vector<std::unique_ptr<Block>> blocks_;
+    size_t budget_;
+    size_t committed_ = 0;
+    size_t mapped_ = 0;
+    Mmio mmio_{};
+
+    static bool page_range(uint32_t address, size_t size) noexcept;
+    static bool valid_range(uint32_t address, size_t size) noexcept;
+    const Page* page(uint32_t a) const noexcept {
+        auto& table = tables_[a >> 22];
+        return table ? &(*table)[(a >> 12) & 1023] : nullptr;
+    }
+    Page* page(uint32_t a) noexcept {
+        return const_cast<Page*>(static_cast<const GuestMemory&>(*this).page(a));
+    }
+    void prepare_tables(uint32_t address, size_t size);
+    bool vacant(uint32_t address, size_t size) const;
+    bool present(uint32_t address, size_t size) const;
+    const Page& checked(uint32_t address, Access access) const;
+    void validate(uint32_t address, size_t size, Access access) const;
+    uint8_t* fast_page(uint32_t a, size_t n, Access access) const noexcept {
+        if ((a & (page_size - 1)) > page_size - n) return nullptr;
+        auto p = page(a);
+        return p && p->data && (access == Access::read || p->writable)
+            ? p->data + (a & (page_size - 1)) : nullptr;
+    }
+    const uint8_t* contiguous(uint32_t address, size_t size, size_t alignment, Access access) const;
+
+    template<class T> static T endian(T x) noexcept {
+        // All supported hosts (Vita ARMv7 and development x64) are little-endian.
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        return x;
+#else
+        if constexpr (sizeof(T) == 2) return __builtin_bswap16(x);
+        if constexpr (sizeof(T) == 4) return __builtin_bswap32(x);
+        if constexpr (sizeof(T) == 8) return __builtin_bswap64(x);
+        return x;
+#endif
+    }
+};
+
+} // namespace vita_recomp

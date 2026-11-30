@@ -225,7 +225,7 @@ class Renderer {
         }
     }
     static SceGxmTextureAddrMode addr(Address a){
-        switch(a){case Address::repeat:return SCE_GXM_TEXTURE_ADDR_REPEAT;case Address::mirror:return SCE_GXM_TEXTURE_ADDR_MIRROR;default:return SCE_GXM_TEXTURE_ADDR_CLAMP;}
+        switch(a){case Address::repeat:return SCE_GXM_TEXTURE_ADDR_REPEAT;case Address::mirror:return SCE_GXM_TEXTURE_ADDR_MIRROR;case Address::mirror_once:return SCE_GXM_TEXTURE_ADDR_MIRROR_CLAMP;default:return SCE_GXM_TEXTURE_ADDR_CLAMP;}
     }
     static SceGxmDepthFunc depth_func(Depth d){
         constexpr SceGxmDepthFunc modes[]={SCE_GXM_DEPTH_FUNC_NEVER,SCE_GXM_DEPTH_FUNC_LESS,SCE_GXM_DEPTH_FUNC_EQUAL,
@@ -425,7 +425,7 @@ public:
             std::copy(std::begin(order),std::end(order),quad_i);
         }
         check(sceGxmBeginScene(ctx,0,rt,nullptr,nullptr,object,output,ds),"begin scene");in_scene=true;
-        sceGxmSetViewport(ctx,w*.5f,w*.5f,h*.5f,-h*.5f,0.f,1.f);
+        sceGxmSetViewport(ctx,w*.5f,w*.5f,h*.5f,-float(h)*.5f,0.f,1.f);
         set_stencil({},{});
         if(seed){
             auto& p=previous?tex:color;

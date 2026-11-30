@@ -54,6 +54,7 @@ bool validate_op(ShaderProgram& p,const ShaderProgram::Op& i,std::string& error,
     unsigned vop=(i.c>>24)&31,sop=i.a>>26;
     bool ex=i.a&0x8000;
     if(vop>=30||sop==41||sop>50)return fail("unsupported ALU opcode");
+    p.may_discard|=(vop>=24&&vop<=27)||(sop>=35&&sop<=39);
     // Relative addressing uses aL=0 without loops; a0 is supported for constants.
     if(ex){
         unsigned dest=i.a&63;

@@ -1129,3 +1129,63 @@ All original-media checks and data import paths are unchanged. Private
 local AOT objects, original executable, PE and shader bytes remain
 outside source control. On a programmable retirement the test build
 logs `AOT GRAPHICS PROGRAMMABLE CPU FALLBACK (GXM SCANOUT)` once.
+
+## M28 — viewport, clipping and sampler state compatibility
+
+M27 advanced past the previous shader-specialization failure. The next
+draw had PA_CL_VTE_CNTL=0x400 and PA_CL_CLIP_CNTL=0x90000: raw W,
+viewport transform disabled, D3D clipping convention, clipping disabled.
+The previous code accepted only four complete VTE register words.
+
+This pass decodes the six viewport enable bits independently, reconstructs
+homogeneous coordinates for all eight XY/Z/W format combinations, supports
+both D3D and GL depth conventions, and applies signed window and half-pixel
+offsets. With clipping disabled, guest screen coordinates are mapped into
+the actual target bounds rather than clipped to the original [-W,W]
+volume. Depth is clamped after interpolation. With clipping enabled the
+original guest homogeneous clipping volume is preserved before viewport
+mapping. Active user clip planes and unsupported boundary modes still
+fail explicitly. Native GXM, reference viewport, and PM4 fixture Y-scale
+construction now explicitly convert unsigned heights to float before
+negating them; the earlier unsigned negation could produce a huge positive
+scale, especially affecting initial native presentation/scissor lowering.
+
+The sampler decoder separates texture storage constraints from sampling
+state: unused mip address/LOD and base-map mip_filter fields are no longer
+rejected merely for being nonzero. All eight U/V addressing modes have
+a bounded CPU sampling path, with black or white border; native GXM can
+also express mirror-once edge clamp. Mixed min/mag no longer aborts the
+programmable path: the temporary base-level reference policy uses bilinear
+if either filter requests it. This is deliberately not derivative-driven
+LOD/mixed filtering or a claim of identical hardware sampling at border
+ties. Active mip chains, packed storage, anisotropy above 1:1, signed /
+gamma formats, YUV border colors, and exponent adjustments remain explicit
+boundaries. Clip-disabled target sizing now avoids deriving the allocation
+from stale viewport state when the screen scissor is reset.
+
+Safe early depth/stencil tests skip CPU fragment instruction evaluation for
+occluded pixels only when shader decode proves no kill instruction is
+present, and alpha test is disabled. Shader discard and alpha-test paths
+retain late testing. This does not make CPU rendering a 60 fps backend.
+
+Reference contracts: pinned ReXGlue graphics/registers.h (PA_CL_VTE_CNTL,
+PA_CL_CLIP_CNTL), graphics/util/draw.cpp (GetViewportInfo), graphics/xenos.h
+(xe_gpu_texture_fetch_t, ClampMode, TextureFilter); VitaSDK psp2/gxm.h
+(SceGxmTextureAddrMode, sceGxmSetViewport). The six enable bits, independent
+format bits, clip modes and depth conventions are covered by exhaustive
+original-data tests rather than additional shader or register signatures.
+
+The owner-local PE contains two embedded 147-dword pixel programs;
+one has no sampler and the other uses slot 0. Both decode and retire an
+independent 640x480 CPU raster test with generated varyings, constants and
+textures. Their length alone does not prove that either is the precise
+runtime-uploaded program, so this is bounded compatibility coverage, not
+a replay of the entire failing game scene. The new PM4 regression uses
+the reported VTE/clip state with independently authored microcode, and
+tests actual pixel writes. Original media gate and title ID are unchanged.
+
+The next large architectural gap remains native GXP lowering, nonuniform
+EDRAM ownership transfers and real render-to-texture/resource residency.
+The user trace has about 250 MiB of backed guest memory already, and still
+zero swaps. Keep scene/texture/guest backing budgets bounded and avoid
+claiming speed or gameplay from host tests.

@@ -40,23 +40,27 @@ TargetSpec target(const GpuRing& r,uint32_t resolve_bottom=0){
     if(rh>max_surface_dimension){
         h=resolve_bottom?resolve_bottom:sc.bottom;
         if(!resolve_bottom){
-            uint32_t vte=0;bool known=r.read_register(0x2206,vte);
-            // No Y viewport scale/offset: the old viewport is stale.
-            // Derive a conservative surface from real EDRAM capacity,
-            // not the reset scissor or stale viewport. Finite scissors
-            // remain authoritative; no clipping of actual out-of-range RTs.
-            if(known&&!(vte&0xcu)&&sc.bottom>max_surface_dimension){
+            uint32_t vte=0,clip=0;bool known=r.read_register(0x2206,vte);
+            bool disabled=r.read_register(0x2204,clip)&&(clip&0x10000u);
+            // A clipping-disabled draw can address the full surface even
+            // with a tiny enabled viewport. Treat finite window bounds as
+            // authoritative and reset bounds as the bounded tile capacity.
+            if((disabled||(known&&!(vte&0xcu)))&&sc.bottom>max_surface_dimension){
                 h=std::min({max_surface_dimension,max_surface_pixels/((w+7)&~7u),
                     target_max_nonaliased_height(pitch,aa,color&0x7ff,depth&0x7ff)});
-            }else if(!known||(vte&0xcu)==0xcu){
+            }else if(!disabled&&(!known||(vte&0xcu))){
                 uint32_t sy=0,oy=0;
-                if(r.read_register(0x2111,sy)&&r.read_register(0x2112,oy)){
-                    float scale,offset;std::memcpy(&scale,&sy,4);std::memcpy(&offset,&oy,4);
+                bool has_scale=!known||(vte&4),has_offset=!known||(vte&8);
+                if((!has_scale||r.read_register(0x2111,sy))&&(!has_offset||r.read_register(0x2112,oy))){
+                    float scale=1,offset=0;
+                    if(has_scale)std::memcpy(&scale,&sy,4);
+                    if(has_offset)std::memcpy(&offset,&oy,4);
                     const float bottom=std::abs(scale)+offset;
                     if(std::isfinite(bottom)&&bottom>0&&bottom<=max_surface_dimension)
                         h=std::min(sc.bottom,uint32_t(std::ceil(bottom)));
                 }
             }
+
         }
     }
     TargetSpec t{color&0x7ffu,depth&0x7ffu,pitch,w,h,aa};

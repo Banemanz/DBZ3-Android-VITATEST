@@ -36,10 +36,9 @@ float half_float(uint16_t h){
     return (h&0x8000)?-result:result;
 }
 Address address(unsigned a){
-    if(a==0)return Address::repeat;
-    if(a==2)return Address::clamp;
-    if(a==1)return Address::mirror;
-    throw std::invalid_argument("unsupported Xenos texture addressing mode");
+    constexpr Address modes[]={Address::repeat,Address::mirror,Address::clamp,Address::mirror_once,
+        Address::halfway,Address::mirror_halfway,Address::border,Address::mirror_border};
+    return modes[a&7];
 }
 }
 VertexFetch vertex_fetch(const GpuRing& ring,unsigned slot){
@@ -112,11 +111,18 @@ std::array<float,4> read_vertex_fetch(const GpuRing& ring,const VertexFetch& f,u
 TextureFetch texture_fetch(const GpuRing& ring,unsigned slot){
     if(slot>=32)throw std::invalid_argument("texture fetch slot");
     uint32_t v[6];for(unsigned i=0;i<6;++i)v[i]=reg(ring,0x4800+slot*6+i);
-    // Single-layer, base-level normalized 2D, no signed/gamma/exp-adjust,
-    // anisotropy, border or packed mip support.
-    if((v[0]&3)!=2||(v[0]&0x3fcu)||(v[1]&0x400u)||((v[5]>>9)&3)!=1||
-       (v[5]&~(3u<<9))||(v[3]&1)||(v[3]&0xff87e000u)||(v[4]&0xfffffffc))
-        throw std::invalid_argument("unsupported texture fetch state");
+    // Decode storage requirements separately from sampling policy. Mip
+    // filtering, bias and an address for unused mips do not change level 0.
+    if((v[0]&3)!=2||(v[0]&0x3fcu)||(v[1]&0x400u)||((v[5]>>9)&3)!=1)
+        throw std::invalid_argument("unsupported texture type/signedness/dimension");
+    if((v[3]&1)||(v[3]&0x0007e000u)||(v[3]>>31)||(v[5]&0x800u))
+        throw std::invalid_argument("unsupported texture integer/exponent/storage border/packed mip state");
+    const unsigned mip=(v[3]>>23)&3,aniso=(v[3]>>25)&7;
+    if(mip==3||((v[4]>>2)&15)||(mip!=2&&((v[4]>>6)&15)))
+        throw std::invalid_argument("active texture mip chain");
+    if(aniso>1)throw std::invalid_argument("active anisotropic texture filter");
+    if((v[5]&4u)||((v[5]&3u)>1u))
+        throw std::invalid_argument("unsupported BC alpha override or YUV border color");
     TextureFetch f{};
     f.physical=v[1]&0xfffff000u;f.endian=(v[1]>>6)&3;
     f.width=(v[2]&8191)+1;f.height=((v[2]>>13)&8191)+1;
@@ -124,8 +130,10 @@ TextureFetch texture_fetch(const GpuRing& ring,unsigned slot){
     f.swizzle=(v[3]>>1)&4095;
     f.address_u=address((v[0]>>10)&7);f.address_v=address((v[0]>>13)&7);
     auto mag=(v[3]>>19)&3,min=(v[3]>>21)&3;
-    if(mag>1||mag!=min)throw std::invalid_argument("unsupported min/mag filter");
+    if(mag>1||min>1)throw std::invalid_argument("unsupported min/mag filter");
     f.filter=mag?Filter::linear:Filter::point;
+    if(mag!=min)f.min_filter=min?Filter::linear:Filter::point;
+    f.border=(v[5]&1)?0xffffffffu:0u;
     switch(v[1]&63){
         case 2:case 8:f.format=TextureFormat::r8;break;
         case 3:f.format=TextureFormat::rgba1555;break;

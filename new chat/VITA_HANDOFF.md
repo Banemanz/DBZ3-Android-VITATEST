@@ -1485,3 +1485,45 @@ Exact outputs: out/vita/m27-final-host, out/vita/m27-final-release;
 private audit/replay under out/vita/m27-private. User tests Vita3K
 with original import receipt; no owner ISO was available in this
 workspace and no in-game frame is claimed.
+
+## M28 — fix the raw-W clip-disabled viewport family
+
+User M27 log: GPU 34/34, frames=0, CPU programmable fallback active,
+backing=261689344 (about 250 MiB); failed at DRAW_INDX c0012201,
+VS=27 and PS=147 dwords. The relevant registers were
+2204=00090000 2206=00000400 2205=00018006 2302=00000004.
+This is ordinary clipping-disabled screenshot/post-process geometry, not
+an unknown PM4 opcode. Prior state() rejected every VTE value except
+0x300/0x700/0x3f/0x43f. See Vita README M28 for the contract.
+
+New XenosViewport lowering handles all six per-component VTE enables,
+eight XY/Z/W formats, D3D/GL clipping and clip-disabled target-space
+mapping. Depth clamps after interpolation, not before; signed window and
+half-pixel offsets are included. During exhaustive testing we identified
+the unsigned-height negation bug also present in GXM's initial viewport
+and fixture geometry; all four instances corrected. This is a substantive
+native scanout/geometry fix independent of the title-specific trace.
+Sampler changes accept base-map/unused LOD descriptor fields, all eight
+address modes, mirror-once native clamp, and mixed filters in the bounded
+CPU fallback (bilinear approximation). Mips and derivative filtering still
+need a proper implementation; do not confuse relaxed inert-field checking
+with complete support. Early tests skip occluded shader execution if no
+kill/alpha test is possible.
+
+Private candidate test: two embedded PS containers with 147 dwords
+(no sampler and slot 0); both 43 decoded ops, both rendered generated
+varyings/texture data at 640x480. Their size is not sufficient to identify
+the exact live program. Paths out/vita/m28-private/replay.cpp and
+out/vita/m28-private/ps-*.txt are local only; never include them in git.
+Public tests check register state family, actual independent PM4 draw,
+sampler decode and sampling, and clipping behavior. No ISO held here,
+cannot claim game boot or actual FPS. Keep strict original-media gate.
+
+Final validation: host runtime 281/281, loader/graphics 350/350 (11
+additional checks, covering 2,048 viewport combinations and all 64
+address pairs), tooling 11/11, ARMv7 math 124,584 cases plus rounding
+mode and native allocation shim passed. ARM hard-float ELF and VPK ZIP
+verified, same linked 45 local AOT objects / 17 fail-closed import traps.
+Final outputs out/vita/m28-verified-host and out/vita/m28-final-release.
+Private package VitaRecomp-M28-Local-AOT.vpk: 5403130 bytes,
+SHA256 0b55fa8a6cde7e4430db3f5996987134c789c2b5386dd0e6e34d9d1c8e041311. Install over VRTP00001 and preserve verified media.

@@ -34,7 +34,7 @@ Draw state(const GpuRing& ring,uint32_t w,uint32_t h,bool programmable=false){
     const bool screen=(vte==0x300||vte==0x700);
     const uint32_t color_control=edram==4?mandatory(ring,0x2202):0;
     if((edram!=4&&edram!=5)||(color_control&(programmable?0x10u:0x18u))||
-       (!screen&&vte!=0x3f&&vte!=0x43f))
+       (programmable?(vte&~0xf3fu)!=0:(!screen&&vte!=0x3f&&vte!=0x43f)))
         throw std::invalid_argument("unsupported target state/alpha test/viewport");
     d.color_mask=edram==5?0:mandatory(ring,0x2104)&15;
     if(color_control&8){d.alpha_test=Depth(color_control&7);d.alpha_ref=as_float(mandatory(ring,0x210e));}
@@ -43,14 +43,14 @@ Draw state(const GpuRing& ring,uint32_t w,uint32_t h,bool programmable=false){
     // interpolation only), quad order and scan clock are inert here.
     if((mode&~0x01898007u)||(mode&3)==3)throw std::invalid_argument("unsupported raster state");
     Viewport vp=default_viewport(w,h);
-    if(!screen)vp={as_float(mandatory(ring,0x210f)),as_float(mandatory(ring,0x2110)),
+    if(!programmable&&!screen)vp={as_float(mandatory(ring,0x210f)),as_float(mandatory(ring,0x2110)),
         as_float(mandatory(ring,0x2111)),as_float(mandatory(ring,0x2112)),
         as_float(mandatory(ring,0x2113)),as_float(mandatory(ring,0x2114))};
     uint32_t offset=0;
     if(mode&0x10000)offset=mandatory(ring,0x2080);
     auto signed15=[](uint32_t v){v&=0x7fff;return int32_t(v)-(v&0x4000?0x8000:0);};
     if(offset&0x80008000u)throw std::invalid_argument("invalid window offset");
-    if(!screen&&(mode&0x10000)){vp.xo+=signed15(offset);vp.yo+=signed15(offset>>16);}
+    if(!programmable&&!screen&&(mode&0x10000)){vp.xo+=signed15(offset);vp.yo+=signed15(offset>>16);}
     if(!(vp==default_viewport(w,h)))d.viewport=vp;
     auto sc=xenos_scissor(ring,w,h);
     if(sc.left||sc.top||sc.right!=w||sc.bottom!=h)d.scissor=sc;
@@ -107,6 +107,46 @@ Scissor xenos_scissor(const GpuRing& ring,uint32_t w,uint32_t h){
     left=std::clamp(left,0,int32_t(w));right=std::clamp(right,left,int32_t(w));
     top=std::clamp(top,0,int32_t(h));bottom=std::clamp(bottom,top,int32_t(h));
     return {uint32_t(left),uint32_t(top),uint32_t(right),uint32_t(bottom)};
+}
+XenosViewport xenos_viewport(const GpuRing& ring){
+    const uint32_t vte=mandatory(ring,0x2206);
+    if(vte&~0xf3fu)throw std::invalid_argument("unsupported viewport control");
+    uint32_t clip=0;
+    // Older synthetic streams omit CLIP_CNTL. Maintain the same reset
+    // semantics as the native bridge for those tests.
+    if(!ring.read_register(0x2204,clip))clip=(vte&0x3f)?0x80000u:0x90000u;
+    if(clip&0x6c03fu)throw std::invalid_argument("unsupported user clipping/boundary mode");
+    auto read=[&](unsigned i){return vte&(1u<<i)?as_float(mandatory(ring,0x210f+i)):((i&1)?0.f:1.f);};
+    Viewport vp{read(0),read(1),read(2),read(3),read(4),read(5)};
+    if(mandatory(ring,0x2205)&0x10000){
+        uint32_t offset=mandatory(ring,0x2080);
+        if(offset&0x80008000u)throw std::invalid_argument("invalid window offset");
+        auto signed15=[](uint32_t v){v&=0x7fff;return int32_t(v)-(v&0x4000?0x8000:0);};
+        vp.xo+=signed15(offset);vp.yo+=signed15(offset>>16);
+    }
+    uint32_t center=0;
+    if(ring.read_register(0x2302,center)&&!(center&1)){vp.xo+=.5f;vp.yo+=.5f;}
+    for(float f:{vp.xs,vp.xo,vp.ys,vp.yo,vp.zs,vp.zo})
+        if(!std::isfinite(f)||std::abs(f)>16384)throw std::invalid_argument("invalid guest viewport");
+    return {vp,vte,(clip&0x10000)!=0,(clip&0x80000)!=0};
+}
+ShaderVec XenosViewport::lower(ShaderVec p,uint32_t width,uint32_t height)const{
+    float w=(control&0x400)?p[3]:1.f/p[3];
+    p[3]=w;
+    if(control&0x100){p[0]*=w;p[1]*=w;}
+    if(control&0x200)p[2]*=w;
+    if(clip_disabled){
+        p[0]=(2.f/width)*(p[0]*guest.xs+w*guest.xo)-w;
+        p[1]=w-(2.f/height)*(p[1]*guest.ys+w*guest.yo);
+        p[2]=p[2]*guest.zs+w*guest.zo;
+    }else if(!dx_depth)p[2]=(p[2]+w)*.5f;
+    return p;
+}
+Viewport XenosViewport::raster(uint32_t w,uint32_t h)const{
+    if(clip_disabled)return default_viewport(w,h);
+    auto vp=guest;
+    if(!dx_depth){vp.zo-=vp.zs;vp.zs*=2;}
+    return vp;
 }
 void XenosDrawBridge::begin(uint32_t clear,uint32_t w,uint32_t h,bool seed){
     if((recording_&&!frame_.draws.empty())||in_flight_)throw std::logic_error("GPU frame still active");
@@ -200,17 +240,10 @@ bool XenosDrawBridge::draw_programmable(const GpuRing& ring,const GpuRing::DrawP
             if(!stream.bytes)throw std::invalid_argument("unbound programmable vertex stream");
             return read_vertex_fetch_bytes(stream.bytes,stream.desc,idx,stride,offset,format,0x688,conv,exp);
         },nullptr};
-        uint32_t vte=mandatory(ring,0x2206);
-        bool screen=vte==0x300||vte==0x700;
-        float px=0,py=0;
-        if(screen){
-            uint32_t center=0;if(ring.read_register(0x2302,center)&&!(center&1))px=py=.5f;
-            if(mandatory(ring,0x2205)&0x10000){
-                uint32_t offset=mandatory(ring,0x2080);
-                auto signed15=[](uint32_t v){v&=0x7fff;return int32_t(v)-(v&0x4000?0x8000:0);};
-                px+=signed15(offset);py+=signed15(offset>>16);
-            }
-        }
+        const auto viewport=xenos_viewport(ring);
+        const auto raster=viewport.raster(width_,height_);
+        if(!(raster==default_viewport(width_,height_)))d.viewport=raster;
+        d.depth_clamp=viewport.clip_disabled;
         auto indices=ring.indices(packet);
         auto limits=std::minmax_element(indices.begin(),indices.end());
         uint32_t lo=*limits.first,hi=*limits.second;
@@ -230,16 +263,7 @@ bool XenosDrawBridge::draw_programmable(const GpuRing& ring,const GpuRing::DrawP
                 auto r=execute_program(*vs,bindings,index);
                 if(r.position_mask!=15)throw std::invalid_argument("incomplete vertex position export");
                 auto v=r.vertex;
-                // Reconstruct clip coordinates from PA_CL_VTE_CNTL:
-                // W may be an incoming reciprocal, XY/Z may be predivided.
-                float w=v.position[3];
-                if(!(vte&0x400))w=1.f/w;
-                v.position[3]=w;
-                if(screen){
-                    v.position[0]=((v.position[0]+px)*2/width_-1)*w;
-                    v.position[1]=(1-(v.position[1]+py)*2/height_)*w;
-                }else if(vte&0x100){v.position[0]*=w;v.position[1]*=w;}
-                if(vte&0x200)v.position[2]*=w;
+                v.position=viewport.lower(v.position,width_,height_);
                 checked_vertex(v);
                 id=int32_t(verts.size());verts.push_back(v);
             }
@@ -290,7 +314,7 @@ bool XenosDrawBridge::draw_programmable(const GpuRing& ring,const GpuRing::DrawP
                 texbytes+=texture_storage(*tex);additions.push_back(tex);
                 if(frame_.textures.size()+additions.size()>max_frame_textures||frame_bytes_+texbytes>max_texture_bytes)return full();
             }
-            prog->samplers[j]={std::move(tex),desc.filter,desc.address_u,desc.address_v};
+            prog->samplers[j]={std::move(tex),desc.filter,desc.address_u,desc.address_v,desc.min_filter,desc.border};
         }
         d.first=uint32_t(frame_.indices.size());d.count=uint32_t(expanded.size());d.programmable=prog;
         validate_draw(d);
@@ -321,6 +345,13 @@ bool XenosDrawBridge::draw(const GpuRing& ring,const GpuRing::DrawPacket& packet
         }
         const auto& p=*plan;
         error_="draw state/vertex evaluation";
+        if(programmable_){
+            const auto vp=xenos_viewport(ring);
+            bool screen=(vp.control&0x3f)==0;
+            if(vp.clip_disabled!=screen||!vp.dx_depth||
+               (!screen&&(vp.guest.xs<=0||vp.guest.ys>=0)))
+                return draw_programmable(ring,packet);
+        }
         Draw d=state(ring,width_,height_);
         if(p.matrix)for(unsigned i=0;i<4;++i)for(unsigned j=0;j<4;++j)
             d.transform[j*4+i]=as_float(mandatory(ring,0x4000+4*p.matrix_constants[i]+p.matrix_components[i][j]));
@@ -458,6 +489,8 @@ bool XenosDrawBridge::draw(const GpuRing& ring,const GpuRing::DrawPacket& packet
         std::shared_ptr<const Texture> tex;bool add_texture=false;size_t bytes=0;
         if(p.textured){
             auto desc=texture_fetch(ring,p.texture_slot);
+            if(desc.min_filter||desc.address_u>Address::mirror_once||desc.address_v>Address::mirror_once)
+                throw std::invalid_argument("programmable sampler required");
             tex=cached_texture(ring,desc);
             auto it=std::find(frame_.textures.begin(),frame_.textures.end(),tex);
             d.material=Material::texture;d.tinted=p.tinted;
@@ -582,7 +615,7 @@ Pm4Fixture::Pm4Fixture():memory_(256*1024),physical_(memory_),ring_(memory_,phys
     registers(commands_,0x2104,{15});
     registers(commands_,0x200e,{0,width|(height<<16)});
     registers(commands_,0x2080,{0,0x80000000u,width|(height<<16)});
-    registers(commands_,0x210f,{bits(width*.5f),bits(width*.5f),bits(-height*.5f),bits(height*.5f),bits(1),bits(0)});
+    registers(commands_,0x210f,{bits(width*.5f),bits(width*.5f),bits(-float(height)*.5f),bits(height*.5f),bits(1),bits(0)});
     // Submit init once; the same shader/fetch state persists across frames.
     for(auto v:commands_){memory_.store<uint32_t>(virt_+4*wptr_,v);wptr_=(wptr_+1)%1024;}
     ring_.submit(wptr_);
@@ -671,7 +704,7 @@ void EdramFixture::render(float phase,bool clip_composite){
         registers(commands_,0x200e,{0,t.width|(t.height<<16)});
         registers(commands_,0x2080,{0,0x80000000u,t.width|(t.height<<16)});
         registers(commands_,0x210f,{bits(t.width*.5f),bits(t.width*.5f),
-            bits(-t.height*.5f),bits(t.height*.5f),bits(1),bits(0)});
+            bits(-float(t.height)*.5f),bits(t.height*.5f),bits(1),bits(0)});
         registers(commands_,0x2208,{4});
     };
     auto bind_vertices=[&]{

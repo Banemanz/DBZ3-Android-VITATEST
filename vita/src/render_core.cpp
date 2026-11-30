@@ -87,7 +87,7 @@ const Texture& texture_for(const Frame& f,uint16_t slot){
     if(slot>f.textures.size()||!f.textures[slot-1])throw std::invalid_argument("invalid frame texture slot");
     return *f.textures[slot-1];
 }
-Viewport default_viewport(uint32_t w,uint32_t h){return {w*.5f,w*.5f,-h*.5f,h*.5f,1,0};}
+Viewport default_viewport(uint32_t w,uint32_t h){return {w*.5f,w*.5f,-float(h)*.5f,h*.5f,1,0};}
 Scissor effective_scissor(const Draw& d,uint32_t w,uint32_t h){
     if(!d.scissor)return {0,0,w,h};
     auto s=*d.scissor;
@@ -112,15 +112,16 @@ void validate_draw(const Draw& d){
         if(st.test>Depth::always||st.fail>StencilOp::decr_wrap||st.depth_fail>StencilOp::decr_wrap||st.pass>StencilOp::decr_wrap)
             throw std::invalid_argument("invalid stencil state");
     if(d.blend>Blend::additive||d.material>Material::texture||d.depth>Depth::always||
-       d.cull>Cull::counterclockwise||d.filter>Filter::linear||d.address_u>Address::mirror||d.address_v>Address::mirror||
+       d.cull>Cull::counterclockwise||d.filter>Filter::linear||d.address_u>Address::mirror_once||d.address_v>Address::mirror_once||
        d.color_mask>15||!valid_blend_word(effective_blend_word(d)))
         throw std::invalid_argument("invalid draw state");
     if(d.alpha_test&&(!d.programmable||*d.alpha_test>Depth::always||!std::isfinite(d.alpha_ref)))throw std::invalid_argument("invalid alpha test");
+    if(d.depth_clamp&&!d.programmable)throw std::invalid_argument("depth clamp needs programmable path");
     if(d.viewport){
         auto v=*d.viewport;
-        for(float n:{v.xs,v.xo,v.ys,v.yo,v.zs,v.zo})if(!std::isfinite(n)||std::abs(n)>16384)
+        for(float n:{v.xs,v.xo,v.ys,v.yo,v.zs,v.zo})if(!std::isfinite(n)||std::abs(n)>(d.programmable?32768:16384))
             throw std::invalid_argument("invalid viewport");
-        if(v.xs<=0||v.ys>=0||v.zs<0||v.zo<0||v.zs+v.zo>1.f)
+        if(!d.programmable&&(v.xs<=0||v.ys>=0||v.zs<0||v.zo<0||v.zs+v.zo>1.f))
             throw std::invalid_argument("unsupported viewport orientation/depth");
     }
     if(d.scissor&&(d.scissor->left>d.scissor->right||d.scissor->top>d.scissor->bottom))
@@ -240,11 +241,33 @@ int wrapped(int x,int n,Address mode){
     if(mode==Address::mirror){int period=2*n;int q=(x%period+period)%period;return q<n?q:period-1-q;}
     return (x%n+n)%n;
 }
-Pixel sample(const Texture& t,float u,float v,Filter filter,Address address_u,Address address_v){
-    // Bound before conversion to int (finite perspective-correct inputs).
+Pixel sample(const Texture& t,float u,float v,Filter filter,Address address_u,Address address_v,uint32_t border=0){
+    // Xenos mirror-once modes reflect about zero, then apply the
+    // non-mirrored edge rule. Halfway clamps texel centers at the
+    // image boundary, allowing the edge tap to blend with border.
+    auto prep=[](float value,Address& mode){
+        switch(mode){
+            case Address::mirror_once:mode=Address::clamp;return std::abs(value);
+            case Address::mirror_halfway:mode=Address::halfway;return std::clamp(std::abs(value),0.f,1.f);
+            case Address::mirror_border:mode=Address::border;return std::abs(value);
+            case Address::halfway:return std::clamp(value,0.f,1.f);
+            default:return value;
+        }
+    };
+    u=prep(u,address_u);v=prep(v,address_v);
     float x=std::clamp(u,-1e6f,1e6f)*t.width,y=std::clamp(v,-1e6f,1e6f)*t.height;
-    auto tex=[&](int a,int b){return unpack(t.rgba[size_t(wrapped(b,int(t.height),address_v))*t.width+wrapped(a,int(t.width),address_u)]);};
-    if(filter==Filter::point)return tex(int(std::floor(x)),int(std::floor(y)));
+    auto border_axis=[](int p,int extent,Address mode){return mode>=Address::halfway&&(p<0||p>=extent);};
+    auto tex=[&](int a,int b){
+        if(border_axis(a,t.width,address_u)||border_axis(b,t.height,address_v))return unpack(border);
+        return unpack(t.rgba[size_t(wrapped(b,int(t.height),address_v))*t.width+wrapped(a,int(t.width),address_u)]);
+    };
+    if(filter==Filter::point){
+        // At exactly the upper halfway boundary, nearest selects the
+        // last texel (D3D convention); linear still uses a border tap.
+        if(address_u==Address::halfway)x=std::min(x,float(t.width-1));
+        if(address_v==Address::halfway)y=std::min(y,float(t.height-1));
+        return tex(int(std::floor(x)),int(std::floor(y)));
+    }
     x-=.5f;y-=.5f;int a=int(std::floor(x)),b=int(std::floor(y));float fx=x-a,fy=y-b;
     auto p=tex(a,b),q=tex(a+1,b),r=tex(a,b+1),s=tex(a+1,b+1);
     auto f=[&](float i,float j,float k,float l){return (i+(j-i)*fx)*(1-fy)+(k+(l-k)*fx)*fy;};
@@ -254,11 +277,13 @@ ShaderVec program_sample(const void* context,unsigned slot,float u,float v,int m
     const auto& p=*static_cast<const ProgrammableDraw*>(context);
     const auto& s=p.samplers.at(slot);
     if(!s.texture||!std::isfinite(u)||!std::isfinite(v))throw std::invalid_argument("invalid programmable sample");
-    auto filter=[&](int n){return n==3?s.filter:Filter(n);};
-    if(filter(mag)!=filter(min))throw std::invalid_argument("programmable mixed min/mag filtering");
+    const auto mf=mag==3?s.filter:Filter(mag),nf=min==3?s.min_filter.value_or(s.filter):Filter(min);
+    // Base-level approximation pending derivatives through dependent
+    // reads: if min/mag differ, choose bilinear to avoid point aliasing.
+    const auto filter=(mf==Filter::linear||nf==Filter::linear)?Filter::linear:Filter::point;
     if(unnormalized){u/=s.texture->width;v/=s.texture->height;}
     u+=ox/s.texture->width;v+=oy/s.texture->height;
-    auto c=sample(*s.texture,u,v,filter(mag),s.u,s.v);
+    auto c=sample(*s.texture,u,v,filter,s.u,s.v,s.border);
     return {c.r/255,c.g/255,c.b/255,c.a/255};
 }
 }
@@ -359,6 +384,10 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
         auto top_left=[](const P& p,const P& q){return p.y<q.y||(p.y==q.y&&p.x>q.x);};
         auto inside=[&](float e,const P& p,const P& q){return e>0||(e==0&&top_left(p,q));};
         auto sc=effective_scissor(d,w,h);
+        // No shader depth exports are supported. When no instruction can
+        // discard and alpha test is off, early tests are equivalent and
+        // avoid expensive interpreted shading of occluded fragments.
+        const bool early=!d.programmable||(!d.alpha_test&&(!d.programmable->pixel||!d.programmable->pixel->may_discard));
         int minx=std::max(int(sc.left),int(std::floor(std::min({a.x,b.x,c.x})))),
             maxx=std::min(int(sc.right)-1,int(std::ceil(std::max({a.x,b.x,c.x}))));
         int miny=std::max(int(sc.top),int(std::floor(std::min({a.y,b.y,c.y})))),
@@ -367,7 +396,9 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
             float aa=edge(b,c,x+.5f,y+.5f),bb=edge(c,a,x+.5f,y+.5f),cc=edge(a,b,x+.5f,y+.5f);
             if(!inside(aa,b,c)||!inside(bb,c,a)||!inside(cc,a,b))continue;
             aa/=area;bb/=area;cc/=area;
-            float z=aa*a.z+bb*b.z+cc*c.z;size_t at=size_t(y)*w+x;
+            float z=aa*a.z+bb*b.z+cc*c.z;
+            if(d.programmable)z=std::clamp(z,0.f,1.f);
+            size_t at=size_t(y)*w+x;
             auto update_stencil=[&](StencilOp op){
                 uint8_t old=stencil[at],next=old;
                 switch(op){case StencilOp::keep:break;case StencilOp::zero:next=0;break;
@@ -385,7 +416,7 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                 if(!passes(d.depth,z,depth[at])){update_stencil(st.depth_fail);return false;}
                 update_stencil(st.pass);return true;
             };
-            if(!d.programmable&&!tests())continue;
+            if(early&&!tests())continue;
             // Attributes are perspective-correct; depth is post-divide linear.
             float wa=aa*a.iw,wb=bb*b.iw,wc=cc*c.iw,sum=wa+wb+wc;
             wa/=sum;wb/=sum;wc/=sum;
@@ -405,7 +436,7 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                     src={channel(r.color[0]),channel(r.color[1]),channel(r.color[2]),channel(r.color[3])};
                 }
                 if(d.alpha_test&&!passes(*d.alpha_test,src.a/255.f,d.alpha_ref))continue;
-                if(!tests())continue;
+                if(!early&&!tests())continue;
             }else if(tex)src=sample(*tex,wa*a.u+wb*b.u+wc*c.u,wa*a.v+wb*b.v+wc*c.v,d.filter,d.address_u,d.address_v);
             else src={wa*a.c.r+wb*b.c.r+wc*c.c.r,wa*a.c.g+wb*b.c.g+wc*c.c.g,
                       wa*a.c.b+wb*b.c.b+wc*c.c.b,wa*a.c.a+wb*b.c.a+wc*c.c.a};
@@ -446,7 +477,7 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                 }else a[j]=transform(f.vertices[idx],d.transform);
             }
             // Sutherland-Hodgman in clip space, including positive w.
-            for(unsigned plane=0;plane<7&&n;++plane){
+            for(unsigned plane=0;plane<(d.depth_clamp?5u:7u)&&n;++plane){
                 size_t out=0;
                 for(size_t j=0;j<n;++j){
                     const auto& p=a[j];const auto& q=a[(j+1)%n];

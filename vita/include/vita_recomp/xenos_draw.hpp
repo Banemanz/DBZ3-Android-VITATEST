@@ -5,6 +5,18 @@ namespace vita_recomp::render {
 // Window and screen scissor intersection; screen reset to 8192 is
 // a clipping bound, not the dimensions of the allocated render target.
 Scissor xenos_scissor(const GpuRing&,uint32_t width,uint32_t height);
+// Lower each VTE component independently; preserve homogeneous W for
+// perspective interpolation. With guest clipping disabled, only host
+// framebuffer bounds clip XY; depth is clamped after interpolation.
+struct XenosViewport {
+    Viewport guest;
+    uint32_t control;
+    bool clip_disabled,dx_depth;
+    ShaderVec lower(ShaderVec position,uint32_t width,uint32_t height) const;
+    Viewport raster(uint32_t width,uint32_t height) const;
+};
+XenosViewport xenos_viewport(const GpuRing&);
+
 // External framebuffer binding, explicitly opened/retired by the caller.
 // Native draw specialization refuses any incompatible shader/state.
 class XenosDrawBridge final:public GpuRing::DrawSink{

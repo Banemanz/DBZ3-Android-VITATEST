@@ -1415,6 +1415,51 @@ int main(int argc,char** argv){
             f.draws.back().alpha_test=Depth::greater;f.draws.back().alpha_ref=.75f;
             reference_submit(f,surface,32,32,false);
             check(surface.color.rgba[3*32+3]==0xff101010&&surface.depth[3*32+3]==1.f,"alpha test rejects before color/depth update");
+            // Depth clipping disabled: retain the screening triangle
+            // even beyond Z clip range, clamp depth after interpolation.
+            f.draws.back().alpha_test.reset();
+            auto far=std::make_shared<ProgrammableDraw>(*pp);
+            for(auto& v:far->vertices)v.position[2]=1.4f*v.position[3];
+            f.draws.back().programmable=far;
+            reference_submit(f,surface,32,32,false);
+            check(surface.color.rgba[3*32+3]==0xff101010,"enabled clip rejects out-of-range Z");
+            f.draws.back().depth_clamp=true;
+            reference_submit(f,surface,32,32,false);
+            check(surface.color.rgba[3*32+3]!=0xff101010&&surface.depth[3*32+3]==1.f,
+                "disabled clip preserves fragment and clamps D24 depth");
+            f.draws.back().depth_clamp=false;
+            // Real sampling of the base texture through the programmable
+            // path. White border and mirror-once are observably distinct.
+            for(auto& v:copied->vertices)v.varying[0]={-1.25f,0.5f,0,1};
+            f.draws.back().programmable=copied;
+            copied->samplers[0].u=Address::border;copied->samplers[0].border=0xffffffff;
+            copied->samplers[0].min_filter=Filter::linear;
+            reference_submit(f,surface,32,32,false);
+            auto border_pixel=surface.color.rgba[3*32+3];
+            copied->samplers[0].u=Address::mirror_once;
+            reference_submit(f,surface,32,32,false);
+            check((border_pixel&255)==128&&(surface.color.rgba[3*32+3]&255)==16,
+                "programmable border and mirror-once sampling with mixed filters");
+
+        }
+        // Exhaust the independent VTE enables (64) and W, XY, Z
+        // formats (8), both clip modes, both depth conventions. Check
+        // reconstructed perspective and viewport against direct math.
+        {
+            bool exact=true;
+            constexpr float W=2.5f,x=.3f,y=-.4f,z=.6f;
+            for(unsigned mask=0;mask<64;++mask)for(unsigned fmt=0;fmt<8;++fmt)
+                for(bool disabled:{false,true})for(bool dx:{false,true}){
+                    Viewport guest{mask&1?23.f:1.f,mask&2?30.f:0.f,mask&4?-19.f:1.f,
+                        mask&8?24.f:0.f,mask&16?.3f:1.f,mask&32?.2f:0.f};
+                    XenosViewport plan{guest,mask|(fmt<<8),disabled,dx};
+                    ShaderVec in{x*(fmt&1?1:W),y*(fmt&1?1:W),z*(fmt&2?1:W),fmt&4?W:1/W};
+                    auto p=plan.lower(in,64,48);auto v=plan.raster(64,48);
+                    exact&=equal(p[3],W)&&equal(p[0]/W*v.xs+v.xo,x*guest.xs+guest.xo)&&
+                        equal(p[1]/W*v.ys+v.yo,y*guest.ys+guest.yo)&&
+                        equal(p[2]/W*v.zs+v.zo,z*guest.zs+guest.zo);
+                }
+            check(exact,"2048 viewport-enable/input-format/clip/depth lowering combinations");
         }
         // Full ring/draw bridge with two varyings and packed mini fetch.
         auto vs=shader({
@@ -1465,6 +1510,53 @@ int main(int argc,char** argv){
             check(std::abs(int(color&255)-58)<=1&&std::abs(int(color>>24)-154)<=1,
                   "guest packed stream and PS constants reach framebuffer");
         }
+        // The reported M27 state has raw W, all viewport transform bits
+        // disabled, guest clipping off, D3D pixel centers. Reproduce it
+        // with original synthetic shaders/vertices, then resolve color.
+        set(0x2204,0x90000);set(0x2206,0x400);set(0x2205,0x18000);set(0x2302,4);
+        auto plan=xenos_viewport(ring);
+        check(plan.clip_disabled&&plan.control==0x400&&plan.guest==Viewport{1,.5f,1,.5f,1,0},
+              "M27 viewport registers ignore stale viewport and retain half-pixel offset");
+        const float screen_vertices[]={2,2,.3f,26,2,.3f,2,26,.3f};
+        for(unsigned n=0;n<3;++n)for(unsigned k=0;k<3;++k)
+            mem->store<uint32_t>(v+0x2000+16*n+4*k,bits(screen_vertices[3*n+k]));
+        set(0x4404,bits(.4f));set(0x4405,bits(.2f));set(0x4406,bits(.1f));set(0x4407,bits(.1f));
+        emit(0xc0003600);emit(0x00030084);emit(0xc0002600);emit(0);
+        ring.submit(at%1024);status=ring.pump();
+        if(status.state!=GpuRing::State::idle)std::cerr<<ring.pending_packet()<<"\n";
+        check(status.state==GpuRing::State::idle&&bridge.submissions()==2,
+              "M27 raw-W clip-disabled PM4 draw retires");
+        if(status.state==GpuRing::State::idle){
+            auto image=backend.snapshot({0,32,32,32,32});auto color=image.rgba[8*32+8];
+            check(std::abs(int(color&255)-134)<=1&&image.rgba[31*32+31]==0xff000000,
+                  "clip-disabled pixel geometry survives original clip bounds");
+            if(argc==2){
+                std::ofstream ppm(std::string(argv[1])+".m28-screen.ppm",std::ios::binary);
+                ppm<<"P6\n32 32\n255\n";
+                for(auto c:image.rgba){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}
+                check(bool(ppm),"clip-disabled PM4 reference image");
+            }
+        }
+        // Real register field layout, independently authored texture
+        // headers: all two-dimensional clamp modes and level-zero filters.
+        set(0x4801,0x1fb90086u);set(0x4802,639|(479u<<13));
+        set(0x4803,(0x688u<<1)|(1u<<19)|(2u<<23));set(0x4804,(7u<<6)|(17u<<12));
+        set(0x4805,0x1fa00201u);
+        bool sampler_ok=true;
+        for(unsigned a=0;a<8;++a)for(unsigned b=0;b<8;++b){
+            set(0x4800,0x85000002u|(a<<10)|(b<<13));
+            constexpr Address modes[]={Address::repeat,Address::mirror,Address::clamp,Address::mirror_once,
+                Address::halfway,Address::mirror_halfway,Address::border,Address::mirror_border};
+            auto desc=texture_fetch(ring,0);
+            sampler_ok&=desc.physical==0x1fb90000u&&desc.pitch==640&&desc.width==640&&desc.height==480&&
+                desc.address_u==modes[a]&&desc.address_v==modes[b]&&desc.filter==Filter::linear&&
+                desc.min_filter==Filter::point&&desc.border==0xffffffffu;
+        }
+        check(sampler_ok,"64 sampler address pairs and independent base-map min/mag");
+        set(0x4803,(0x688u<<1));rejects([&]{(void)texture_fetch(ring,0);},"active mip chain remains explicit");
+        set(0x4803,(0x688u<<1)|(2u<<23));set(0x4805,0x200u|0x800u);
+        rejects([&]{(void)texture_fetch(ring,0);},"packed texture mip storage remains explicit");
+
     }
     // Host reference consumes the same indexed packet as native GXM.
     {

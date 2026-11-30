@@ -28,7 +28,7 @@ enum class Blend:uint8_t {opaque,alpha,additive};
 enum class Depth:uint8_t {never,less,equal,less_equal,greater,not_equal,greater_equal,always};
 enum class Cull:uint8_t {none,clockwise,counterclockwise};
 enum class Filter:uint8_t {point,linear};
-enum class Address:uint8_t {clamp,repeat,mirror};
+enum class Address:uint8_t {clamp,repeat,mirror,mirror_once,halfway,mirror_halfway,border,mirror_border};
 struct Viewport {
     float xs, xo, ys, yo, zs, zo;
     bool operator==(const Viewport& b)const noexcept{
@@ -47,7 +47,7 @@ struct StencilFace {
     }
 };
 struct Texture;
-struct ProgramSampler {std::shared_ptr<const Texture> texture;Filter filter=Filter::point;Address u=Address::clamp,v=Address::clamp;};
+struct ProgramSampler {std::shared_ptr<const Texture> texture;Filter filter=Filter::point;Address u=Address::clamp,v=Address::clamp;std::optional<Filter> min_filter{};uint32_t border=0;};
 struct ProgrammableDraw {
     std::shared_ptr<const ShaderProgram> pixel;
     ShaderUniforms uniforms;
@@ -76,6 +76,7 @@ struct Draw {
     std::shared_ptr<const ProgrammableDraw> programmable{};
     std::optional<Depth> alpha_test{};
     float alpha_ref=0;
+    bool depth_clamp=false; // programmable D24 depth when guest clipping is disabled
 };
 uint32_t effective_blend_word(const Draw&) noexcept;
 bool valid_blend_word(uint32_t) noexcept;

@@ -12,6 +12,8 @@ struct TextureFetch {
     bool tiled=false;
     Address address_u=Address::clamp,address_v=Address::clamp;
     Filter filter=Filter::point;
+    std::optional<Filter> min_filter{};
+    uint32_t border=0;
 };
 TextureFetch texture_fetch(const GpuRing&,unsigned slot);
 TextureFetch scanout_fetch(const GpuRing&,uint32_t physical,uint32_t w,uint32_t h);

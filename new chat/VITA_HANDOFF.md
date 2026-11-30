@@ -976,3 +976,59 @@ Retain the existing verified install and original disc at
 tail of `ux0:data/vita-recomp-probe/probe.log` if it stops; the import trace
 and failing packet operands will help target the next media/render path.
 Native scanout remains 960x544; there is no measured frame rate yet.
+
+## M19 — XMA device runtime, 2026-11-30
+
+**Observed on Vita3K M18:** the original ISO had already passed US XEX
+verification and data import. AOT entered at 0x8221ddb0 with 11,806 mappings
+and several scheduler workers, including the XAudio worker. Its final import
+was RtlEnterCriticalSection at LR 0x822936B0, followed by a guest MMIO fault
+at 0x7FEA1804. The pinned ReXGlue audio code identifies this as the XMA
+global lock/control register, not an unmapped guest allocation or GPU
+shader failure. The guest issues raw BE 0x02000000 / 0x03000000 around
+its context sweep.
+
+**Implemented:** `XmaDevice` provides a lazy, physical-backed 320×64-byte
+context pool (no 320 decoder allocations at initialization), global lock,
+deferred kicks, per-slot disable/clear, index registers, endian conversion,
+and validated allocation/release/MmMapIoSpace physical aliases.
+`KernelAbi` multiplexes GPU and XMA on the existing GuestMemory callback
+layout, preserving compatibility with the existing ARMv7 AOT objects.
+The previously exclusive GPU MMIO install is no longer used by KernelAbi.
+GPU initialization and shutdown do not disable XMA.
+
+**Actual decoding path:** ReXGlue's pinned FFmpeg submodule
+0604b464c7cb4ebc94940cf1f324a3b26b87717c, xmaframes only, LGPL 2.1 or later.
+Built separately for x86-64 and Cortex-A9 hard-float ARMv7. A small scalar
+C ABI isolates FFmpeg's 32-bit-enum requirement from the VitaSDK short-enum
+ABI. The optional decoder validates physical DMA, builds bounded frames
+across at most two packets, converts planar float to big-endian PCM,
+maintains 192-sample decoder-delay alignment and a bounded output ring.
+No fake decoded silence and no guest-side success bypass. Actual game
+compressed streams, loop/subframe scheduling, cross-buffer starvation
+and final-frame drain remain unverified. Non-looping mono/stereo is the
+implemented scope. Other XMA MMIO registers remain unsupported.
+
+**Verification:** host runtime 243/243, loader/graphics 259/259, overlay
+7/7, ARMv7 math 124,584 cases. Synthetic fixtures exercise the exact
+lock/unlock bytes, alias coherency, release/reuse, cancellation,
+independent GPU teardown and malformed compressed input error reporting.
+The private host AOT preflight again loaded the supplied verified XEX
+(11,806 mappings) and reached first required media access after D3D
+initialization, with 100,913,152 bytes guest backing. No original ISO is
+available in this Linux workspace, so this is not a proof of progress
+through the emulator-only crash or native gameplay.
+
+**Next emulator test:** install the new M19 private local-AOT VPK over
+VRTP00001. Keep the imported data and original ISO at
+`ux0:data/vita-recomp-probe/disc.iso`; launch with Square. Capture the
+last screen and `ux0:data/vita-recomp-probe/probe.log`. The objective is
+moving beyond the exact XMA lock fault into subsequent startup/media
+and graphical commands. All ISO verification stays intact. No new
+rendering claims or performance measurements this pass.
+
+M19 native link/package passed: ELF32 ARM, 45 local AOT objects,
+28 remaining fail-closed kernel imports. Verified XMA imports and actual
+`ff_xmaframes_decoder` in the linked ELF. VPK CRC passed; 5,213,720 bytes.
+SHA-256: `20697e3f3e83968e4d71a32bdca23b2a8bd4c3a75faa18a3f3b00efbbd728cbd`.
+Only generic source and build scripts belong in Git.

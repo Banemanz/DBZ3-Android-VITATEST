@@ -15,12 +15,22 @@ if [[ -n "${VITA_REXSDK:-}" ]]; then
 else
     FLAGS+=(-std=c++17)
 fi
+CODEC_LIBS=()
+if [[ -n "${VITA_XMA_FFMPEG:-}" ]]; then
+    ff="$VITA_XMA_FFMPEG"
+    test -f "$ff/libavcodec/libavcodec.a"
+    test -f "$ff/libavutil/libavutil.a"
+    "$CXX" -std=c++17 -O2 -Wno-deprecated-declarations -isystem "$ff" -isystem "$ff/src" \
+      -c vita/src/xma_codec.cpp -o "$OUT/xma-codec.o"
+    FLAGS+=(-DVITA_RECOMP_XMA_CODEC)
+    CODEC_LIBS=("$OUT/xma-codec.o" "$ff/libavcodec/libavcodec.a" "$ff/libavutil/libavutil.a" -lm)
+fi
 if [[ "${SANITIZE:-0}" == 1 ]]; then
     FLAGS+=(-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie -no-pie)
 else
     FLAGS+=(-O2)
 fi
-COMMON=(vita/src/guest_memory.cpp vita/src/kernel_memory.cpp vita/src/gpu_ring.cpp vita/src/guest_scheduler.cpp vita/src/kernel_deferred.cpp vita/src/audio_transport.cpp vita/src/kernel_abi.cpp vita/src/kernel_objects.cpp vita/src/save_file.cpp vita/src/kernel_pool.cpp vita/src/platform_abi.cpp vita/src/kernel_content.cpp vita/src/kernel_module.cpp vita/src/kernel_rtl.cpp vita/src/kernel_format.cpp vita/src/disc_io.cpp vita/src/image_loader.cpp vita/src/xex_layout.cpp vita/src/data_check.cpp vita/src/media_install.cpp vita/src/screen.cpp vita/src/render_core.cpp vita/src/graphics_device.cpp vita/src/xenos_fetch.cpp vita/src/xenos_shader.cpp vita/src/xenos_draw.cpp vita/src/edram.cpp)
+COMMON=(vita/src/guest_memory.cpp vita/src/kernel_memory.cpp vita/src/gpu_ring.cpp vita/src/guest_scheduler.cpp vita/src/kernel_deferred.cpp vita/src/audio_transport.cpp vita/src/xma_device.cpp vita/src/kernel_abi.cpp vita/src/kernel_objects.cpp vita/src/save_file.cpp vita/src/kernel_pool.cpp vita/src/platform_abi.cpp vita/src/kernel_content.cpp vita/src/kernel_module.cpp vita/src/kernel_rtl.cpp vita/src/kernel_format.cpp vita/src/disc_io.cpp vita/src/image_loader.cpp vita/src/xex_layout.cpp vita/src/data_check.cpp vita/src/media_install.cpp vita/src/screen.cpp vita/src/render_core.cpp vita/src/graphics_device.cpp vita/src/xenos_fetch.cpp vita/src/xenos_shader.cpp vita/src/xenos_draw.cpp vita/src/edram.cpp)
 JOBS="${VITA_TEST_JOBS:-1}"
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] && (( JOBS <= 16 )) || { echo "Invalid VITA_TEST_JOBS" >&2; exit 1; }
 mkdir -p "$OUT/host-objects"
@@ -40,9 +50,9 @@ for src in "${COMMON[@]}"; do
     if (( ${#PIDS[@]} >= JOBS )); then drain; fi
 done
 drain
-"$CXX" "${FLAGS[@]}" "${OBJECTS[@]}" vita/tests/self_test.cpp "${EXTRA_SOURCES[@]}" vita/tests/host_main.cpp -o "$OUT/host-probe"
+"$CXX" "${FLAGS[@]}" "${OBJECTS[@]}" vita/tests/self_test.cpp "${EXTRA_SOURCES[@]}" vita/tests/host_main.cpp "${CODEC_LIBS[@]}" -o "$OUT/host-probe"
 "$OUT/host-probe"
-"$CXX" "${FLAGS[@]}" "${OBJECTS[@]}" vita/tests/test_loader.cpp -o "$OUT/host-loader"
+"$CXX" "${FLAGS[@]}" "${OBJECTS[@]}" vita/tests/test_loader.cpp "${CODEC_LIBS[@]}" -o "$OUT/host-loader"
 "$OUT/host-loader" "$OUT/host-import-screen.ppm"
 python3 -m unittest discover -s vita/tests -p 'test_*.py' -v
 

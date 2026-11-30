@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+: "${VITA_REXSDK:?Path to pinned ReXGlue checkout}"
+SRC="$VITA_REXSDK/thirdparty/FFmpeg"
+PIN=0604b464c7cb4ebc94940cf1f324a3b26b87717c
+[[ "$(git -C "$SRC" rev-parse HEAD)" == "$PIN" ]] || { echo "Wrong FFmpeg revision" >&2; exit 1; }
+OUT="$(realpath -m "${VITA_XMA_CODEC_OUT:-out/vita/xma-codec-${1:-vita}}")"
+mkdir -p "$OUT/source" "$OUT/build"
+git -C "$SRC" archive "$PIN" | tar -x -C "$OUT/source"
+# The upstream fork provides a dispatcher config.h for supported hosts.
+# Configure a new target instead of accidentally selecting a host config.
+rm -f "$OUT/source/config.h"
+cd "$OUT/build"
+FLAGS=()
+CFLAGS="-Wno-error=incompatible-pointer-types"
+if [[ "${1:-vita}" == vita ]]; then
+    : "${VITASDK:?Path to VitaSDK}"
+    FLAGS=(--target-os=none --arch=arm --cpu=cortex-a9 --cross-prefix="$VITASDK/bin/arm-vita-eabi-" --enable-cross-compile)
+    CFLAGS+=" -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -fno-short-enums"
+elif [[ "${1:-vita}" != host ]]; then
+    echo "usage: $0 [vita|host]" >&2; exit 2
+fi
+"$OUT/source/configure" "${FLAGS[@]}" --disable-everything --disable-programs --disable-doc \
+    --disable-network --disable-autodetect --disable-avformat --disable-avdevice \
+    --disable-swscale --disable-swresample --disable-avfilter --enable-decoder=xmaframes \
+    --disable-asm --disable-pthreads --disable-iconv --disable-zlib --disable-debug \
+    --extra-cflags="$CFLAGS"
+make -j"${VITA_BUILD_JOBS:-4}"
+printf 'VITA_XMA_FFMPEG=%s\n' "$OUT/build"

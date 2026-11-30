@@ -10,6 +10,7 @@
 #include "kernel_content.hpp"
 #include "kernel_deferred.hpp"
 #include "audio_transport.hpp"
+#include "xma_device.hpp"
 #include "xex_layout.hpp"
 #include <array>
 #include <deque>
@@ -22,8 +23,12 @@ namespace vita_recomp {
 class KernelAbi {
 public:
     struct Thread { GuestStack stack{}; uint32_t pcr=0,kthread=0,tls=0,dynamic_tls=0,slots=0,state_size=0,id=0,active_cpu=0; };
-    explicit KernelAbi(GuestMemory& memory):memory_(memory),arena_(memory,0x10000000,0x40000000),large_arena_(memory,0x40000000,0x60000000,65536),physical_(memory),gpu_(memory,physical_),objects_(memory),pool_(memory),platform_(memory),content_(memory,objects_,platform_),module_(memory),rtl_(memory,pool_),format_(memory),deferred_(memory){}
-    ~KernelAbi(){scheduler_.stop();}
+    explicit KernelAbi(GuestMemory& memory):memory_(memory),arena_(memory,0x10000000,0x40000000),large_arena_(memory,0x40000000,0x60000000,65536),physical_(memory),gpu_(memory,physical_),xma_(memory,physical_),objects_(memory),pool_(memory),platform_(memory),content_(memory,objects_,platform_),module_(memory),rtl_(memory,pool_),format_(memory),deferred_(memory){
+        memory_.set_mmio({this,
+            [](void* p,uint32_t a,unsigned n,uint64_t& v){auto& k=*static_cast<KernelAbi*>(p);return k.xma_.read(a,n,v)||k.gpu_.mmio_read(a,n,v);},
+            [](void* p,uint32_t a,unsigned n,uint64_t v){auto& k=*static_cast<KernelAbi*>(p);return k.xma_.write(a,n,v)||k.gpu_.mmio_write(a,n,v);}});
+    }
+    ~KernelAbi(){scheduler_.stop();memory_.set_mmio({});}
     Thread bootstrap(const XexLayout& layout,uint32_t stack_base=0x70000000,
                      uint32_t state_base=0x6f000000);
     KernelModule& module() noexcept { return module_; }
@@ -49,6 +54,7 @@ public:
     GuestScheduler& scheduler(){return scheduler_;}
     AudioTransport& audio(){return audio_;}
     GpuRing& gpu(){return gpu_;}
+    XmaDevice& xma(){return xma_;}
     void checkpoint();
     // Bounded pre-failure import history. Enabled only during private AOT
     // bring-up; no per-call disk writes or fabricated success returns.
@@ -159,6 +165,7 @@ private:
     VirtualArena& virtual_arena(uint32_t address)noexcept{return address>=0x40000000?large_arena_:arena_;}
     PhysicalArena physical_;
     GpuRing gpu_;
+    XmaDevice xma_;
     KernelObjects objects_;
     KernelPool pool_;
     PlatformAbi platform_;

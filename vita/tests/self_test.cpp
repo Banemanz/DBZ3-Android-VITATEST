@@ -411,6 +411,57 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
             call(0xcf,{ldup});call(0xcf,{listener});
 
         }
+        // XMA and Xenos coexist even before graphics initialization.
+        {
+            auto gm=std::make_unique<GuestMemory>(512*1024);
+            KernelAbi k(*gm);XexLayout l{};l.stack_size=8192;l.tls_slots=64;k.bootstrap(l);
+            auto call=[&](uint16_t id,KernelArgs a){KernelAbi::Result r;
+                if(!k.invoke(id,a,r))throw std::runtime_error("XMA fixture import");
+                return r.value;};
+            const uint32_t scratch=call(0xba,{0,4096,4,0,0xffffffff,0});
+            constexpr uint32_t mm=XmaDevice::mmio_base;
+            gm->mm_store<uint32_t>(mm+0x1804,0x02000000);
+            t.expect("XMA worker lock register accepts real guest byte order",gm->mm_load<uint32_t>(mm+0x1804)==0x02000000);
+            gm->mm_store<uint32_t>(mm+0x1804,0x03000000);
+            t.expect("XMA worker unlock returns to running state",gm->mm_load<uint32_t>(mm+0x1804)==0x03000000);
+            t.expect("XMACreateContext returns allocated guest memory",call(0x224,{scratch})==0);
+            uint32_t ctx=gm->load<uint32_t>(scratch),phys=call(0xbe,{ctx});
+            t.expect("XMA context pool register matches physical mapping",phys==__builtin_bswap32(gm->mm_load<uint32_t>(mm+0x1800)));
+            uint32_t mapped=call(0xc2,{2,phys,64,0x404});
+            gm->store<uint32_t>(mapped,0x00300009);
+            t.expect("MmMapIoSpace aliases live XMA context physical memory",mapped&&gm->load<uint32_t>(ctx)==0x00300009);
+            gm->mm_store<uint32_t>(mm+0x1804,0x02000000);
+            gm->mm_store<uint32_t>(mm+0x1940,0x01000000);
+            t.expect("XMA kicks remain queued while lock is held",gm->mm_load<uint32_t>(mm+0x1940)==0x01000000);
+            gm->mm_store<uint32_t>(mm+0x1a40,0x01000000);
+            gm->mm_store<uint32_t>(mm+0x1804,0x03000000);
+            t.expect("XMA context lock cancels pending work",gm->mm_load<uint32_t>(mm+0x1940)==0);
+            gm->mm_store<uint32_t>(mm+0x1a80,0x01000000);
+            t.expect("XMA clear invalidates buffers and resets bit cursor",gm->load<uint32_t>(ctx)==9&&gm->load<uint32_t>(ctx+8)==32);
+            t.expect("XMA release rejects stale context and zeroes storage",call(0x226,{ctx})==0&&call(0x226,{ctx})!=0&&gm->load<uint32_t>(ctx)==0);
+            t.expect("XMA context slot may be reused with clean state",call(0x224,{scratch})==0&&gm->load<uint32_t>(scratch)==ctx);
+            auto current=gm->mm_load<uint32_t>(mm+0x1818);
+            t.expect("XMA current context index advances",current!=gm->mm_load<uint32_t>(mm+0x1818));
+            t.expect("Xenos initializes beside XMA",call(0x1c3,{call(0xbe,{scratch}),3})==0&&
+                gm->mm_load<uint32_t>(mm+0x1804)==0x03000000);
+            call(0x1dc,{});
+            t.expect("Xenos shutdown leaves XMA MMIO installed",gm->mm_load<uint32_t>(mm+0x1804)==0x03000000);
+            t.fault("unknown XMA register remains unsupported",FaultCode::mmio,[&]{(void)gm->mm_load<uint32_t>(mm+0x18fc);});
+#ifdef VITA_RECOMP_XMA_CODEC
+            t.expect("Pinned XMA frame decoder is linked",k.xma().codec_available());
+            // Deliberately malformed synthetic frame header (zero length).
+            // Validate real decoder context open and error publication, not silence.
+            auto buf=call(0xba,{0,4096,4,0,0xffffffff,0}),outbuf=call(0xba,{0,4096,4,0,0xffffffff,0});
+            gm->store<uint32_t>(buf,0x04000800);
+            gm->store<uint32_t>(ctx,(4u<<22)|(1u<<20)|1);
+            gm->store<uint32_t>(ctx+4,(1u<<31)|(3u<<27)|(1u<<20));
+            gm->store<uint32_t>(ctx+8,32);
+            gm->store<uint32_t>(ctx+20,call(0xbe,{buf}));
+            gm->store<uint32_t>(ctx+28,call(0xbe,{outbuf}));
+            gm->mm_store<uint32_t>(mm+0x1940,0x01000000);
+            t.expect("Malformed compressed input publishes XMA parser error",(gm->load<uint32_t>(ctx+8)>>26)==36);
+#endif
+        }
         // Independent command transport fixture, no real title command lists.
         {
             auto gm=std::make_unique<GuestMemory>(512*1024);

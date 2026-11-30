@@ -520,6 +520,13 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
     KernelObjects::Result object_result;
     if(objects_.invoke(id,a,object_result)||rtl_.invoke(id,a,object_result)){r={object_result.value,object_result.writes_r3};return true;}
     switch(id){
+        case 0x224:{
+            if(!a[0]){r.value=invalid;break;}
+            memory_.raw_write(a[0],4,4);
+            auto context=xma_.allocate();memory_.store<uint32_t>(a[0],context);
+            r.value=context?0:no_memory;break;}
+        case 0x226:r.value=xma_.release(a[0])?0:invalid;break;
+        case 0xc2:r.value=a[0]==2&&a[2]==64&&a[3]==0x404?xma_.map_context(a[1],a[2]):0;break;
         case 0x4d:case 0xb1:case 0xae:{
             auto prior=memory_.load<uint8_t>(irql);
             if(id!=0xb1&&prior<2)throw std::runtime_error("spinlock requires raised IRQL");
@@ -712,7 +719,7 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
             memory_.raw_write(a[0],words.size()*4,4);
             for(unsigned j=0;j<words.size();++j)memory_.store<uint32_t>(a[0]+4*j,words[j]);
             r.writes_r3=false;break;}
-        case 0x1c3:gpu_.initialize(a[0],a[1]);gpu_.install_mmio();r.writes_r3=false;break;
+        case 0x1c3:gpu_.initialize(a[0],a[1]);r.writes_r3=false;break;
         case 0x1b6:gpu_.enable_writeback(a[0],a[1]);r.writes_r3=false;break;
         case 0x1c9:r.value=1;break; // 960x544 widescreen, no 1024/1920 modes
         case 0xe3:{

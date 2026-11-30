@@ -41,6 +41,18 @@ if [[ -n "${VITA_GXM_SHADERS:-}" ]]; then
     EXTRA_LIBS+=(-lSceGxm_stub)
     VPK_FILES+=(-a "vita/third_party/libvita2d-LICENSE.txt=licenses/libvita2d.txt")
 fi
+if [[ -n "${VITA_XMA_FFMPEG:-}" ]]; then
+    ff="$VITA_XMA_FFMPEG"
+    test -f "$ff/libavcodec/libavcodec.a"
+    test -f "$ff/libavutil/libavutil.a"
+    "$BIN/arm-vita-eabi-g++" -std=c++17 -O2 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
+      -fno-short-enums -Wno-deprecated-declarations -isystem "$ff" -isystem "$ff/src" \
+      -c vita/src/xma_codec.cpp -o "$OUT/xma-codec.o"
+    FLAGS+=(-DVITA_RECOMP_XMA_CODEC)
+    EXTRA_SOURCES+=("$OUT/xma-codec.o")
+    EXTRA_LIBS+=(-Wl,--no-enum-size-warning "$ff/libavcodec/libavcodec.a" "$ff/libavutil/libavutil.a" -lm)
+    VPK_FILES+=(-a "$ff/src/COPYING.LGPLv2.1=licenses/ffmpeg-LGPL-2.1.txt")
+fi
 if [[ -n "${VITA_LOCAL_AOT_OBJECT_DIR:-}" ]]; then
     : "${VITA_REXSDK:?Local AOT requires ReXGlue SDK}"
     : "${VITA_GXM_SHADERS:?Local AOT requires native GXM backend}"
@@ -53,7 +65,7 @@ if [[ -n "${VITA_LOCAL_AOT_OBJECT_DIR:-}" ]]; then
 fi
 CXX_FLAGS=("${FLAGS[@]}" -O2 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard
   -pthread -ffp-contract=off -Wall -Wextra -Werror -I vita/include -I vita/tests)
-SOURCES=(vita/src/guest_memory.cpp vita/src/kernel_memory.cpp vita/src/gpu_ring.cpp vita/src/guest_scheduler.cpp vita/src/kernel_deferred.cpp vita/src/audio_transport.cpp vita/src/kernel_abi.cpp vita/src/kernel_objects.cpp vita/src/save_file.cpp vita/src/kernel_pool.cpp vita/src/platform_abi.cpp vita/src/kernel_content.cpp vita/src/kernel_module.cpp vita/src/kernel_rtl.cpp vita/src/kernel_format.cpp vita/src/disc_io.cpp vita/src/image_loader.cpp vita/src/xex_layout.cpp vita/src/data_check.cpp vita/src/media_install.cpp vita/src/screen.cpp vita/tests/self_test.cpp "${EXTRA_SOURCES[@]}" vita/src/vita_main.cpp)
+SOURCES=(vita/src/guest_memory.cpp vita/src/kernel_memory.cpp vita/src/gpu_ring.cpp vita/src/guest_scheduler.cpp vita/src/kernel_deferred.cpp vita/src/audio_transport.cpp vita/src/xma_device.cpp vita/src/kernel_abi.cpp vita/src/kernel_objects.cpp vita/src/save_file.cpp vita/src/kernel_pool.cpp vita/src/platform_abi.cpp vita/src/kernel_content.cpp vita/src/kernel_module.cpp vita/src/kernel_rtl.cpp vita/src/kernel_format.cpp vita/src/disc_io.cpp vita/src/image_loader.cpp vita/src/xex_layout.cpp vita/src/data_check.cpp vita/src/media_install.cpp vita/src/screen.cpp vita/tests/self_test.cpp "${EXTRA_SOURCES[@]}" vita/src/vita_main.cpp)
 OBJECTS=()
 mkdir -p "$OUT/runtime-objects"
 JOBS="${VITA_BUILD_JOBS:-1}"

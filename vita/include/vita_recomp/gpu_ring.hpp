@@ -65,6 +65,8 @@ public:
     bool read_register(uint32_t index,uint32_t& value)const;
     bool write_register(uint32_t index,uint32_t value);
     void install_mmio();
+    bool mmio_read(uint32_t a,unsigned n,uint64_t& v){return mm_read(this,a,n,v);}
+    bool mmio_write(uint32_t a,unsigned n,uint64_t v){return mm_write(this,a,n,v);}
 private:
     static constexpr uint32_t register_count=0x8000;
     struct Registers {std::array<uint32_t,register_count> value{};std::bitset<register_count> valid{};};

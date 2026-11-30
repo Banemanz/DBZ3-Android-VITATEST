@@ -664,3 +664,47 @@ cadence is approximately 60 Hz; ordered PM4 interrupt source-1 events
 are queued with finite backpressure after preceding work retires.
 No actual Xbox microcontroller, hardware interrupt registers, multi-CPU
 interrupt affinity, or arbitrary graphics notification API emulation.
+
+## M19 — XMA MMIO and optional ARMv7 decoder
+
+The runtime now dispatches XMA at 0x7FEA0000 and Xenos at 0x7FC80000
+independently using the existing guest-memory MMIO ABI. XMA includes a
+320-slot, shared physical 64-byte context array, little-endian register
+transactions, the global lock/unlock, context kick/disable/clear commands,
+and context creation, release, physical-address mapping. GPU ring
+initialization/shutdown no longer replaces the XMA dispatcher.
+
+The optional compressed-audio path uses ReXGlue's pinned LGPL FFmpeg
+`xmaframes` decoder. Codec state is allocated only when a context actually
+has valid input/output; compressed frames are assembled from guest DMA
+packets, decoded to big-endian PCM and written to the bounded output ring.
+The ARM FFmpeg API is isolated behind a scalar C ABI because VitaSDK's
+default short-enum ABI is incompatible with FFmpeg's int-sized assumptions.
+No game-specific audio streams are required for the generic tests.
+
+```sh
+git -C /path/to/rexglue submodule update --init --depth 1 thirdparty/FFmpeg
+VITA_REXSDK=/path/to/rexglue VITASDK=/path/to/vitasdk \
+  bash tools/vita/build-xma-codec.sh vita
+VITA_REXSDK=/path/to/rexglue bash tools/vita/build-xma-codec.sh host
+VITA_XMA_FFMPEG="$(pwd)/out/vita/xma-codec-host/build" \
+  VITA_REXSDK=/path/to/rexglue bash tools/vita/test-host.sh
+```
+
+For a native build, set `VITA_XMA_FFMPEG` to the absolute
+`out/vita/xma-codec-vita/build` path in addition to the existing VitaSDK,
+ReXGlue, GXM and optional local AOT options. The source revision is
+[0604b464c7cb4ebc94940cf1f324a3b26b87717c](https://github.com/wmarti/FFmpeg/tree/0604b464c7cb4ebc94940cf1f324a3b26b87717c)
+as recorded in the ReXGlue FFmpeg submodule; the build script obtains
+the revision from that checkout, not an arbitrary installed decoder.
+The license is included in decoder-enabled packages, and the script
+rebuilds the two static libraries from source. Builds without the optional
+decoder support context/control operations but explicitly reject active
+compressed decoding.
+
+Limitations: currently only non-looped mono/stereo streams are handled,
+with bounded two-packet frame assembly and the decoder-delay carry.
+Cross-buffer starvation, end-of-stream carry, loop/subframe behavior and
+actual compressed game audio require real-media validation. Unknown
+device registers remain fail-closed. No claim of first frame or verified
+in-game audio.

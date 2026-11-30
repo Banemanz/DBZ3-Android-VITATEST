@@ -1,5 +1,6 @@
 #include "vita_recomp/render_core.hpp"
 #include "vita_recomp/graphics_device.hpp"
+#include "vita_recomp/xenos_draw.hpp"
 #include <algorithm>
 #include <psp2/gxm.h>
 #include <psp2/display.h>
@@ -302,11 +303,11 @@ GxmBackend::~GxmBackend()=default;
 void GxmBackend::draw(const Frame& frame){impl_->renderer.draw(frame);}
 void show_gxm_scene(void* restore){
     GxmBackend backend(restore);
-    GraphicsFixture fixture;
+    Pm4Fixture fixture;
     for(unsigned frame=0;;++frame){
         SceCtrlData pad{};sceCtrlPeekBufferPositive(0,&pad,1);
         if(pad.buttons&(SCE_CTRL_CIRCLE|SCE_CTRL_START))break;
-        backend.draw(fixture.frame(frame*.035f));
+        backend.draw(fixture.frame(frame*.035f));fixture.retire();
     }
 }
 }

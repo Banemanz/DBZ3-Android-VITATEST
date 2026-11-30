@@ -6,6 +6,8 @@
 #include "vita_recomp/kernel_abi.hpp"
 #include "vita_recomp/render_core.hpp"
 #include "vita_recomp/graphics_device.hpp"
+#include "vita_recomp/xenos_draw.hpp"
+#include <chrono>
 #include "vita_recomp/screen.hpp"
 #include <filesystem>
 #include <fstream>
@@ -433,6 +435,121 @@ int main(int argc,char** argv){
             for(auto c:preview){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}
             check(bool(ppm),"resource-backed reference image saved");
         }
+    }
+    // Actual PM4 command pipeline, using independently authored shaders and data.
+    {
+        using namespace render;
+        Pm4Fixture fixture;
+        auto frame=fixture.frame(.5f);
+        check(frame.draws.size()==3&&frame.vertices.size()==12&&frame.indices.size()==18&&frame.textures.size()==1,
+              "PM4 shader and fetch packets lower DMA and auto-index draws");
+        check(frame.draws[1].transform[12]==-.43f&&frame.draws[2].transform[12]==.43f&&
+              frame.draws[1].transform[3]!=0&&frame.draws[1].material==Material::texture,"DP4 shader matrix recovered from ALU constants");
+        check(frame.textures[0]->rgba[0]==0xffe7d5a0&&frame.textures[0]->rgba[6*64+6]==0xff28685d&&
+              frame.textures[0]->rgba[6*64+10]==0xffe58430,"tiled texture exact asymmetric color and orientation");
+        rejects([&]{(void)fixture.frame(1.f);},"draw bridge requires retirement before next frame");
+        fixture.retire();
+        auto next=fixture.frame(1.2f);fixture.retire();
+        check(frame.textures[0]==next.textures[0]&&fixture.shader_translations()==1&&fixture.texture_decodes()==1,
+              "native specialization and texture snapshots cached across frames");
+        auto pixels=reference_draw(frame);
+        check(pixels.size()==960*544&&std::count(pixels.begin(),pixels.end(),0xffe7d5a0)>10000&&
+              reference_draw(next)!=pixels,"PM4 command-driven 544p texture reference and matrix motion");
+        auto start=std::chrono::steady_clock::now();
+        constexpr unsigned iterations=500;
+        size_t count=0;
+        for(unsigned i=0;i<iterations;++i){auto f=fixture.frame(float(i)*.01f);count+=f.draws.size();fixture.retire();}
+        auto us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
+        std::cout<<"BENCH PM4 "<<iterations<<" frames ("<<count<<" draw calls including clear): "<<us
+                 <<" us, host command/fetch preparation only; excludes GPU/display/rasterization\n";
+        check(count==iterations*3&&fixture.texture_decodes()==1&&fixture.shader_translations()==1,
+              "warm PM4 command stream remains coherent through ring wraps");
+        if(argc==2){
+            std::ofstream ppm(std::string(argv[1])+".pm4-reference.ppm",std::ios::binary);
+            ppm<<"P6\n960 544\n255\n";
+            for(auto c:pixels){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}
+            check(bool(ppm),"PM4 reference image saved");
+        }
+        // Public tiled address mapping: known offsets and bijection independent
+        // of fixture packing. Covers pipe, bank, and macro boundaries.
+        check(xenos_tiled_offset(0,0,64,4)==0&&xenos_tiled_offset(1,0,64,4)==4&&
+              xenos_tiled_offset(0,1,64,4)==16&&xenos_tiled_offset(8,0,64,4)==64&&
+              xenos_tiled_offset(0,16,64,4)==2048&&xenos_tiled_offset(32,0,64,4)==4096,
+              "known tiled 2D pipe/bank/macro addresses");
+        std::vector<bool> seen(4096);
+        bool valid=true;
+        for(unsigned y=0;y<64;++y)for(unsigned x=0;x<64;++x){auto at=xenos_tiled_offset(x,y,64,4)/4;
+            if(at>=seen.size()||seen[at])valid=false;
+            else seen[at]=true;}
+        check(valid&&std::all_of(seen.begin(),seen.end(),[](bool v){return v;}),"64x64 tiled address bijection");
+        auto invalid=std::make_shared<const std::vector<uint32_t>>(std::initializer_list<uint32_t>{0,0,0});
+        check(!specialize_shader(invalid,invalid),"shader without EXEC_END is not rendered with substitute");
+    }
+    {
+        using namespace render;
+        auto mem=std::make_unique<GuestMemory>(256*1024);
+        PhysicalArena physical(*mem);GpuRing ring(*mem,physical);
+        uint32_t v=physical.allocate(0x10000,4,0,0xffffffff,4096),p=physical.physical_address(v);
+        ring.initialize(p,5); // 64 dwords
+        ring.enable_writeback(p+0x1000,2);
+        uint32_t at=0;
+        auto packet=[&](uint32_t op,std::initializer_list<uint32_t> args){
+            mem->store<uint32_t>(v+4*(at++%64),0xc0000000u|((uint32_t(args.size())-1)<<16)|(op<<8));
+            for(auto n:args)mem->store<uint32_t>(v+4*(at++%64),n);
+            ring.submit(at%64);
+        };
+        auto read=[&](unsigned n){uint32_t value=0;if(!ring.read_register(n,value))throw std::runtime_error("GPU register missing");return value;};
+        packet(0x2d,{0,0x12345678,0x88776655});
+        packet(0x55,{0x2300,0x11223344});packet(0x56,{0x2301,0x99});
+        mem->store<uint32_t>(v+0x2000,0x55aa1234);
+        packet(0x2f,{p+0x2000,2u<<16,1});
+        check(ring.pump().state==GpuRing::State::idle&&read(0x4000)==0x12345678&&read(0x4001)==0x88776655&&
+              read(0x2300)==0x11223344&&read(0x2301)==0x99&&read(0x4900)==0x55aa1234,"typed, direct and memory-backed GPU constant writes");
+        packet(0x45,{3,0x2300,0x11223344,0xffffffff,0x2302,0xabcd});
+        packet(0x45,{0x113,(p+0x2000)|2,0x55aa1234,0xffffffff,(p+0x2004)|2,0xface});
+        check(ring.pump().state==GpuRing::State::idle&&read(0x2302)==0xabcd&&mem->load<uint32_t>(v+0x2004)==0xface,
+              "conditional memory and register writes");
+        packet(0x2b,{0,3,0x11,0x22,0x33});
+        packet(0x2b,{1,3,0x44,0x55,0x66});
+        check(ring.pump().state==GpuRing::State::idle&&ring.shader(0)->at(1)==0x22&&ring.shader(1)->at(2)==0x66,"immutable sequencer instruction memory");
+        auto old=ring.shader(0);packet(0x2b,{0,3,0x11,0x22,0x33});ring.pump();
+        check(ring.shader(0)==old,"identical shader upload preserves identity");
+        packet(0x2b,{0,3,0x11,0x22,0x99});ring.pump();
+        check(ring.shader(0)!=old&&old->at(2)==0x33,"changed shader upload retains old immutable snapshot");
+        struct Sink final:GpuRing::DrawSink{
+            bool done=true;std::vector<uint32_t> data;
+            bool draw(const GpuRing& r,const GpuRing::DrawPacket& d)override{data=r.indices(d);done=false;return true;}
+            bool complete()const noexcept override{return done;}
+        } sink;
+        ring.set_draw_sink(&sink);
+        mem->store<uint32_t>(v+0x2200,0x00020001);
+        mem->store<uint32_t>(v+0x2204,0x00040003);
+        packet(0x22,{0,(4u<<16)|6u,p+0x2200,4u|(2u<<30)});
+        check(ring.pump().state==GpuRing::State::idle&&sink.data==std::vector<uint32_t>({1,2,3,4}),
+              "DMA U16 8-in-32 byte exchange and draw sink dispatch");
+        auto rptr=ring.read_pointer();
+        packet(0x58,{3,(p+0x2008)|2,0xabcdef12});
+        check(ring.pump().state==GpuRing::State::blocked&&ring.read_pointer()==rptr&&mem->load<uint32_t>(v+0x2008)==0,
+              "shader completion event cannot acknowledge unretired draw");
+        sink.done=true;
+        check(ring.pump().state==GpuRing::State::idle&&mem->load<uint32_t>(v+0x2008)==0xabcdef12&&read(0x21f9)==3,
+              "retired draw publishes real shader event writeback");
+        // BC1 tiled base level (5x5 spans four blocks). R5G6B5 raw
+        // interpretation and descriptor swizzle verified independently.
+        TextureFetch f{};f.physical=p+0x4000;f.width=5;f.height=5;f.pitch=32;f.format=TextureFormat::bc1;f.tiled=true;f.swizzle=0x688;
+        for(unsigned y=0;y<2;++y)for(unsigned x=0;x<2;++x){
+            uint8_t block[8]={0x00,0xf8,0,0,0,0,0,0};
+            mem->write(v+0x4000+xenos_tiled_offset(x,y,32,8),block,8);
+        }
+        auto tex=read_texture(ring,f);
+        check(tex.rgba.size()==25&&std::all_of(tex.rgba.begin(),tex.rgba.end(),[](uint32_t c){return c==0xff0000ff;}),
+              "tiled BC1 decode handles partial terminal blocks");
+        f.format=TextureFormat::rgb565_be;f.tiled=false;f.width=2;f.height=1;f.pitch=32;f.swizzle=0xa88;
+        uint8_t red[4]={0x1f,0,0x00,0xf8};mem->write(v+0x4000,red,4);
+        auto rgb=read_texture(ring,f);
+        check(rgb.rgba[0]==0xff0000ff&&rgb.rgba[1]==0xffff0000,"Xenos RGB565 low red and constant-one swizzle");
+        rptr=ring.read_pointer();packet(0x2d,{(2u<<16)|7u,1,2});
+        check(ring.pump().state==GpuRing::State::unsupported&&ring.read_pointer()==rptr,"constant write crossing register bank is rejected atomically");
     }
     // Host reference consumes the same indexed packet as native GXM.
     {

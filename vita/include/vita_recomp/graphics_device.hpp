@@ -25,6 +25,8 @@ struct IndexedDraw {
     Primitive primitive=Primitive::triangles;
     Draw state{0,0,Material::color,Blend::opaque,true};
 };
+Texture decode_texture_linear(const uint8_t* data,size_t bytes,uint32_t width,uint32_t height,
+                              TextureFormat,uint32_t row_pitch=0);
 Texture decode_texture(const GuestMemory&,uint32_t address,uint32_t width,uint32_t height,
                        TextureFormat,uint32_t row_pitch=0);
 class GraphicsDevice {

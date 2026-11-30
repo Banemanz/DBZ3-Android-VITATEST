@@ -1,0 +1,42 @@
+#pragma once
+#include "xenos_shader.hpp"
+#include "xenos_fetch.hpp"
+namespace vita_recomp::render {
+// External framebuffer binding, explicitly opened/retired by the caller.
+// Native draw specialization refuses any incompatible shader/state.
+class XenosDrawBridge final:public GpuRing::DrawSink{
+public:
+    void begin(uint32_t clear=0xff16101a);
+    bool draw(const GpuRing&,const GpuRing::DrawPacket&) override;
+    Frame finish();
+    void retire() noexcept {in_flight_=false;}
+    bool complete()const noexcept override{return !in_flight_&&frame_.draws.empty();}
+    size_t shader_translations()const noexcept{return translations_;}
+    size_t texture_decodes()const noexcept{return decodes_;}
+private:
+    struct TextureCache {TextureFetch desc;std::vector<uint8_t> bytes;std::shared_ptr<const Texture> texture;};
+    Frame frame_;
+    bool recording_=false,in_flight_=false;
+    GpuRing::Shader vs_,ps_;
+    std::optional<NativeShaderPlan> plan_;
+    std::vector<TextureCache> textures_;
+    size_t texture_bytes_=0,frame_bytes_=0,translations_=0,decodes_=0;
+    std::shared_ptr<const Texture> cached_texture(const GpuRing&,const TextureFetch&);
+};
+// Original command stream and shader microcode fixture. No title data.
+class Pm4Fixture{
+public:
+    Pm4Fixture();
+    Frame frame(float phase);
+    void retire(){bridge_.retire();}
+    size_t shader_translations()const{return bridge_.shader_translations();}
+    size_t texture_decodes()const{return bridge_.texture_decodes();}
+private:
+    GuestMemory memory_;
+    PhysicalArena physical_;
+    GpuRing ring_;
+    XenosDrawBridge bridge_;
+    uint32_t base_=0,virt_=0,wptr_=0;
+    std::vector<uint32_t> commands_;
+};
+}

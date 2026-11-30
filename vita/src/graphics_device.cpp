@@ -55,7 +55,9 @@ Vertex read_vertex(const uint8_t* p,const Layout& l){
     return v;
 }
 }
-Texture decode_texture(const GuestMemory& mem,uint32_t src,uint32_t w,uint32_t h,TextureFormat format,uint32_t pitch){
+namespace {
+struct ImageLayout {uint32_t rows,unit,row,pitch;size_t span;bool compressed;};
+ImageLayout image_layout(uint32_t w,uint32_t h,TextureFormat format,uint32_t pitch){
     (void)texture_pitch(w);
     if(!h||h>1024||format>TextureFormat::bc3)throw std::invalid_argument("invalid texture upload");
     bool compressed=format>=TextureFormat::bc1;
@@ -64,13 +66,18 @@ Texture decode_texture(const GuestMemory& mem,uint32_t src,uint32_t w,uint32_t h
     uint32_t row=(compressed?(w+3)/4:w)*unit;
     if(!pitch)pitch=row;
     uint64_t span=uint64_t(rows-1)*pitch+row;
-    if(pitch<row||span>max_texture_bytes||uint64_t(src)+span>GuestMemory::address_limit)
-        throw std::invalid_argument("invalid texture source pitch/range");
-    std::vector<uint8_t> raw(static_cast<size_t>(span));
-    mem.read(src,raw.data(),raw.size());
+    if(pitch<row||span>max_texture_bytes)throw std::invalid_argument("invalid texture source pitch/range");
+    return {rows,unit,row,pitch,size_t(span),compressed};
+}
+}
+Texture decode_texture_linear(const uint8_t* raw,size_t bytes,uint32_t w,uint32_t h,TextureFormat format,uint32_t pitch){
+    auto layout=image_layout(w,h,format,pitch);
+    if(!raw||bytes<layout.span)throw std::invalid_argument("short texture data");
+    auto rows=layout.rows,unit=layout.unit;pitch=layout.pitch;
+    bool compressed=layout.compressed;
     Texture out{w,h,std::vector<uint32_t>(size_t(w)*h)};
     for(uint32_t y=0;y<rows;++y){
-        auto p=raw.data()+size_t(y)*pitch;
+        auto p=raw+size_t(y)*pitch;
         if(compressed){
             for(uint32_t x=0;x<(w+3)/4;++x){
                 std::array<uint32_t,16> block{};
@@ -91,6 +98,12 @@ Texture decode_texture(const GuestMemory& mem,uint32_t src,uint32_t w,uint32_t h
         }
     }
     return out;
+}
+Texture decode_texture(const GuestMemory& mem,uint32_t src,uint32_t w,uint32_t h,TextureFormat format,uint32_t pitch){
+    auto layout=image_layout(w,h,format,pitch);
+    if(uint64_t(src)+layout.span>GuestMemory::address_limit)throw std::invalid_argument("texture source range");
+    std::vector<uint8_t> raw(layout.span);mem.read(src,raw.data(),raw.size());
+    return decode_texture_linear(raw.data(),raw.size(),w,h,format,pitch);
 }
 uint32_t GraphicsDevice::handle()const{
     if(resource_count()>=max_resources||next_==UINT32_MAX)throw std::runtime_error("GPU resource handle limit");
@@ -198,10 +211,14 @@ void GraphicsDevice::draw_indexed(const IndexedDraw& a){
         else {emit(i);emit(i+1);emit(i+2);}
     }
     // Pre-reserve all allocations before mutating the recorded frame.
-    if(new_geometry)frame_.vertices.reserve(frame_.vertices.size()+vertices.size());
-    frame_.indices.reserve(frame_.indices.size()+indices.size());
-    frame_.draws.reserve(frame_.draws.size()+1);
-    if(new_tex)frame_.textures.reserve(frame_.textures.size()+1);
+    auto reserve=[](auto& v,size_t add,size_t cap){
+        size_t needed=v.size()+add;
+        if(needed>v.capacity())v.reserve(std::min(cap,std::max(needed,2*v.capacity())));
+    };
+    if(new_geometry)reserve(frame_.vertices,vertices.size(),max_vertices);
+    reserve(frame_.indices,indices.size(),max_indices);
+    reserve(frame_.draws,1,max_draws);
+    if(new_tex)reserve(frame_.textures,1,max_frame_textures);
     if(new_geometry)geometry_.emplace(key,base);
     frame_.vertices.insert(frame_.vertices.end(),vertices.begin(),vertices.end());
     frame_.indices.insert(frame_.indices.end(),indices.begin(),indices.end());

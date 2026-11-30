@@ -1,0 +1,160 @@
+#include "vita_recomp/xenos_fetch.hpp"
+#include <algorithm>
+#include <cstring>
+#include <cmath>
+#include <stdexcept>
+namespace vita_recomp::render {
+namespace {
+uint32_t reg(const GpuRing& ring,uint32_t n){
+    uint32_t value=0;
+    if(!ring.read_register(n,value))throw std::invalid_argument("missing GPU fetch constant");
+    return value;
+}
+uint32_t align_up(uint32_t v,uint32_t n){return (v+n-1)&~(n-1);}
+constexpr unsigned endian_xor[]={0,1,3,2};
+uint32_t word_le(const uint8_t* raw,unsigned endian){
+    return uint32_t(raw[0^endian_xor[endian]])|uint32_t(raw[1^endian_xor[endian]])<<8|
+           uint32_t(raw[2^endian_xor[endian]])<<16|uint32_t(raw[3^endian_xor[endian]])<<24;
+}
+uint32_t format_bytes(uint32_t format){
+    switch(format){case 6:case 36:return 4;case 37:return 8;case 57:return 12;case 38:return 16;default:throw std::invalid_argument("unsupported vertex format");}
+}
+Address address(unsigned a){
+    if(a==0)return Address::repeat;
+    if(a==2)return Address::clamp;
+    throw std::invalid_argument("unsupported Xenos texture addressing mode");
+}
+}
+VertexFetch vertex_fetch(const GpuRing& ring,unsigned slot){
+    if(slot>=96)throw std::invalid_argument("vertex fetch slot");
+    auto a=reg(ring,0x4800+slot*2),b=reg(ring,0x4801+slot*2);
+    auto bytes=((b>>2)&0xffffff)*4;
+    if((a&3)!=3||!bytes||(b>>26)||(a&~3u)>=0x20000000u||uint64_t(a&~3u)+bytes>0x20000000)
+        throw std::invalid_argument("vertex fetch descriptor");
+    return {a&~3u,bytes,b&3};
+}
+std::array<float,4> read_vertex_fetch_bytes(const uint8_t* raw,const VertexFetch& f,uint32_t index,
+                                      uint32_t stride,int32_t offset,uint32_t format,uint32_t swizzle){
+    uint32_t bytes=format_bytes(format);
+    int64_t start=int64_t(index)*stride+offset;
+    if(f.endian>3||start<0||uint64_t(start)+bytes>f.bytes||start%4||uint64_t(f.physical)+start+bytes>0x20000000)
+        throw std::invalid_argument("vertex fetch bounds/alignment");
+    if(!raw)throw std::invalid_argument("missing vertex backing");
+    auto data=raw+start;
+    std::array<float,4> v{0,0,0,1},out{};
+    if(format==6){
+        auto raw=word_le(data,f.endian);
+        for(unsigned i=0;i<4;++i)v[i]=float((raw>>(i*8))&255)/255.f;
+    }else for(unsigned i=0;i<bytes/4;++i){
+        uint32_t raw=word_le(data+i*4,f.endian);
+        std::memcpy(&v[i],&raw,4);
+        if(!std::isfinite(v[i]))throw std::invalid_argument("nonfinite vertex fetch");
+    }
+    for(unsigned i=0;i<4;++i){
+        unsigned c=(swizzle>>(3*i))&7;
+        if(c<4)out[i]=v[c];
+        else if(c==4||c==5)out[i]=float(c-4);
+        else throw std::invalid_argument("unsupported vertex fetch swizzle");
+    }
+    return out;
+}
+std::array<float,4> read_vertex_fetch(const GpuRing& ring,const VertexFetch& f,uint32_t index,
+                                     uint32_t stride,int32_t offset,uint32_t format,uint32_t swizzle){
+    return read_vertex_fetch_bytes(ring.physical_read(f.physical,f.bytes),f,index,stride,offset,format,swizzle);
+}
+TextureFetch texture_fetch(const GpuRing& ring,unsigned slot){
+    if(slot>=32)throw std::invalid_argument("texture fetch slot");
+    uint32_t v[6];for(unsigned i=0;i<6;++i)v[i]=reg(ring,0x4800+slot*6+i);
+    // Single-layer, base-level normalized 2D, no signed/gamma/exp-adjust,
+    // anisotropy, border or packed mip support.
+    if((v[0]&3)!=2||(v[0]&0x3fcu)||(v[1]&0x400u)||((v[5]>>9)&3)!=1||
+       (v[5]&~(3u<<9))||(v[3]&1)||(v[3]&0xff87e000u)||(v[4]&0xfffffffc))
+        throw std::invalid_argument("unsupported texture fetch state");
+    TextureFetch f{};
+    f.physical=v[1]&0xfffff000u;f.endian=(v[1]>>6)&3;
+    f.width=(v[2]&8191)+1;f.height=((v[2]>>13)&8191)+1;
+    f.pitch=((v[0]>>22)&511)*32;f.tiled=(v[0]>>31)!=0;
+    f.swizzle=(v[3]>>1)&4095;
+    f.address_u=address((v[0]>>10)&7);f.address_v=address((v[0]>>13)&7);
+    auto mag=(v[3]>>19)&3,min=(v[3]>>21)&3;
+    if(mag>1||mag!=min)throw std::invalid_argument("unsupported min/mag filter");
+    f.filter=mag?Filter::linear:Filter::point;
+    switch(v[1]&63){
+        case 6:f.format=TextureFormat::rgba8;break;
+        case 4:f.format=TextureFormat::rgb565_be;break;
+        case 18:f.format=TextureFormat::bc1;break;
+        case 19:f.format=TextureFormat::bc2;break;
+        case 20:f.format=TextureFormat::bc3;break;
+        default:throw std::invalid_argument("unsupported Xenos texture format");
+    }
+    if(!f.physical||f.width>1024||f.height>1024||f.pitch<f.width||f.physical>=0x20000000)
+        throw std::invalid_argument("texture fetch dimensions/range");
+    for(unsigned i=0;i<4;++i)if(((f.swizzle>>(3*i))&7)>5)throw std::invalid_argument("texture fetch swizzle");
+    return f;
+}
+uint32_t xenos_tiled_offset(uint32_t x,uint32_t y,uint32_t pitch,uint32_t bytes){
+    // Public Xenos 2D macro/microtile address mapping: 32x32 blocks,
+    // low y bit and pipe/bank interleave around the byte address.
+    if(!pitch||pitch%32||x>=pitch||x>=16384||y>=8192||
+       (bytes!=2&&bytes!=4&&bytes!=8&&bytes!=16))throw std::invalid_argument("tiled texture coordinate");
+    uint32_t macro=(y/32)*(pitch/32)+x/32;
+    uint32_t micro=(y/2%8)*8+x%8;
+    uint32_t linear=(macro*64+micro)*bytes;
+    uint32_t pipe=(x/8%4)^((y/8%2)*2);
+    return (linear&15)|((y&1)<<4)|((linear&16)<<1)|(pipe<<6)|
+           ((linear&224)<<3)|((y/16%2)<<11)|((linear&~255u)<<4);
+}
+namespace {
+struct TextureLayout {uint32_t cols,rows,unit,pitch_blocks,row_bytes,span;};
+TextureLayout layout(const TextureFetch& f){
+    if(!f.width||!f.height||f.width>1024||f.height>1024||f.pitch<f.width||f.pitch>16352||f.endian>3)
+        throw std::invalid_argument("texture decode descriptor");
+    bool bc=f.format>=TextureFormat::bc1;
+    uint32_t bw=bc?4:1,unit=bc?(f.format==TextureFormat::bc1?8:16):f.format==TextureFormat::rgb565_be?2:4;
+    uint32_t cols=(f.width+bw-1)/bw,rows=(f.height+bw-1)/bw;
+    uint32_t pitch_blocks=(f.pitch+bw-1)/bw;
+    uint32_t row_bytes=pitch_blocks*unit;
+    if(f.tiled){pitch_blocks=align_up(pitch_blocks,32);row_bytes=pitch_blocks*unit;}
+    else row_bytes=align_up(row_bytes,256);
+    uint64_t span=f.tiled?uint64_t(align_up(rows,32))*row_bytes:uint64_t(rows-1)*row_bytes+align_up(cols*unit,4);
+    if(f.tiled)span=(span+4095)&~uint64_t(4095);
+    if(!span||span>max_texture_bytes||uint64_t(f.physical)+span>0x20000000)
+        throw std::invalid_argument("texture fetch storage extent");
+    return {cols,rows,unit,pitch_blocks,row_bytes,uint32_t(span)};
+}
+}
+uint32_t texture_extent(const TextureFetch& f){return layout(f).span;}
+Texture read_texture(const GpuRing& ring,const TextureFetch& f){
+    auto [cols,rows,unit,pitch_blocks,row_bytes,span]=layout(f);
+    auto raw=ring.physical_read(f.physical,span);
+    // Apply byte-lane endian permutation to the original storage, then
+    // untile individual blocks; RGB565 decoder uses big-endian words.
+    std::vector<uint8_t> linear(size_t(cols)*rows*unit);
+    for(uint32_t y=0;y<rows;++y)for(uint32_t x=0;x<cols;++x){
+        uint32_t at=f.tiled?xenos_tiled_offset(x,y,pitch_blocks,unit):y*row_bytes+x*unit;
+        auto dst=linear.data()+(size_t(y)*cols+x)*unit;
+        for(uint32_t i=0;i<unit;++i){
+            uint32_t lane=(at+i)^endian_xor[f.endian];
+            if(lane>=span)throw std::invalid_argument("tiled texture extent");
+            dst[i^(f.format==TextureFormat::rgb565_be?1u:0u)]=raw[lane];
+        }
+    }
+    auto tex=decode_texture_linear(linear.data(),linear.size(),f.width,f.height,f.format);
+    // R5G6B5 Xenos stores R in the low bits and replicates B in W
+    // before the descriptor swizzle; the linear decoder uses RGB565.
+    if(f.format==TextureFormat::rgb565_be)for(auto& px:tex.rgba){
+        uint32_t r=(px>>16)&255,b=px&255;
+        px=r|(px&0xff00)|(b<<16)|(b<<24);
+    }
+    if(f.swizzle!=0x688u)for(auto& px:tex.rgba){
+        uint32_t value=0;
+        for(unsigned i=0;i<4;++i){
+            unsigned c=(f.swizzle>>(3*i))&7;
+            if(c>5)throw std::invalid_argument("texture swizzle");
+            value|=(c<4?((px>>(8*c))&255):c==5?255u:0u)<<(i*8);
+        }
+        px=value;
+    }
+    return tex;
+}
+}

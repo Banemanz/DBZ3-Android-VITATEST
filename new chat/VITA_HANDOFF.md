@@ -511,3 +511,100 @@ commands, exact toolchain/SDK pins, limitations and milestones.
   unresolved function names is exactly 126 (includes both new Vd
   handlers). M9 PR-triggered CI completed successfully. Native output
   has not been executed in Vita3K or on hardware. No game-linked VPK.
+
+## M11 — GPU command, fetch and native shader specialization
+
+- Extended independent PM4 transport: typed SET_CONSTANT (ALU 2048
+  words, fetch 192, bool 8, loop 32, register 2048), absolute
+  SET_CONSTANT2/SET_SHADER_CONSTANTS, physical LOAD_ALU_CONSTANT;
+  validates entire bank/range before writes. IM_LOAD and
+  IM_LOAD_IMMEDIATE capture complete BE instruction memory into
+  immutable VS/PS snapshots, 4096 dword cap, start=0, divisible by 3.
+  Identical current upload retains identity. No promise of full
+  microcode validity until shader translation.
+- DRAW_INDX (zero viz query token) and DRAW_INDX_2 dispatch through
+  explicit DrawSink, accepted only after backend validates/enqueues.
+  DMA U16/U32 and auto-index sources, four GPU endian permutations,
+  24-bit index offset/wrap/clamp. Validates mapped rounded dword extent.
+  No tessellation, immediate indices or predicated/query draws. Draw
+  initiator/DMA shadow registers update after accepted draw. COND_WRITE
+  implements actual register/memory compare and conditional write.
+  WAIT_FOR_IDLE and VS_DONE_TS/PS_DONE_TS writeback block with unchanged
+  cursor until sink reports real completion; no fabricated counter,
+  unsupported event kinds/IRQ remain pending. External caller must
+  arrange partial flush/retirement when a fence occurs mid-frame.
+- `xenos_fetch` uses explicit shifts instead of host bitfields:
+  vertex fetch slot 0..95 physical address, size, endian; supported
+  float1/2/3/4 and UNORM8x4, bounds-checked stride+signed offset,
+  swizzles including 0/1. `xenos_tiled_offset` handles 2D block
+  micro/macrotiles, bank and pipe bits, 2/4/8/16 bytes per block.
+  `TextureFetch` handles base-level nonstacked 2D; 256-byte linear
+  row alignment, padded tiled block extents, up to 1024x1024, four
+  byte-lane swaps, RGBA8/R5G6B5 (low red; W replicates B), BC1/2/3,
+  constant/component descriptor swizzles, point/bilinear clamp/repeat.
+  No packed mips, cube/3D, array, gamma/signed or anisotropy. Texture
+  cache compares exact guest source bytes to avoid stale reuse even
+  when guest writes directly to physical memory.
+- `xenos_shader` implements a narrow straight-line specialization
+  of real Xenos encoding: two packed 48-bit CF instructions/3 words,
+  NOP/ALLOC(no memexport)/MARK_VS_FETCH_DONE/EXEC/EXEC_END; validates
+  instruction addresses, counts and fetch/ALU selection, caps 128 ops.
+  Full VFETCH of r0.x index, no relative/predicated/mini, xyz1 position
+  from float3, float2 UV or byte UNORM4 varying. MAX with identical
+  operands and explicit exports or DP4 temp/constant for all four
+  position components. Pixel shader exactly one varying MAX export or
+  single 2D normalized TFETCH plus MAX to color0. Rejects unsupported
+  ALU, source mods, scalar coissue, control flow, texture state.
+  Matrix uniforms are reconstructed from true float constants; native
+  GXM performs transforms/sampling. This is a constrained native
+  specialization, not programmable shader translation in general.
+- `XenosDrawBridge` maps streams once per draw, decodes only referenced
+  vertices, rebases into bounded U16 frame, triangle list/strip/fan,
+  full-screen single external target and verified raster subset. Frame
+  caps from M10. Decoded textures retain immutable identity; 16-entry
+  LRU, 12 MiB source+decoded padded total cache, additional 8 MiB frame
+  snapshots held until retired; native GXM cache is separate.
+  Shader plan caches current VS/PS pair; multi-pair/disk cache remains
+  future work. Geometric capacity growth in both resource front ends
+  avoids quadratic allocation behavior. Explicit external begin/finish/
+  retire and synchronous GXM submission. No EDRAM target mapping or
+  general guest display lifecycle yet. Fixture attached only to
+  independent Triangle test, not a title execution context.
+- Original `Pm4Fixture` builds both actual shader upload paths, typed
+  fetch/float constants, tiled asymmetric RGBA8 and two independent
+  vertex streams. Native Triangle submits DMA U16 and auto-index strips;
+  animates matrix constants, both use same shader/texture identity.
+  Host output `host-import-screen.ppm.pm4-reference.ppm` at 960x544.
+  Reference is a CPU semantic image and not a physical Vita capture.
+- References: ReXGlue v0.10.0 `command_processor.cpp`,
+  `include/rex/graphics/{xenos.h,registers.h,register_table.inc,format/ucode.h}`;
+  Xenia docs/gpu.md and texture_address.h (public 2D tiled offset
+  semantics); VitaSDK, MIT libvita2d, Vita3K; Daytona arcade recomp
+  Vita README (per-core profiling and shader/layout caching ideas).
+  Independent implementation, no title-derived code/shader or media.
+
+### M11 verification
+
+- Real SDK Linux: 209/209 runtime, 169/169 loader/render/storage, 7/7
+  overlay checks. ASan/UBSan synthetic: 204/204 runtime, 169/169
+  loader/render/storage, 7/7 overlay (leak detection disabled locally).
+  Tests cover DMA endian exchange, typed bank bounds, source snapshot
+  lifetime, conditional writes, blocked/retired shader events, known
+  tiled addresses and bijection, partial BC1 blocks, R5G6B5 swizzle,
+  real command-driven geometry and texture identity through ring wraps.
+- Linux optimized benchmark: 500 warm independent fixture frames
+  (1000 translated draw packets plus 500 native clears) prepared in
+  1,132 microseconds (~2.3 us/frame), excluding rasterization, actual
+  GPU submission, display/vblank, guest CPU and game workload. This
+  validates caching/command overhead for a tiny workload only; not a
+  claim of Vita FPS. 60Hz requires 16.67ms frame budget on real target.
+- Next: general shader operations and pipeline cache, larger geometry
+  and state stress fixtures, EDRAM render targets/resolve, partial
+  scene flush on fences, IRQ/vblank/swap, XMA and exception handling.
+  No title AOT or title media linked, ISO requirement unchanged.
+- M11 owned-image metadata unchanged: 126/180 function imports,
+  9/12 variables present, 7,143,424-byte image, 7,430,144 backing,
+  read-only code pages. No title execution proof. Native VitaSDK
+  ELF32 ARM EABI5 hard-float link and VPK archive check passed;
+  defined wrapper intersection still 126. M10 PR CI passed.
+  Physical Vita/Vita3K execution not verified; no interim VPK provided.

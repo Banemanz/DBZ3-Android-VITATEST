@@ -4,7 +4,7 @@ This target is independent of the Android build. It is an early native media ins
 recompilation on a 32-bit ARMv7 host, not a playable game. The VPK
 contains no game binary, generated game code, game-derived shaders or assets.
 
-## Status (M1–M10)
+## Status (M1–M11)
 
 - Sparse 32-bit guest address space with a 4 KiB-page two-level table; handles
   endian scalar loads/stores, unaligned accesses, non-contiguous page crossings
@@ -188,6 +188,38 @@ contains no game binary, generated game code, game-derived shaders or assets.
   Xenos front end. No fake register reset values or title-specific shader
   code included.
 
+- M11 extends the ring with typed/direct/memory-backed register constant
+  writes, immutable instruction-memory uploads (IM_LOAD/IM_LOAD_IMMEDIATE),
+  conditional writes, WAIT_FOR_IDLE, VS/PS completion memory events,
+  and DRAW_INDX/DRAW_INDX_2 for DMA U16/U32 and auto-index sources.
+  Draws require an explicit backend sink that really accepts them.
+  Completion waits only acknowledge after the caller retires submitted draws;
+  unsupported packets remain at the ring cursor. No immediate-index packet
+  or query/predication support.
+- Xenos vertex fetch descriptors (96 slots) and texture fetch descriptors
+  (32 slots) decode independently of host C++ bitfield layout. The 2D
+  base-level path handles GPU byte-lane endian modes, tiled bank/pipe
+  addressing, linear 256-byte row pitch, RGBA8, R5G6B5, BC1/2/3,
+  descriptor swizzles and point/bilinear clamp/repeat. No mips, 3D/cube,
+  texture arrays, anisotropy, signed or gamma surfaces.
+- A narrowly verified straight-line shader specialization decodes packed
+  48-bit EXEC/EXEC_END control flow, full VFETCH and unpredicated MAX
+  moves, DP4 position exports reading four float constants, and a single
+  base-level 2D TFETCH or UNORM8 color interpolator pixel export.
+  It lowers supported programs into existing native matrix/color/texture
+  GXM shaders, not universal replacement shaders. No dynamic control flow,
+  scalar ALU, complex lighting, memexport, or general shader compiler.
+- `XenosDrawBridge` records actual PM4-generated frames into GXM's
+  validated packet format, with single externally bound full-screen
+  target, exact subset of viewport, depth, blend and cull state,
+  source vertex-range checking and U16 rebasing. Shader plan identity
+  and decoded texture cache survive frames (12 MiB total source+decoded
+  cache, 16 entries; exact source bytes compared to prevent stale data).
+  Source streams are mapped once per draw, and allocation growth is
+  geometric. The Triangle test now submits real synthetic PM4 packets,
+  not direct native draw construction. Native render target selection,
+  EDRAM, interrupts and guest swap are still outstanding.
+
 ## Build and test
 
 Linux with GCC and Python 3:
@@ -254,15 +286,17 @@ No game GPU program or asset is packaged.
 
 ### Native GXM test
 
-Press Triangle from the setup screen to enter the native GXM path. The
-procedural fixture exercises the independent resource API with two animated
-textured planes, guest-endian vertices and U32 indices, multiple immutable
-textures and depth/blend states at 960×544. Circle returns to the setup
-screen. No original disc is required for this *standalone graphics test*;
-the original media import gate still applies to actual title data. The
-Linux reference image is written by the host suite to
-`out/vita/host-import-screen.ppm.graphics-device.ppm`. It verifies scene packet
-semantics, not the actual Vita GPU output (which needs Vita3K/device testing).
+Press Triangle from the setup screen to enter the native GXM path. M11
+submits original synthetic PM4 packets for two animated 960×544 textured
+planes: physical shader upload, immediate shader upload, fetch descriptors,
+constant banks, DMA indices and auto indices. Shader DP4 exports determine
+the native transform, and a tiled texture is untiled on upload. Circle
+returns to setup. No original disc is required for this standalone test;
+the media import gate still applies to actual title data. Linux output:
+`out/vita/host-import-screen.ppm.pm4-reference.ppm`. The earlier
+resource-fixture reference remains `host-import-screen.ppm.graphics-device.ppm`.
+These are host semantic references, not Vita3K captures.
+A frame is retired only after the synchronous native display path returns.
 M6 replaces the initial CPU-only bitmap presentation with an actual GXM
 textured setup-screen draw and normal display queue callback. The status
 surface uses a 1024-pixel pitch with a 960×544 visible image; queue completion
@@ -359,7 +393,7 @@ also identifies 12 guest variable imports requiring memory patching.
   scheduling, timer/DPC delivery and PCM transport. No preemptive busy-loop
   scheduling, kernel APC rundown, exception unwind, arbitrary new XEX
   modules, STFS/content archive mapping, XMA decode or Xbox graphics API
-  translation beyond the M10 command transport and independent resource
+  translation beyond the M11 partial command/fetch/shader bridge and independent resource
   backend. M8 resolves explicitly prelinked modules and callable
   exports, not external executable files.
   File metadata timestamps are unspecified; unopened/unauthorized paths
@@ -393,9 +427,14 @@ also identifies 12 guest variable imports requiring memory patching.
   to bound retained snapshots. Display queue/scene finish are deliberately
   synchronous. Native clip/depth/cull parity with the reference renderer
   remains unverified on hardware/Vita3K. No title shader execution, XMA
-  decoding or fake success stubs. PM4 register/fence handling is not draw
-  lowering or full emulation; unsupported packets do not advance the ring.
-  No complete render-target/EDRAM resolves, GPU interrupts or swap.
+  decoding or fake success stubs. M11 lowers a deliberately restricted
+  set of decoded shaders and draw states; unsupported packets do not
+  advance the ring. The bridge is connected to the independent PM4
+  fixture only, not a title execution context. The caller opens a frame,
+  binds an external full-screen target and synchronously retires it.
+  An in-frame WAIT_FOR_IDLE requires a future partial-scene flush
+  mechanism before guest-driven presentation. No render-target/EDRAM
+  resolves, GPU IRQ, or guest swap.
 
 ### Graphics implementation references
 
@@ -411,8 +450,17 @@ also identifies 12 guest variable imports requiring memory patching.
   native GXM path.
 - Pinned ReXGlue v0.10.0, `src/graphics/command_processor.cpp` and
   `include/rex/graphics/xenos.h`: PM4 framing/register and fence semantics.
-  The M10 transport is independently implemented and tests synthetic
-  command streams; no game capture, shader or graphics assets are used.
+  See also `include/rex/graphics/format/ucode.h`, `registers.h` and
+  `register_table.inc` for CF/ALU/fetch and state fields.
+- [Xenia GPU architecture notes](https://github.com/xenia-project/xenia/blob/master/docs/gpu.md)
+  and [texture address model](https://github.com/xenia-project/xenia/blob/master/src/xenia/gpu/texture_address.h):
+  tiled block addressing and separation of render backend/EDRAM.
+- [Daytona arcade recomp Vita development notes](https://github.com/alphanu1/daytona-arcade-recomp/blob/main/platform/vita/README.md):
+  independent example of measured per-core performance, avoiding repeated
+  shader patching, and keeping native geometry work on GPU. Different
+  hardware/guest workload, not a performance prediction for this runtime.
+  These are protocol/architecture references; the M11 fixture is
+  original and contains no title capture, shaders, data or AOT.
 
 ## Next milestones
 
@@ -424,12 +472,12 @@ also identifies 12 guest variable imports requiring memory patching.
 2. Remaining imported APIs and three unresolved variable exports. No
    guessed pointers or bypasses: complete graphics/clock/cert monitor
    contracts only where their actual semantics are known.
-3. Extend the generic PM4 transport with validated vertex/index/texture
-   fetch interpretation, render-target/EDRAM lifetimes, shader lowering,
-   Xenos-specific texture layouts, GPU interrupts and swap. Connect the
-   independently tested M10 resource backend to the command decoder only
-   after defining the corresponding state/fetch contracts. No title shader
-   output is distributed.
+3. Expand the verified PM4 specialization into a real shader IR with
+   general vertex ALU/constant operations, additional fetch formats,
+   varying interpolation, and pixel operations. Establish explicit
+   render-target/EDRAM lifetimes, resolve/copy, partial-scene flush,
+   GPU IRQ and guest swap. Do not silently substitute a universal shader
+   or acknowledge asynchronous events before actual scene retirement.
 4. 960×544 / 60 Hz presentation target; simulation cadence independent
    of frame rate. Optimize after Vita3K/physical device validation.
    Validate audio, texture caching, effects with measured budgets.

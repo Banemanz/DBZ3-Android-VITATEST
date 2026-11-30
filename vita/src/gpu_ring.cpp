@@ -32,7 +32,7 @@ void GpuRing::initialize(uint32_t physical,uint32_t log2){
     auto init=[&](uint32_t i,uint32_t v){regs->value[i]=v;regs->valid[i]=true;};
     init(reg_base,physical);init(reg_control,log2);init(reg_read,0);init(reg_write,0);init(reg_readback,0);
     regs_=std::move(regs);address_=address;capacity_=bytes/4;read_=write_=writeback_=frequency_=since_writeback_=0;
-    indirect_.clear();
+    indirect_.clear();shaders_={};
 }
 void GpuRing::enable_writeback(uint32_t physical,uint32_t block){
     if(!active()||block<2||block>19)throw std::invalid_argument("GPU read pointer writeback");
@@ -74,6 +74,81 @@ uint32_t GpuRing::word(uint32_t i)const{
     if(i>=available())throw std::logic_error("GPU packet bounds");
     if(indirect_.empty())return memory_.load<uint32_t>(address_+((read_+i)%capacity_)*4);
     const auto& s=indirect_.back();return memory_.load<uint32_t>(s.address+(s.cursor+i)*4);
+}
+const uint8_t* GpuRing::physical_read(uint32_t p,uint32_t bytes)const{
+    return static_cast<const uint8_t*>(memory_.raw_read(mapped(p,bytes,false),bytes,4));
+}
+bool GpuRing::register_range(uint32_t offset,uint32_t count,bool typed,uint32_t& first)const{
+    if(!count)return false;
+    if(typed){
+        constexpr uint32_t bases[]={0x4000,0x4800,0x4900,0x4908,0x2000};
+        constexpr uint32_t sizes[]={2048,192,8,32,2048};
+        uint32_t type=(offset>>16)&255,index=offset&0x7ff;
+        if(type>=5||(offset&0xff00f800u)||index>=sizes[type]||count>sizes[type]-index)return false;
+        first=bases[type]+index;
+    }else{
+        if(offset>0x7fff||count>register_count-offset)return false;
+        first=offset;
+    }
+    for(uint32_t i=0;i<count;++i)if(!valid_shadow(first+i))return false;
+    return true;
+}
+bool GpuRing::safe_write(uint32_t dst,uint32_t bytes)const{
+    auto overlaps=[&](uint32_t a,uint32_t n){return uint64_t(dst)<uint64_t(a)+n&&uint64_t(a)<uint64_t(dst)+bytes;};
+    if(overlaps(address_,capacity_*4)||(writeback_&&overlaps(0xa0000000+writeback_,4)))return false;
+    for(auto& s:indirect_)if(overlaps(s.address,s.words*4))return false;
+    return true;
+}
+std::vector<uint32_t> GpuRing::indices(const DrawPacket& d)const{
+    if(!d.count||d.count>65535||(d.index_bytes!=2&&d.index_bytes!=4)||d.endian>3)
+        throw std::invalid_argument("GPU index descriptor");
+    std::vector<uint32_t> out(d.count);
+    if(d.source==2){for(uint32_t i=0;i<d.count;++i)out[i]=i;}
+    else if(d.source==0){
+        uint32_t size=(d.count*d.index_bytes+3)&~3u;
+        if(d.dma_words<d.count||uint64_t(d.dma_words)*d.index_bytes>0x20000000||d.address&3)
+            throw std::invalid_argument("GPU index DMA range");
+        // Round to a whole dword even for odd U16 index counts; byte
+        // exchange can read the adjacent halfword of the final dword.
+        auto p=physical_read(d.address,size);
+        constexpr uint32_t xor_mask[]={0,1,3,2};
+        for(uint32_t i=0;i<d.count;++i){
+            uint32_t v=0;
+            for(uint32_t j=0;j<d.index_bytes;++j)v|=uint32_t(p[(i*d.index_bytes+j)^xor_mask[d.endian]])<<(8*j);
+            out[i]=v&0xffffff;
+        }
+    }else throw std::invalid_argument("GPU unsupported index source");
+    // Xenos index offset wraps at 24 bits, then clamps to hardware bounds.
+    uint32_t offset=0,lo=0,hi=0xffffff;
+    (void)read_register(0x2102,offset);(void)read_register(0x2101,lo);(void)read_register(0x2100,hi);
+    lo&=0xffffff;hi&=0xffffff;
+    if(lo>hi)throw std::invalid_argument("GPU invalid index clamp");
+    for(auto& v:out)v=std::clamp((v+offset)&0xffffff,lo,hi);
+    return out;
+}
+bool GpuRing::accept_draw(uint32_t op,uint32_t count){
+    uint32_t at=1;
+    if(op==0x22){if(count<2||word(at++))return false;}
+    if(at>count)return false;
+    DrawPacket d{};d.initiator=word(at++);
+    d.primitive=d.initiator&63;d.source=(d.initiator>>6)&3;
+    d.index_bytes=(d.initiator&(1u<<11))?4:2;d.count=d.initiator>>16;
+    if(!d.count||d.initiator&0xf700u||(d.source!=0&&d.source!=2))return false;
+    if(d.source==0){
+        if(count-at+1!=2)return false;
+        d.address=word(at++);uint32_t dma=word(at++);
+        if(dma&0x3f000000u)return false;
+        d.dma_words=dma&0xffffff;d.endian=dma>>30;
+        if(d.dma_words<d.count||d.address&3)return false;
+        (void)physical_read(d.address,(d.count*d.index_bytes+3)&~3u);
+    }
+    if(at!=count+1||!sink_||!shaders_[0]||!shaders_[1]||!sink_->draw(*this,d))return false;
+    store_register(0x21fc,d.initiator);
+    if(d.source==0){
+        store_register(0x21fa,d.address);
+        store_register(0x21fb,d.dma_words|(d.endian<<30));
+    }
+    return true;
 }
 void GpuRing::advance(uint32_t n){
     if(indirect_.empty()){
@@ -135,6 +210,58 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
                 if(overlaps(address,n*4,address_,capacity_*4)||(writeback_&&overlaps(address,n*4,0xa0000000+writeback_,4)))return unsupported();
                 for(auto& s:indirect_)if(overlaps(address,n*4,s.address,s.words*4))return unsupported();
                 indirect_.push_back({address,n,0});consumed+=total;continue;
+            }else if(op==0x2d||op==0x55||op==0x56||op==0x2f){
+                uint32_t first=0,n=count-1;
+                if(op==0x2f){
+                    if(count!=3)return unsupported();
+                    n=word(3)&0xfff;
+                    if(!register_range(word(2),n,true,first))return unsupported();
+                    auto p=mapped(word(1)&0x3fffffffu,n*4,false);
+                    for(uint32_t i=0;i<n;++i)store_register(first+i,memory_.load<uint32_t>(p+i*4));
+                }else{
+                    if(!register_range(word(1),n,op==0x2d,first))return unsupported();
+                    for(uint32_t i=0;i<n;++i)store_register(first+i,word(i+2));
+                }
+            }else if(op==0x27||op==0x2b){
+                if(count<2)return unsupported();
+                uint32_t type=op==0x27?word(1)&3:word(1);
+                uint32_t size=word(2);
+                if(type>1||!size||size>4096||size%3)return unsupported();
+                if((op==0x27&&count!=2)||(op==0x2b&&count!=size+2))return unsupported();
+                auto code=std::make_shared<std::vector<uint32_t>>(size);
+                if(op==0x27){
+                    auto p=mapped(word(1)&~3u,size*4,false);
+                    for(uint32_t i=0;i<size;++i)(*code)[i]=memory_.load<uint32_t>(p+4*i);
+                }else for(uint32_t i=0;i<size;++i)(*code)[i]=word(3+i);
+                if(!shaders_[type]||*shaders_[type]!=*code)shaders_[type]=std::move(code);
+            }else if(op==0x22||op==0x36){
+                if(!accept_draw(op,count))return unsupported();
+            }else if(op==0x58){ // shader-complete memory event; no fake GPU counter
+                if(count!=3||(word(1)!=2&&word(1)!=3)||!sink_)return unsupported();
+                uint32_t p=word(2),dst=mapped(p&~3u,4,true);
+                if(!safe_write(dst,4))return unsupported();
+                if(!sink_->complete()){writeback(false);return {State::blocked,consumed,header};}
+                memory_.store<uint32_t>(dst,bswap(gpu_swap(word(3),p&3)));
+                store_register(0x21f9,word(1));
+            }else if(op==0x26){ // WAIT_FOR_IDLE
+                if(count!=1||word(1)||!sink_)return unsupported();
+                if(!sink_->complete()){writeback(false);return {State::blocked,consumed,header};}
+            }else if(op==0x45){ // conditional write
+                if(count!=6)return unsupported();
+                uint32_t info=word(1),p=word(2),ref=word(3),mask=word(4),dst=word(5),v=0;
+                if(info&~0x117u)return unsupported();
+                if(info&16)v=gpu_swap(bswap(memory_.load<uint32_t>(mapped(p&~3u,4,false))),p&3);
+                else if(!read_register(p,v))return unsupported();
+                if(compare(info&7,v&mask,ref)){
+                    if(info&0x100u){
+                        auto a=mapped(dst&~3u,4,true);
+                        if(!safe_write(a,4))return unsupported();
+                        memory_.store<uint32_t>(a,bswap(gpu_swap(word(6),dst&3)));
+                    }else{
+                        if(!valid_shadow(dst))return unsupported();
+                        store_register(dst,word(6));
+                    }
+                }
             }else if(op==0x21){ // REG_RMW
                 if(count!=3)return unsupported();
                 uint32_t info=word(1),a=word(2),o=word(3),n=info&0x1fff,v=0;
@@ -160,9 +287,7 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
                 }
                 uint32_t dst=mapped(p&~3u,n*4,true);
                 // Do not let a packet overwrite its command stream or RPTR.
-                auto overlaps=[&](uint32_t a,uint32_t bytes){return uint64_t(dst)<uint64_t(a)+bytes&&uint64_t(a)<uint64_t(dst)+n*4;};
-                if(overlaps(address_,capacity_*4)||(writeback_&&overlaps(0xa0000000+writeback_,4)))return unsupported();
-                for(auto& s:indirect_)if(overlaps(s.address,s.words*4))return unsupported();
+                if(!safe_write(dst,n*4))return unsupported();
                 for(uint32_t i=0;i<n;++i){
                     uint32_t data=op==0x3e?v:word(i+2);
                     memory_.store<uint32_t>(dst+4*i,bswap(gpu_swap(data,p&3)));

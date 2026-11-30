@@ -8,11 +8,26 @@
 
 namespace vita_recomp {
 // Bounded transport for publicly documented PM4 packet framing and simple
-// register/fence operations. No draw, event, shader or swap emulation.
+// register/fence operations, shader uploads and validated draw dispatch.
 class GpuRing {
 public:
     enum class State {idle,incomplete,blocked,budget,unsupported};
     struct Progress {State state;uint32_t words,header;};
+    using Shader=std::shared_ptr<const std::vector<uint32_t>>;
+    struct DrawPacket {
+        uint32_t primitive=0,source=0,count=0,index_bytes=0,address=0,dma_words=0,endian=0,initiator=0;
+    };
+    // A successful callback must have actually accepted the draw. It may
+    // enqueue it; completion status must then remain false until retired.
+    struct DrawSink {
+        virtual ~DrawSink()=default;
+        virtual bool draw(const GpuRing&,const DrawPacket&)=0;
+        virtual bool complete()const noexcept=0;
+    };
+    void set_draw_sink(DrawSink* sink)noexcept{sink_=sink;}
+    Shader shader(unsigned stage)const{return stage<2?shaders_[stage]:Shader{};}
+    const uint8_t* physical_read(uint32_t address,uint32_t bytes)const;
+    std::vector<uint32_t> indices(const DrawPacket&)const;
     static constexpr uint32_t mmio_base=0x7fc80000,reg_base=0x1c0,reg_control=0x1c1,
         reg_readback=0x1c3,reg_read=0x1c4,reg_write=0x1c5;
     explicit GpuRing(GuestMemory& m,PhysicalArena& p):memory_(m),physical_(p){}
@@ -35,6 +50,8 @@ private:
     GuestMemory& memory_;PhysicalArena& physical_;
     std::unique_ptr<Registers> regs_;
     std::vector<Stream> indirect_;
+    std::array<Shader,2> shaders_{};
+    DrawSink* sink_=nullptr;
     uint32_t address_=0,capacity_=0,read_=0,write_=0,writeback_=0,frequency_=0,since_writeback_=0;
     bool installed_=false;
     uint32_t mapped(uint32_t p,uint32_t bytes,bool writable)const;
@@ -44,6 +61,9 @@ private:
     void store_register(uint32_t index,uint32_t value);
     void writeback(bool force);
     static bool valid_shadow(uint32_t i);
+    bool register_range(uint32_t offset,uint32_t count,bool typed,uint32_t& first)const;
+    bool safe_write(uint32_t address,uint32_t bytes)const;
+    bool accept_draw(uint32_t op,uint32_t count);
     static bool mm_read(void*,uint32_t,unsigned,uint64_t&);
     static bool mm_write(void*,uint32_t,unsigned,uint64_t);
 };

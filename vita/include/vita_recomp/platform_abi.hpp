@@ -14,6 +14,7 @@ public:
     static bool supports(uint16_t ordinal) noexcept;
     // Local profile only, never Xbox Live authentication. Signed out by default.
     void offline_profile(uint64_t id,const std::string& name);
+    uint64_t offline_id()const noexcept{return offline_id_;}
     void language(uint32_t id){if(id<1||id>12)throw std::invalid_argument("unsupported language");language_=id;}
     bool invoke(uint16_t ordinal,const KernelArgs&,KernelObjects::Result&);
     void video_mode(uint32_t guest);

@@ -110,6 +110,7 @@ int main() {
                 kernel.load_module(layout,"yae3_xenon.xex");
                 kernel.objects().mount_read_only("game:",destination,installed_media_paths(destination));
                 kernel.objects().mount_save("save:",std::string(root)+"/save");
+                kernel.content().mount(std::string(root)+"/content");
                 auto imports=read_xex_imports(layout,*memory);
                 unsigned supported=0,variables=0,bound=0;
                 for(const auto& i:imports) {

@@ -268,6 +268,69 @@ int main(int argc,char** argv){
         call(0xcf,{dir});call(0xcf,{scatter});
         call(0xcf,{h});call(0xcf,{d});call(0xcf,{m.load<uint32_t>(base+8)});
     }
+    // An independent persistent local save-package fixture (no title data).
+    {
+        GuestMemory m(512*1024);constexpr uint32_t base=0x83000000,rec=base+0x100,output=base+0x800;
+        constexpr uint32_t root=base+0x20,dispo=base+0x40,license=dispo+4,desc=base+0x50,
+            attrs=base+0x60,name=base+0x70,ios=base+0xd0,handle=base+0xe0;
+        m.commit(base,8192);KernelAbi k(m);XexLayout l{};l.stack_size=8192;l.tls_slots=64;k.bootstrap(l);
+        auto dir=tmp.dir/"content-packages";k.content().mount(dir.string());
+        k.platform().offline_profile(0x1122334455667788ull,"Fixture");
+        auto xam=[&](uint16_t id,KernelArgs a){KernelObjects::Result r;if(!k.invoke_xam(id,a,r))throw std::runtime_error("missing XAM import");return r.value;};
+        auto call=[&](uint16_t id,KernelArgs a){KernelAbi::Result r;if(!k.invoke(id,a,r))throw std::runtime_error("missing kernel import");return r.value;};
+        auto record=[&](const std::string& n){
+            std::array<uint8_t,KernelContent::record_size> raw{};m.write(rec,raw.data(),raw.size());
+            m.store<uint32_t>(rec,1);m.store<uint32_t>(rec+4,1);m.store<uint16_t>(rec+8,'L');
+            m.write(rec+0x108,n.data(),n.size());
+        };
+        auto path=[&](const std::string& n){
+            m.write(name,n.data(),n.size());m.store<uint16_t>(desc,uint16_t(n.size()));
+            m.store<uint16_t>(desc+2,uint16_t(n.size()));m.store<uint32_t>(desc+4,name);
+            m.store<uint32_t>(attrs,0);m.store<uint32_t>(attrs+4,desc);
+        };
+        auto create=[&](uint32_t flags){return xam(0x259,{0,root,rec,flags,dispo,license,0,0,0});};
+        m.write(root,"slot",5);record("Save_A");
+        check(xam(0x25e,{1,output})==0&&m.load<uint32_t>(output)==1&&m.load<uint32_t>(output+4)==1&&
+              m.load<uint64_t>(output+8)>0&&m.load<uint64_t>(output+16)<=m.load<uint64_t>(output+8),"content reports real local device capacity");
+        check(xam(0x265,{2,0})==1167,"unmounted device not connected");
+        check(create(1)==0&&m.load<uint32_t>(dispo)==1&&m.load<uint32_t>(license)==0,"create local package and mount");
+        path("slot:/progress.bin");
+        check(call(0xd2,{handle,0xc0000000,attrs,ios,0,0,0,3,0x40})==0,"create file within mounted package");
+        auto h=m.load<uint32_t>(handle);m.write(output,"progress",8);
+        check(call(0xff,{h,0,0,0,ios,output,8,0})==0&&m.load<uint32_t>(ios+4)==8&&call(0xdb,{h,ios})==0,"flush real package data");
+        check(xam(0x25a,{root,0})==170,"cannot unmount with open file");
+        call(0xcf,{h});
+        check(xam(0x25a,{root,0})==0&&call(0xdf,{handle,0x80000000,attrs,ios,0x40})!=0,"closing package removes guest mount");
+        check(create(1)==183&&create(2)==50,"reject duplicate create and destructive overwrite");
+        check(create(3)==0&&m.load<uint32_t>(dispo)==2,"reopen existing package");
+        check(call(0xdf,{handle,0x80000000,attrs,ios,0x40})==0&&
+              call(0xf0,{m.load<uint32_t>(handle),0,0,0,ios,output,8,0})==0&&m.read_string(output,8)=="progress","package data persists across close and reopen");
+        call(0xcf,{m.load<uint32_t>(handle)});xam(0x25a,{root,0});
+        check(xam(0x262,{0,rec,dispo,output,0})==0&&m.load<uint32_t>(dispo)==1&&m.load<uint64_t>(output)==0x1122334455667788ull,"creator identity from actual local package");
+        KernelContent restarted(m,k.objects(),k.platform());restarted.mount(dir.string());
+        check(restarted.invoke(0x262,{0,rec,dispo,output,0},0).status==0&&m.load<uint32_t>(dispo)==1,"new content catalog reloads existing header");
+        record("Save_B");check(create(4)==0&&xam(0x25a,{root,0})==0,"open-always creates new package");
+        check(xam(0x25c,{0,1,1,0,1,dispo,handle})==0&&m.load<uint32_t>(dispo)==KernelContent::record_size,"enumerator reports record capacity");
+        auto e=m.load<uint32_t>(handle);
+        check(xam(0x250,{e,0,output,20,license,0})==122&&m.load<uint32_t>(license)==0,"short enumeration buffer does not consume record");
+        check(xam(0x250,{e,0,output,KernelContent::record_size,license,0})==0&&m.load<uint32_t>(license)==1&&
+              m.read_string(output+0x108,6)=="save_a","enumeration returns first canonical record");
+        call(0xda,{e,handle+4,0});auto e2=m.load<uint32_t>(handle+4);
+        check(xam(0x250,{e2,0,output,KernelContent::record_size,license,0})==0&&m.read_string(output+0x108,6)=="save_b"&&
+              xam(0x250,{e,0,output,KernelContent::record_size,license,0})==18,"duplicated enumerator shares snapshot cursor");
+        call(0xcf,{e2});call(0xcf,{e});
+        k.platform().offline_profile(0x88,"Other");
+        check(xam(0x262,{0,rec,dispo,output,0})==3&&m.load<uint32_t>(dispo)==0,"profile isolation prevents opening another profile");
+        check(xam(0x25c,{0,1,1,0,1,dispo,handle})==0&&xam(0x250,{m.load<uint32_t>(handle),0,output,KernelContent::record_size,license,0})==18,"empty profile enumeration");
+        call(0xcf,{m.load<uint32_t>(handle)});
+        record("../bad");check(create(4)==87,"reject unsafe package filename");
+        record("Save_C");m.write(root,"../bad",7);check(create(4)==87,"reject unsafe mount name");
+        m.write(root,"slot",5);
+        KernelObjects::Result wide;
+        check(k.invoke_xam(0x259,{0,root,rec,4,dispo,license,0,0,0},wide,{},UINT64_MAX)&&wide.value==112,"reject 64-bit allocation hint exceeding available storage");
+        fs::create_symlink(dir/"1122334455667788-save_a.files",dir/"0000000000000088-save_c.files");
+        check(create(4)!=0,"reject preexisting symlink package folder");
+    }
     // Host reference consumes the same indexed packet as native GXM.
     {
         auto frame=render::test_scene();

@@ -119,6 +119,72 @@ void KernelObjects::mount_save(const std::string& prefix,const std::string& root
     if(!SaveFile::prepare_root(root))throw std::runtime_error("cannot prepare separate save folder");
     save_roots_[p]=root;
 }
+bool KernelObjects::mount_available(const std::string& prefix)const{
+    try{
+        auto p=normalize(prefix,false);
+        return !p.empty()&&p.back()==':'&&p.find('/')==std::string::npos&&!volumes_.count(p)&&!save_roots_.count(p);
+    }catch(const std::invalid_argument&){return false;}
+}
+bool KernelObjects::unmount_save(const std::string& prefix,const std::string& root){
+    auto p=normalize(prefix,false);auto it=save_roots_.find(p);
+    if(it==save_roots_.end()||it->second!=root)return false;
+    // A caller must close its files before removing the package namespace.
+    for(auto& h:handles_)if(h.second->save&&h.second->path.rfind(p+"/",0)==0)return false;
+    save_roots_.erase(it);return true;
+}
+uint32_t KernelObjects::create_enumerator(size_t width,uint32_t per_call,std::vector<uint8_t> records){
+    if(!width||width>4096||!per_call||per_call>64||records.size()%width||records.size()/width>256)return 0;
+    auto o=std::make_shared<Object>(Kind::enumerator);
+    o->records=std::move(records);o->record_size=width;o->per_call=per_call;
+    return handle(o);
+}
+uint32_t KernelObjects::enumerate(uint32_t h,uint32_t buffer,uint32_t capacity,uint32_t& count){
+    count=0;auto o=lookup(h);
+    if(!o||o->kind!=Kind::enumerator)return 6; // ERROR_INVALID_HANDLE
+    if(!buffer)return 87;
+    auto remaining=o->records.size()/o->record_size-o->record_cursor;
+    if(!remaining)return 18; // ERROR_NO_MORE_FILES
+    size_t n=std::min<size_t>(remaining,o->per_call);
+    size_t bytes=n*o->record_size;
+    if(bytes>capacity)return 122; // do not advance on short buffer
+    memory_.write(buffer,o->records.data()+o->record_cursor*o->record_size,bytes);
+    o->record_cursor+=n;count=uint32_t(n);return 0;
+}
+uint32_t KernelObjects::create_listener(uint64_t mask,uint32_t version){
+    if(version>10)return 0;
+    auto o=std::make_shared<Object>(Kind::listener);o->notify_mask=mask;o->notify_version=version;
+    return handle(o);
+}
+bool KernelObjects::notify_next(uint32_t h,uint32_t match,uint32_t id_out,uint32_t param_out){
+    if(param_out)memory_.raw_write(param_out,4,4);
+    if(!id_out){if(param_out)memory_.store<uint32_t>(param_out,0);return false;}
+    memory_.raw_write(id_out,4,4);
+    auto o=lookup(h);uint32_t id=0,param=0;bool got=false;
+    if(o&&o->kind==Kind::listener){
+        auto it=match?std::find_if(o->notifications.begin(),o->notifications.end(),
+            [&](auto n){return n.first==match;}):o->notifications.begin();
+        if(it!=o->notifications.end()){id=it->first;param=it->second;o->notifications.erase(it);got=true;}
+    }
+    memory_.store<uint32_t>(id_out,id);if(param_out)memory_.store<uint32_t>(param_out,param);
+    return got;
+}
+bool KernelObjects::post_notification(uint32_t id,uint32_t param){
+    if(!id)return false;
+    auto mask=uint64_t(1)<<((id>>25)&63);auto version=(id>>16)&511;
+    std::set<Object*> listeners;
+    for(auto& h:handles_){
+        auto& o=*h.second;
+        if(o.kind==Kind::listener&&(o.notify_mask&mask)&&version<=o.notify_version)listeners.insert(&o);
+    }
+    for(auto o:listeners)if(o->notifications.size()>=128)return false;
+    for(auto o:listeners)o->notifications.emplace_back(id,param);
+    return true;
+}
+std::function<void(bool)> KernelObjects::completion_event(uint32_t h){
+    if(!h)return [](bool){};
+    auto o=lookup(h);if(!o||o->kind!=Kind::event)return {};
+    return [this,o](bool value){signal(*o,value?1:0);};
+}
 uint32_t KernelObjects::handle(Ptr object){
     if(!object||handles_.size()>=4096||next_handle_>=0xfffffffc)return 0;
     auto h=next_handle_;next_handle_+=4;handles_.emplace(h,std::move(object));return h;
@@ -167,6 +233,7 @@ KernelObjects::Ptr KernelObjects::native(uint32_t p){
 }
 uint32_t KernelObjects::state(const Object& o)const{
     if(o.kind==Kind::file)return 1;
+    if(o.kind==Kind::listener)return !o.notifications.empty();
     return memory_.load<uint32_t>(o.guest+4);
 }
 void KernelObjects::signal(Object& o,uint32_t s){
@@ -201,7 +268,7 @@ uint32_t KernelObjects::wait(const std::vector<Ptr>& objects,bool any,uint32_t t
     const uint32_t waiter=scheduler_?scheduler_->current():0;
     std::set<const Object*> unique;std::set<uint32_t> addresses;
     for(auto& o:objects){
-        if(!o)return invalid_handle;
+        if(!o||o->kind==Kind::enumerator)return invalid_handle;
         if(!unique.insert(o.get()).second||(o->guest&&!addresses.insert(o->guest).second))return invalid;
     }
     auto consume=[&](Object& o){

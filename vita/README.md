@@ -4,7 +4,7 @@ This target is independent of the Android build. It is an early native media ins
 recompilation on a 32-bit ARMv7 host, not a playable game. The VPK
 contains no game binary, generated game code, game-derived shaders or assets.
 
-## Status (M1–M8)
+## Status (M1–M9)
 
 - Sparse 32-bit guest address space with a 4 KiB-page two-level table; handles
   endian scalar loads/stores, unaligned accesses, non-contiguous page crossings
@@ -146,6 +146,23 @@ contains no game binary, generated game code, game-derived shaders or assets.
   mappings, not an exact Windows/Xbox NLS table.
 - Synthetic host tests and cross-compiled, independently installable VPK.
   Interim builds are not game builds and have no game-derived AOT code.
+
+- M9 adds local saved-game package creation/open/close, creator lookup,
+  device capacity/state, and sorted bounded content enumeration; each
+  profile's canonical package header and data directory are stored in a
+  separate private content root. Package mounts reuse the safe flat-file
+  save layer. Existing packages cannot be destructively overwritten by
+  CREATE_ALWAYS or TRUNCATE_EXISTING. No STFS, DLC, marketplace licenses,
+  external user profiles, or direct host paths are exposed.
+- XAM overlapped calls publish pending status and deliver their result,
+  length, event and optional user APC on the cooperative scheduler.
+  Local filesystem operations themselves complete synchronously; no
+  native background thread may access guest mappings. The guest must
+  retain the overlapped record and output memory until completion.
+  Exited issuer callbacks are suppressed; event references survive handle
+  close. Notification listeners use a 64-bit category mask, version
+  filter, bounded FIFO and shared dispatcher handles. Only explicitly
+  posted events exist; no fabricated sign-in/UI/network notifications.
 
 ## Build and test
 
@@ -316,7 +333,7 @@ also identifies 12 guest variable imports requiring memory patching.
   GXM native drawing are implemented. M7 adds bounded function-entry
   scheduling, timer/DPC delivery and PCM transport. No preemptive busy-loop
   scheduling, kernel APC rundown, exception unwind, arbitrary new XEX
-  modules, content container mapping, XMA decode or Xbox graphics API
+  modules, STFS/content archive mapping, XMA decode or Xbox graphics API
   translation. M8 resolves explicitly prelinked modules and callable
   exports, not external executable files.
   File metadata timestamps are unspecified; unopened/unauthorized paths
@@ -351,8 +368,8 @@ also identifies 12 guest variable imports requiring memory patching.
 
 1. Expand kernel APC lifecycle, exception/unwind, dynamic image provider
    and dependency/initialization lifecycle, and content/save APIs.
-   Map content devices and directories to
-   private storage, never the original disc. Implement XMA context and codec
+   Extend the M9 local content package implementation as needed; original
+   disc stays read-only. Implement XMA context and codec
    services above the native audio transport; verify actual Vita3K output.
 2. Remaining imported APIs and three unresolved variable exports. No
    guessed pointers or bypasses: complete graphics/clock/cert monitor

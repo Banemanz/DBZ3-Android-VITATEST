@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <vector>
+#include <deque>
 
 namespace vita_recomp {
 using KernelArgs=std::array<uint32_t,9>;
@@ -30,10 +31,21 @@ public:
     void mount_read_only(const std::string& prefix,const std::string& root,
                          const std::vector<std::string>& relative_paths);
     void mount_save(const std::string& prefix,const std::string& root);
+    bool unmount_save(const std::string& prefix,const std::string& root);
+    bool mount_available(const std::string& prefix)const;
+    // Special XAM handles share NtClose/duplicate/wait lifetime rules.
+    uint32_t create_enumerator(size_t record_size,uint32_t per_call,std::vector<uint8_t> records);
+    uint32_t enumerate(uint32_t handle,uint32_t buffer,uint32_t capacity,uint32_t& count);
+    uint32_t create_listener(uint64_t mask,uint32_t max_version);
+    bool notify_next(uint32_t handle,uint32_t match,uint32_t id_out,uint32_t param_out);
+    bool post_notification(uint32_t id,uint32_t param);
+    // Retain the actual event object for a pending completion, even when
+    // the original handle is closed. Null handle is a valid no-op.
+    std::function<void(bool)> completion_event(uint32_t handle);
     struct Result {uint32_t value=0;bool writes_r3=true;};
     bool invoke(uint16_t ordinal,const KernelArgs& a,Result& r);
 private:
-    enum class Kind {event,semaphore,thread,file,timer};
+    enum class Kind {event,semaphore,thread,file,timer,enumerator,listener};
     struct Object {
         Kind kind;
         uint32_t guest=0,limit=0;
@@ -41,6 +53,11 @@ private:
         std::string path,pattern="*";
         size_t dir_cursor=0;
         bool directory=false;
+        size_t record_size=0,record_cursor=0;
+        uint32_t per_call=0,notify_version=0;
+        uint64_t notify_mask=0;
+        std::vector<uint8_t> records;
+        std::deque<std::pair<uint32_t,uint32_t>> notifications;
         std::unique_ptr<ReadOnlyDisc> file;
         std::unique_ptr<SaveFile> save;
         uint64_t file_size()const{return directory?0:save?save->size():file->size();}

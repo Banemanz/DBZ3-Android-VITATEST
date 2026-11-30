@@ -65,11 +65,12 @@ KernelAbi::Thread KernelAbi::bootstrap(const XexLayout& l,uint32_t stack_base,ui
         thread_layout_.tls_raw_address=l.tls_raw_address;thread_layout_.tls_raw_size=l.tls_raw_size;
         thread_layout_.tls_data_size=l.tls_data_size;
         objects_.set_bootstrap_thread(t.kthread);scheduler_.bootstrap(t.kthread);objects_.scheduler(scheduler_);
-        scheduler_.set_pump([this]{return deferred_.pump();});
+        scheduler_.set_pump([this]{return pump_services();});
         objects_.apc_provider([this](uint32_t p){return apc_pending(p);},
             [this](uint32_t routine){
                 auto i=apcs_.find(scheduler_.current());
-                return apc_call_&&lookup_&&lookup_(routine)&&(i==apcs_.end()||i->second.size()<64);
+                size_t pending=0;for(auto& q:overlaps_)if(q.second.thread==scheduler_.current()&&q.second.routine)++pending;
+                return apc_call_&&lookup_&&lookup_(routine)&&pending+(i==apcs_.end()?0:i->second.size())<64;
             },
             [this](uint32_t routine,uint32_t context,uint32_t arg1,uint32_t arg2){
                 return queue_apc(scheduler_.current(),{routine,context,arg1,arg2});
@@ -86,10 +87,13 @@ bool KernelAbi::apc_pending(uint32_t p)const{
     auto i=apcs_.find(p);
     return apc_call_&&i!=apcs_.end()&&!i->second.empty()&&memory_.load<uint32_t>(p+0xb0)==0;
 }
-bool KernelAbi::queue_apc(uint32_t p,Apc apc){
+bool KernelAbi::queue_apc(uint32_t p,Apc apc,bool reserved){
     if(!apc_call_||!lookup_||!lookup_(apc.routine)||
        (p!=thread_.kthread&&!workers_.count(p))||memory_.load<uint8_t>(p+0xbe))return false;
-    auto& queue=apcs_[p];if(queue.size()>=64)return false;
+    auto& queue=apcs_[p];
+    size_t pending=0;
+    for(auto& q:overlaps_)if(q.second.thread==p&&q.second.routine)++pending;
+    if(queue.size()+pending>=64&&(!reserved||queue.size()+pending>64))return false;
     queue.push_back(apc);memory_.store<uint8_t>(p+0x8a,1);return true;
 }
 KernelAbi::Apc KernelAbi::take_apc(){
@@ -119,6 +123,23 @@ void KernelAbi::finish_thread(uint32_t p,uint32_t code){
     memory_.store<uint32_t>(p+0x140,code);
     memory_.store<uint64_t>(p+0x138,filetime());
     apcs_.erase(p);memory_.store<uint8_t>(p+0x8a,0);
+    // Thread slots can be reused; never send an old completion to a new
+    // occupant of the same guest KTHREAD address. Drop the record if its
+    // storage is in this thread's soon-to-be-released stack/state.
+    for(auto it=overlaps_.begin();it!=overlaps_.end();){
+        auto& q=it->second;
+        auto in=[&](uint32_t lo,uint32_t size){
+            return size&&uint64_t(it->first)<uint64_t(lo)+size&&uint64_t(it->first)+28>lo;
+        };
+        if(in(t.stack.base,t.stack.size)||in(t.pcr,t.state_size)){
+            memory_.store<uint32_t>(it->first,q.result);
+            memory_.store<uint32_t>(it->first+4,q.length);
+            memory_.store<uint32_t>(it->first+24,q.result?0x80070000u|(q.result&0xffff):0);
+            q.event(true);it=overlaps_.erase(it);continue;
+        }
+        if(q.thread==p){q.thread=0;q.routine=0;}
+        ++it;
+    }
     memory_.store<uint8_t>(p+0xbe,1);
     memory_.store<uint32_t>(p+4,1);
     // Only the compiled host stack is live here. The guest's stack no longer
@@ -289,10 +310,80 @@ bool KernelAbi::supports(uint16_t id) noexcept {
         default:return false;
     }
 }
-bool KernelAbi::invoke_xam(uint16_t id,const KernelArgs& a,KernelObjects::Result& r){
+GuestScheduler::Deadline KernelAbi::pump_services(){
+    auto earliest=deferred_.pump();
+    auto now=GuestScheduler::Clock::now();
+    for(auto i=overlaps_.begin();i!=overlaps_.end();){
+        auto p=i->first;auto& q=i->second;
+        if(q.at>now){
+            if(!earliest||q.at<*earliest)earliest=q.at;
+            ++i;continue;
+        }
+        memory_.raw_write(p,28,4);
+        memory_.store<uint32_t>(p,q.result);
+        memory_.store<uint32_t>(p+4,q.length);
+        memory_.store<uint32_t>(p+24,q.result?0x80070000u|(q.result&0xffff):0);
+        // If the issuer exited, the event still completes; the APC is
+        // cancelled. A live thread with a full APC queue is an explicit
+        // failure, not silent loss of its callback.
+        if(q.routine&&!queue_apc(q.thread,{q.routine,q.result,q.length,p},true)){
+            bool alive=q.thread==thread_.kthread||(workers_.count(q.thread)&&!scheduler_.finished(q.thread));
+            if(alive)throw std::runtime_error("overlapped completion APC queue failed");
+        }
+        q.event(true);
+        i=overlaps_.erase(i);
+    }
+    return earliest;
+}
+uint32_t KernelAbi::prepare_overlap(uint32_t p){
+    if(!p)return 0;
+    if(!thread_.pcr||overlaps_.count(p))return 87;
+    if(overlaps_.size()>=64)return 8;
+    memory_.raw_write(p,28,4);
+    auto event=objects_.completion_event(memory_.load<uint32_t>(p+12));
+    if(!event)return 6;
+    const auto routine=memory_.load<uint32_t>(p+16);
+    auto thread_id=scheduler_.current();
+    if(routine&&(!apc_call_||!lookup_||!lookup_(routine)))return 87;
+    // Reserve room before operating on persistent storage.
+    if(routine){
+        size_t callbacks=0;
+        if(auto i=apcs_.find(thread_id);i!=apcs_.end())callbacks=i->second.size();
+        for(auto& q:overlaps_)if(q.second.thread==thread_id&&q.second.routine)++callbacks;
+        if(callbacks>=64)return 8;
+    }
+    overlaps_.emplace(p,PendingOverlap{thread_id,routine,std::move(event),
+                       GuestScheduler::Clock::time_point::max(),0,0});
+    return 0;
+}
+void KernelAbi::publish_overlap(uint32_t p,KernelContent::Outcome result){
+    auto& q=overlaps_.at(p);
+    q.result=result.status;q.length=result.length;
+    q.event(false);
+    memory_.store<uint32_t>(p,997);memory_.store<uint32_t>(p+4,0);
+    memory_.store<uint32_t>(p+8,0xfffffffe); // issuer is captured by guest thread address internally
+    memory_.store<uint32_t>(p+24,0);
+    q.at=*GuestScheduler::after_ticks(10000); // defer at least a scheduler turn
+}
+bool KernelAbi::invoke_xam(uint16_t id,const KernelArgs& a,KernelObjects::Result& r,
+                           std::optional<uint64_t> wide_r3,std::optional<uint64_t> wide_r10){
     if(!PlatformAbi::supports(id))return false;
     r={};
+    if(KernelContent::supports(id)){
+        auto p=KernelContent::overlapped(id,a);
+        if(p){
+            if(auto error=prepare_overlap(p)){r.value=error;return true;}
+        }
+        try{
+            auto result=content_.invoke(id,a,wide_r10.value_or(a[7]));
+            if(p){publish_overlap(p,result);r.value=997;}
+            else r.value=result.status;
+        }catch(...){if(p)overlaps_.erase(p);throw;}
+        return true;
+    }
     switch(id){
+        case 0x28a:r.value=objects_.create_listener(wide_r3.value_or(a[0]),a[1]);break;
+        case 0x28b:r.value=objects_.notify_next(a[0],a[1],a[2],a[3]);break;
         case 0x1ea:{
             if(a[0]||!a[1]||!a[2]){r.value=87;break;}
             memory_.raw_write(a[2],4,4);

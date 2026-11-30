@@ -93,6 +93,23 @@ static void audio_worker_fixture(PPCContext& ctx,uint8_t* base){
     if(!k.invoke(0x1f5,{REX_LOAD_U32(p),REX_LOAD_U32(p+4)},r)||r.value)
         throw std::runtime_error("audio fixture submission");
 }
+static void overlap_issuer_fixture(PPCContext& ctx,uint8_t* base){
+    auto p=uint32_t(ctx.r3.u64);
+    auto& k=*Exec::from(base).kernel;
+    KernelObjects::Result r;
+    if(!k.invoke_xam(0x265,{2,p},r)||r.value!=997)throw std::runtime_error("overlap issuer fixture");
+    // Second request uses storage on this worker's guest stack.
+    auto stack=uint32_t(ctx.r1.u64)-128;
+    REX_STORE_U32(stack+12,REX_LOAD_U32(p+44));
+    REX_STORE_U32(stack+16,0x82004000);
+    if(!k.invoke_xam(0x265,{2,stack},r)||r.value!=997)throw std::runtime_error("stack overlap fixture");
+}
+static void overlap_apc_fixture(PPCContext& ctx,uint8_t* base){
+    auto p=uint32_t(ctx.r5.u64);
+    REX_STORE_U32(p+32,uint32_t(ctx.r3.u64));
+    REX_STORE_U32(p+36,uint32_t(ctx.r4.u64));
+    REX_STORE_U32(p+40,p);
+}
 static void scheduler_apc(PPCContext& ctx,uint8_t* base){
     auto p=uint32_t(ctx.r3.u64);
     REX_STORE_U32(p+48,uint32_t(ctx.r4.u64));REX_STORE_U32(p+52,uint32_t(ctx.r5.u64));
@@ -264,8 +281,8 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
             auto start=GuestScheduler::Clock::now();mem.store<uint64_t>(scratch+40,uint64_t(-20000ll));
             t.expect("cooperative delay respects deadline",call(0x5a,{0,0,scratch+40})==0&&GuestScheduler::Clock::now()-start>=std::chrono::milliseconds(2));
             // A pure compiled-code loop with function entries, no waiting import.
-            const Exec::Mapping newer[]={{0x82001000,quantum_worker},{0x82002000,dpc_worker_fixture},{0x82003000,audio_worker_fixture}};
-            t.expect("replace independent callback mappings",sched->install(newer,3));
+            const Exec::Mapping newer[]={{0x82001000,quantum_worker},{0x82002000,dpc_worker_fixture},{0x82003000,audio_worker_fixture},{0x82004000,overlap_apc_fixture},{0x82005000,overlap_issuer_fixture}};
+            t.expect("replace independent callback mappings",sched->install(newer,5));
             call(0xd,{scratch,0,0,0,0x82001000,scratch+100,0});
             auto quantum_handle=mem.load<uint32_t>(scratch);
             {
@@ -340,6 +357,59 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
             t.expect("audio mixer outputs actual submitted PCM",output==decoded&&k.audio().queued(audio_handle)==AudioTransport::queue_limit-1);
             t.expect("audio unregister rejects stale handle",call(0x1f4,{audio_handle})==0&&call(0x1f5,{audio_handle,samples})==0x80070057);
             t.expect("audio queue cleared on unregister",k.audio().mix()==AudioTransport::Frame{});
+            auto xam=[&](uint16_t id,KernelArgs a){
+                KernelObjects::Result r;if(!k.invoke_xam(id,a,r))throw std::runtime_error("XAM fixture import");return r.value;
+            };
+            const uint32_t ov=scratch+512, ep=scratch+600;
+            call(0xd1,{ep,0,0,1});
+            auto ev=mem.load<uint32_t>(ep);
+            call(0xda,{ev,ep+4,0});auto dupe=mem.load<uint32_t>(ep+4);
+            mem.store<uint32_t>(ov+12,ev);mem.store<uint32_t>(ov+16,0x82004000);
+            t.expect("overlapped device failure returns pending before completion",
+                xam(0x265,{2,ov})==997&&mem.load<uint32_t>(ov)==997&&mem.load<uint32_t>(ov+32)==0);
+            t.expect("duplicate in-flight overlapped request rejected",xam(0x265,{2,ov})==87);
+            call(0xcf,{ev});
+            waiting.r3.u64=dupe;waiting.r4.u64=0;waiting.r5.u64=1;waiting.r6.u64=0;
+            t.expect("deferred completion APC on issuing guest thread",
+                k.dispatch(0xfd,waiting)&&waiting.r3.u64==0xc0&&mem.load<uint32_t>(ov+32)==1167&&
+                mem.load<uint32_t>(ov+36)==0&&mem.load<uint32_t>(ov+40)==ov);
+            t.expect("closed original event retained through completion",
+                call(0xfd,{dupe,0,0,0})==0&&mem.load<uint32_t>(ov)==1167&&
+                mem.load<uint32_t>(ov+24)==0x8007048f);
+            call(0xcf,{dupe});
+            t.expect("closed completion event rejects request before work",xam(0x265,{2,ov})==6);
+            call(0xd1,{ep,0,0,0});ev=mem.load<uint32_t>(ep);
+            call(0xd1,{ep+4,0,0,0});auto stack_ev=mem.load<uint32_t>(ep+4);
+            mem.store<uint32_t>(ov+12,ev);mem.store<uint32_t>(ov+32,0);mem.store<uint32_t>(ov+44,stack_ev);
+            call(0xd,{ep+8,0,0,0,0x82005000,ov,0});auto issuer=mem.load<uint32_t>(ep+8);
+            t.expect("overlap issuer exits with request in global and stack storage",
+                call(0xfd,{issuer,0,0,0})==0&&call(0xfd,{stack_ev,0,0,0})==0);
+            auto issuer_address=k.objects().thread_address(issuer);call(0xcf,{issuer});
+            call(0xd,{ep+8,0,0,0,0x82001000,scratch+100,0});
+            auto reused=mem.load<uint32_t>(ep+8);
+            t.expect("retired issuer callback cannot migrate to reused slot",
+                k.objects().thread_address(reused)==issuer_address&&call(0xfd,{ev,0,0,0})==0&&
+                mem.load<uint32_t>(ov)==1167&&mem.load<uint32_t>(ov+32)==0&&call(0xfd,{reused,0,0,0})==0);
+            call(0xcf,{reused});call(0xcf,{ev});call(0xcf,{stack_ev});
+
+            PPCContext nc{};k.bind(nc);nc.r3.u64=uint64_t(1)<<40;nc.r4.u64=2;
+            t.expect("64-bit notification mask dispatch",k.dispatch_xam(0x28a,nc)&&nc.r3.u64!=0);
+            auto listener=uint32_t(nc.r3.u64);
+            call(0xda,{listener,ep+4,0});auto ldup=mem.load<uint32_t>(ep+4);
+            constexpr uint32_t n1=(40u<<25)|(2u<<16)|1,n2=n1+1;
+            t.expect("notification filtering and enqueue",
+                k.post_notification(1,22)&&k.post_notification((40u<<25)|(3u<<16)|1,33)&&
+                k.post_notification(n1,111)&&k.post_notification(n2,222)&&call(0xfd,{listener,0,0,0})==0);
+            t.expect("matching notification consumed through duplicate",
+                xam(0x28b,{ldup,n2,ep+8,ep+12})==1&&mem.load<uint32_t>(ep+8)==n2&&mem.load<uint32_t>(ep+12)==222);
+            t.expect("FIFO notification preserves remaining record",
+                xam(0x28b,{listener,0,ep+8,ep+12})==1&&mem.load<uint32_t>(ep+8)==n1&&mem.load<uint32_t>(ep+12)==111);
+            mem.store<uint64_t>(ep+16,0);
+            t.expect("drained notification listener no longer signals",
+                xam(0x28b,{ldup,0,ep+8,ep+12})==0&&mem.load<uint32_t>(ep+8)==0&&
+                call(0xfd,{listener,0,0,ep+16})==0x102);
+            call(0xcf,{ldup});call(0xcf,{listener});
+
         }
         // Reservation and per-thread TLS semantics needed by actual imports.
         auto vm_mem=std::make_unique<GuestMemory>(4*p);

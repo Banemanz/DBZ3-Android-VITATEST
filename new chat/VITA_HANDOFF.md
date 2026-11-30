@@ -359,3 +359,72 @@ commands, exact toolchain/SDK pins, limitations and milestones.
 - M7 PR-triggered CI completed successfully. M8 device/emulator execution
   is unverified; the native printf implementation depends on Vita libc,
   and the generic module resolver is exercised with asset-free fixtures.
+
+## M9 — local content-device services, enumerators and notifications
+
+- Implemented a generic saved-game catalog, separate from original media:
+  `KernelContent` records are 0x134 bytes, with canonical bounded ASCII
+  filename and BE UTF-16 display metadata. Persistent <xuid>-<name>.hdr
+  and <xuid>-<name>.files entries live under the configured private
+  content root. Local user slot 0 uses configured offline XUID or anonymous
+  zero; common slots 0xFE/0xFF use zero. No network accounts, STFS,
+  marketplace content or licensed-data claims. Vita uses the actual
+  ux0: device's free/total bytes via sceIoDevctl; Linux uses statvfs.
+- XamContentCreateEx handles CREATE_NEW, OPEN_EXISTING, OPEN_ALWAYS and
+  CREATE_ALWAYS for nonexistent packages; existing-package destructive
+  requests return ERROR_NOT_SUPPORTED. Cache/content-size arguments are
+  space hints only, not reserved allocations. Full PPC64 r10 and ninth
+  low-word stack argument SP+0x54 are marshaled in dispatch.
+  Canonical root aliases point exclusively into the safe writable-save
+  layer; duplicate mounts, path traversal, nonregular/symlink headers
+  and busy unmounts are rejected. Created headers are flushed before
+  mounting; failed writes roll back only newly created entries. A corrupt
+  or interrupted preexisting package is not overwritten automatically.
+- XamContentClose removes the aliases once all live file handles close.
+  XamContentGetCreator consults persisted metadata and profile identity.
+  XamContentCreateEnumerator snapshots up to 256 local packages after a
+  bounded 4096-entry scan and sorts by canonical key; XamEnumerate returns
+  at most 64 requested records per call, preserves cursor on short buffer,
+  and reports exhaustion. Duplicated handles share actual cursor.
+- KernelObjects supports waitable notification listeners (64-bit category
+  mask, max version 10, bounded 128-entry queue); matching retrieval or
+  FIFO retrieval removes one item, duplicate handles share the queue.
+  Signaled only when nonempty; used by XamNotifyCreateListener /
+  XNotifyGetNext. No invented notifications: a serialized host provider
+  calls post_notification explicitly. Enum handles are nonwaitable.
+- XAM overlapped requests validate event and mapped callback, reserve
+  completion capacity, perform local operation synchronously, set pending
+  (997), reset retained event, and publish actual result/length/HRESULT,
+  event signal and optional user APC after at least a scheduler turn.
+  Up to 64 requests; no duplicate in-flight record. Issuer APC lifetime is
+  retired on thread exit, preventing transfer to reused KTHREAD slots;
+  completion storage in a reclaimed thread stack/state is finalized before
+  free. Guest must retain other overlapped/output buffers while pending.
+  No native background guest RAM access or true background filesystem I/O.
+- Native startup mounts a new separate content folder alongside the
+  existing save folder. Original ISO requirement and read-only import
+  remain unchanged. No title AOT or title data packaged or committed.
+
+### M9 verification
+
+- Linux real SDK-context: 194/194 runtime, 118/118 loader/render/save,
+  7/7 Python overlay checks. Sanitized synthetic: 189/189 runtime,
+  118/118 loader/render/save, 7/7 Python; ASan/UBSan passed with leak
+  detection disabled locally. Includes worker exit with pending request
+  on its stack and in retained memory; reused KTHREAD receives no old APC.
+- Local owned-image metadata: 124/180 function imports (nine new),
+  9/12 variable imports available; code still read-only, image/backing
+  unchanged at 7,143,424 / 7,430,144 bytes. This does not establish
+  title entry or gameplay. M8 PR-triggered CI completed successfully.
+- Next high-value graphics work: build a generic bounded GPU command
+  resource/queue layer and connect validated indexed draws to GXM; then
+  handle initialization, interrupt routing, read-pointer writeback and
+  swap through an actual backend. Do not mark VdInitializeEngines,
+  VdInitializeRingBuffer, VdEnableRingBufferRPtrWriteBack or VdSwap
+  as implemented by no-op return values. XMA context/codec, message
+  transport, exception/unwind, and three unresolved variables remain.
+  Target native 960×544 output, no promised gameplay or frame rate.
+- Final VitaSDK native ELF32 ARM EABI5 hard-float link succeeded; defined
+  import wrappers intersect exactly 124 audited names, VPK ZIP integrity
+  verified. No game code/content linked. No Vita3K/device execution,
+  title entry, or game-render verification; no interim VPK delivered.

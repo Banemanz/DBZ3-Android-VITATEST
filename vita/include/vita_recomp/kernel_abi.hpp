@@ -6,6 +6,7 @@
 #include "kernel_module.hpp"
 #include "kernel_rtl.hpp"
 #include "kernel_format.hpp"
+#include "kernel_content.hpp"
 #include "kernel_deferred.hpp"
 #include "audio_transport.hpp"
 #include "xex_layout.hpp"
@@ -19,7 +20,7 @@ namespace vita_recomp {
 class KernelAbi {
 public:
     struct Thread { GuestStack stack{}; uint32_t pcr=0,kthread=0,tls=0,dynamic_tls=0,slots=0,state_size=0,id=0; };
-    explicit KernelAbi(GuestMemory& memory):memory_(memory),arena_(memory,0x10000000,0x60000000),physical_(memory),objects_(memory),pool_(memory),platform_(memory),module_(memory),rtl_(memory,pool_),format_(memory),deferred_(memory){}
+    explicit KernelAbi(GuestMemory& memory):memory_(memory),arena_(memory,0x10000000,0x60000000),physical_(memory),objects_(memory),pool_(memory),platform_(memory),content_(memory,objects_,platform_),module_(memory),rtl_(memory,pool_),format_(memory),deferred_(memory){}
     ~KernelAbi(){scheduler_.stop();}
     Thread bootstrap(const XexLayout& layout,uint32_t stack_base=0x70000000,
                      uint32_t state_base=0x6f000000);
@@ -40,6 +41,8 @@ public:
     }
     PlatformAbi& platform() noexcept { return platform_; }
     KernelObjects& objects() noexcept { return objects_; }
+    KernelContent& content() noexcept {return content_;}
+    bool post_notification(uint32_t id,uint32_t param){return objects_.post_notification(id,param);}
     const Thread& thread() const;
     GuestScheduler& scheduler(){return scheduler_;}
     AudioTransport& audio(){return audio_;}
@@ -73,10 +76,17 @@ public:
     static bool supports(uint16_t ordinal) noexcept;
     struct Result { uint32_t value=0; bool writes_r3=true; };
     bool invoke(uint16_t ordinal,const KernelArgs& args,Result& result,std::optional<uint64_t> wide_r4={});
-    bool invoke_xam(uint16_t,const KernelArgs&,KernelObjects::Result&);
+    bool invoke_xam(uint16_t,const KernelArgs&,KernelObjects::Result&,
+                    std::optional<uint64_t> wide_r3={},std::optional<uint64_t> wide_r10={});
     template<class C> bool dispatch_xam(uint16_t ordinal,C& c) {
         KernelObjects::Result r;
-        if(!invoke_xam(ordinal,{uint32_t(c.r3.u64),uint32_t(c.r4.u64),uint32_t(c.r5.u64),uint32_t(c.r6.u64),uint32_t(c.r7.u64),uint32_t(c.r8.u64),uint32_t(c.r9.u64),uint32_t(c.r10.u64)},r))return false;
+        KernelArgs args{uint32_t(c.r3.u64),uint32_t(c.r4.u64),uint32_t(c.r5.u64),uint32_t(c.r6.u64),uint32_t(c.r7.u64),uint32_t(c.r8.u64),uint32_t(c.r9.u64),uint32_t(c.r10.u64),0};
+        if(ordinal==0x259){
+            uint64_t slot=uint64_t(uint32_t(c.r1.u64))+0x54;
+            if(slot+4>GuestMemory::address_limit)throw Fault(FaultCode::range,uint32_t(slot),4);
+            args[8]=memory_.load<uint32_t>(uint32_t(slot));
+        }
+        if(!invoke_xam(ordinal,args,r,c.r3.u64,c.r10.u64))return false;
         if(r.writes_r3)c.r3.u64=r.value;
         return true;
     }
@@ -119,6 +129,7 @@ private:
     KernelObjects objects_;
     KernelPool pool_;
     PlatformAbi platform_;
+    KernelContent content_;
     KernelModule module_;
     KernelRtl rtl_;
     KernelFormat format_;
@@ -135,10 +146,20 @@ private:
     struct ThreadExit{uint32_t code;};
     struct Apc {uint32_t routine,context,arg1,arg2;};
     std::map<uint32_t,std::deque<Apc>> apcs_;
+    struct PendingOverlap {
+        uint32_t thread,routine;
+        std::function<void(bool)> event;
+        GuestScheduler::Clock::time_point at;
+        uint32_t result=0,length=0;
+    };
+    std::map<uint32_t,PendingOverlap> overlaps_;
+    GuestScheduler::Deadline pump_services();
+    uint32_t prepare_overlap(uint32_t);
+    void publish_overlap(uint32_t,KernelContent::Outcome);
     std::set<uint32_t> xam_allocations_;
     std::function<void(uint32_t,void*)> apc_call_;
     bool apc_pending(uint32_t)const;
-    bool queue_apc(uint32_t,Apc);
+    bool queue_apc(uint32_t,Apc,bool reserved=false);
     Apc take_apc();
     Thread make_thread(const XexLayout&,uint32_t,uint32_t,uint32_t);
     void reap_threads();

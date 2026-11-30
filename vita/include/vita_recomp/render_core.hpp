@@ -70,6 +70,12 @@ struct ProgrammableDraw {
 // Compile with actual absent/constant varyings and optionally fold immutable
 // uniform sampler resources. No content-specific shader signatures.
 std::optional<FragmentPlan> prepare_draw_fragment(const ProgrammableDraw&,bool fold_solid_textures=true);
+// Independent draw-time validation on real bindings / interpolators.
+struct FragmentValidationStats {uint32_t checked=0,scalar_rejects=0,simd_rejects=0;};
+FragmentValidationStats fragment_validation_stats() noexcept;
+struct FragmentValidation {bool scalar=false,simd=false;};
+FragmentValidation validate_draw_fragment(const ProgrammableDraw&,const FragmentPlan&);
+
 constexpr size_t max_program_bytes=8*1024*1024;
 struct Draw {
     uint32_t first,count;

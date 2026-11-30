@@ -18,7 +18,8 @@ float as_float(uint32_t value){
 bool same_texture(const TextureFetch& a,const TextureFetch& b){
     return a.physical==b.physical&&a.width==b.width&&a.height==b.height&&a.pitch==b.pitch&&
         a.endian==b.endian&&a.swizzle==b.swizzle&&a.format==b.format&&a.tiled==b.tiled&&
-        a.packed==b.packed&&a.force_bc_alpha==b.force_bc_alpha;
+        (a.packed==b.packed||std::min(a.width,a.height)>16)&&
+        (a.force_bc_alpha==b.force_bc_alpha||a.format<TextureFormat::bc1||a.format>TextureFormat::bc3);
 }
 template<class T>void grow(std::vector<T>& v,size_t n,size_t max){
     if(n>max-v.size())throw std::invalid_argument("frame budget");
@@ -155,6 +156,7 @@ void XenosDrawBridge::begin(uint32_t clear,uint32_t w,uint32_t h,bool seed){
     frame_=seed?clear_frame(clear):Frame{};frame_bytes_=program_bytes_=0;recording_=true;width_=w;height_=h;
 }
 std::shared_ptr<const Texture> XenosDrawBridge::cached_texture(const GpuRing& r,const TextureFetch& desc){
+    if(desc.unbound){static const auto missing=std::make_shared<const Texture>(Texture{1,1,{0}});return missing;}
     auto extent=texture_extent(desc);
     auto bytes=r.physical_read(desc.physical,extent);
     for(auto it=textures_.begin();it!=textures_.end();++it){
@@ -197,7 +199,7 @@ bool XenosDrawBridge::unchanged_resolve(const TextureFetch& desc,const uint8_t* 
 }
 void XenosDrawBridge::remember_resolve(const TextureFetch& desc,const uint8_t* bytes,uint32_t extent,
                                      std::shared_ptr<const Texture> tex){
-    if(!tex||!bytes||desc.format!=TextureFormat::rgba8||!desc.tiled||desc.swizzle!=0x688||
+    if(!tex||!bytes||desc.format!=TextureFormat::rgba8||!desc.tiled||(desc.swizzle!=0x688&&desc.swizzle!=0x60a)||
        tex->width!=desc.width||tex->height!=desc.height||texture_extent(desc)!=extent)
         throw std::logic_error("invalid resolve cache registration");
     // A static frame can resolve the exact same bytes many times.
@@ -323,8 +325,18 @@ bool XenosDrawBridge::draw_programmable(const GpuRing& ring,const GpuRing::DrawP
             frame_.draws.size()>=max_draws||bytes>max_program_bytes-program_bytes_)return full();
         std::vector<std::shared_ptr<const Texture>> additions;
         size_t texbytes=0;
-        if(ps)for(unsigned j=0;j<32;++j)if(ps->texture_mask&(1u<<j)){
-            auto desc=texture_fetch(ring,j);auto tex=cached_texture(ring,desc);
+        const auto live_textures=ps?active_texture_mask(*ps,prog->uniforms):0u;
+        if(ps)for(unsigned j=0;j<32;++j)if(live_textures&(1u<<j)){
+            auto desc=texture_fetch(ring,j,true);auto tex=cached_texture(ring,desc);
+            if(desc.unbound){
+                ++null_bindings_;
+                if(texture_log_&&!(reported_null_&(1u<<j))){
+                    reported_null_|=1u<<j;
+                    std::fprintf(texture_log_,"GPU NULL TEX slot=%u raw=",j);
+                    for(unsigned k=0;k<6;++k){uint32_t w=0;ring.read_register(0x4800+6*j+k,w);std::fprintf(texture_log_," %08x",w);}
+                    std::fprintf(texture_log_," (transparent neutral resource)\n");std::fflush(texture_log_);
+                }
+            }
             if(std::find(frame_.textures.begin(),frame_.textures.end(),tex)==frame_.textures.end()&&
                std::find(additions.begin(),additions.end(),tex)==additions.end()){
                 texbytes+=texture_storage(*tex);additions.push_back(tex);

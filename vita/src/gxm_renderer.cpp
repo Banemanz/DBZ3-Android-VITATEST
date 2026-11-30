@@ -341,7 +341,7 @@ class Renderer {
         attrs[0].componentCount=clip?4:3;attrs[0].regIndex=sceGxmProgramParameterGetResourceIndex(pos);
         attrs[1].streamIndex=0;attrs[1].offset=dual_uv?offsetof(Vertex,float_rgba):textured?offsetof(Vertex,u):clip?offsetof(Vertex,float_rgba):offsetof(Vertex,rgba);
         attrs[1].format=textured||clip?SCE_GXM_ATTRIBUTE_FORMAT_F32:SCE_GXM_ATTRIBUTE_FORMAT_U8N;
-        attrs[1].componentCount=textured&&!clip?2:4;attrs[1].regIndex=sceGxmProgramParameterGetResourceIndex(data);
+        attrs[1].componentCount=textured&&!dual_uv?2:4;attrs[1].regIndex=sceGxmProgramParameterGetResourceIndex(data);
         if(triple_uv){
             auto third=sceGxmProgramFindParameterByName(&v,"thirdUV");
             if(!third)throw std::runtime_error("missing third UV input");
@@ -516,27 +516,34 @@ public:
             if(probe_dual(TextureCombine(i),true,Filter::point,log))caps.texture_combine_point_mask|=uint8_t(1u<<i);
             if(probe_dual(TextureCombine(i),false,Filter::linear,log))caps.texture_combine_flat_mask|=uint8_t(1u<<i);
             if(!probe_dual(TextureCombine(i),true,Filter::linear,log))caps.texture_combine_mask&=uint8_t(~(1u<<i));
+            const unsigned all=i==unsigned(TextureCombine::triple_poly)?7:3;
+            for(unsigned pattern=1;pattern<all;++pattern){
+                if(probe_dual(TextureCombine(i),false,Filter::linear,log,pattern))caps.mixed_flat[i-1]|=uint8_t(1u<<pattern);
+                if(probe_dual(TextureCombine(i),true,Filter::linear,log,pattern))caps.mixed_perspective[i-1]|=uint8_t(1u<<pattern);
+            }
+            if(log)std::fprintf(log,"GPU MIXED PROFILES op=%u flat=%02x perspective=%02x\n",i,caps.mixed_flat[i-1],caps.mixed_perspective[i-1]);
         }
         if(log){std::fprintf(log,"GPU NATIVE PROFILES clip_uv=%u alpha_cut=%u clip_alpha_cut=%u float_color=%u affine=%u clip_affine=%u dual_mask=%u affine_wide=%u clip_affine_wide=%u dual_flat_mask=%u combine_point=%u combine_point_flat=%u\n",
             unsigned(caps.clip_uv),unsigned(caps.alpha_cut),unsigned(caps.clip_alpha_cut),unsigned(caps.float_color),unsigned(caps.affine_texture),unsigned(caps.clip_affine_texture),unsigned(caps.texture_combine_mask),unsigned(caps.affine_wide),unsigned(caps.clip_affine_wide),unsigned(caps.texture_combine_flat_mask),unsigned(caps.texture_combine_point_mask),unsigned(caps.texture_combine_point_flat_mask));std::fflush(log);}
     }
-    bool probe_dual(TextureCombine combine,bool perspective,Filter filter,FILE* log){
+    bool probe_dual(TextureCombine combine,bool perspective,Filter filter,FILE* log,unsigned mixed=0){
         const TargetSpec spec{0,8,32,32,32,0};
         try{
             Frame f=texture_frame(Texture{2,2,{0xff2040ff,0x80f02080,0x4060c080,0xffe0c050}});
             f.textures.push_back(std::make_shared<const Texture>(Texture{2,2,{0x4080e0f0,0x80c08020,0xff3060e0,0x40ff4080}}));
             auto& d=f.draws[0];d.clip_position=true;d.texture_combine=combine;d.second_texture_slot=1;
-            d.filter=filter;d.second_filter=filter;
+            d.filter=mixed?((mixed&1)?Filter::linear:Filter::point):filter;
+            d.second_filter=mixed?((mixed&2)?Filter::linear:Filter::point):filter;
             d.second_u=Address::repeat;
             for(auto& v:f.vertices){
                 // Offset point queries away from exact texel boundaries.
-                if(filter==Filter::point){v.u=v.u*.83f+.07f;v.v=v.v*.83f+.09f;}
+                if(filter==Filter::point||mixed){v.u=v.u*.83f+.07f;v.v=v.v*.83f+.09f;}
                 v.float_rgba={v.u,v.v,1.25f-v.u,v.v*.5f+.25f};
                 v.aux_uv={v.v*.7f+.11f,1-v.u,0,0};
             }
             if(combine==TextureCombine::triple_poly){
                 f.textures.push_back(std::make_shared<const Texture>(Texture{2,2,{0xff1090e0,0xef20e070,0x7040f010,0xffa01040}}));
-                d.third_texture_slot=2;d.third_filter=filter;
+                d.third_texture_slot=2;d.third_filter=mixed?((mixed&4)?Filter::linear:Filter::point):filter;
                 d.texture_poly[0]={.03f,.05f,.07f,.11f};
                 d.texture_poly[1]={.15f,.2f,.25f,.3f};
                 d.texture_poly[2]={.35f,.25f,.15f,.2f};
@@ -556,7 +563,7 @@ public:
                 auto i=y*32+x;
                 for(unsigned lane=0;lane<4;++lane)
                     if(std::abs(int((got[i]>>(lane*8))&255)-int((want[i]>>(lane*8))&255))>3){
-                        if(log)std::fprintf(log,"GPU PROBE COMBINE op=%u perspective=%u filter=%u xy=%u,%u actual=%08x expected=%08x\n",unsigned(combine),unsigned(perspective),unsigned(filter),x,y,got[i],want[i]);
+                        if(log)std::fprintf(log,"GPU PROBE COMBINE op=%u perspective=%u filter=%u mixed=%u xy=%u,%u actual=%08x expected=%08x\n",unsigned(combine),unsigned(perspective),unsigned(filter),mixed,x,y,got[i],want[i]);
                         return false;
                     }
                 ++compared;
@@ -1044,7 +1051,13 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
             const bool all_linear=d.filter==Filter::linear&&d.second_filter==Filter::linear&&
                 (d.texture_combine!=TextureCombine::triple_poly||d.third_filter==Filter::linear);
             if(all_point)combine_mask=point_mask;
-            else if(!all_linear)combine_mask&=point_mask; // require both filtering profiles for mixed use
+            else if(!all_linear){
+                const unsigned kind=unsigned(d.texture_combine)-1;
+                const unsigned pattern=unsigned(d.filter==Filter::linear)|(unsigned(d.second_filter==Filter::linear)<<1)|
+                    ((d.texture_combine==TextureCombine::triple_poly&&d.third_filter==Filter::linear)?4u:0u);
+                const auto certified=caps.mixed_perspective[kind]|(same?caps.mixed_flat[kind]:0);
+                combine_mask=(certified&(1u<<pattern))?uint8_t(1u<<unsigned(d.texture_combine)):0;
+            }
             const auto bit=1u<<unsigned(d.texture_combine);
             if(!all_point&&!(combine_mask&bit)&&(point_mask&bit)&&same&&
                native_point_lattice(native,d,spec.width,spec.height)){
@@ -1109,18 +1122,16 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
                 native.draws.push_back(lowered[i]);needs_depth|=native_reads_depth(lowered[i]);writes_depth|=native_writes_depth(lowered[i]);
             }
             if(existing==b.native_targets.end()||!existing->depth_valid){
-                if(needs_depth){
+                if(needs_depth||writes_depth){
                     // The first native draw may replace depth AND stencil
                     // completely, even if a preceding CPU draw made both
                     // nonuniform. No readback or metadata replay needed.
                     seed=fully_overwrites_depth_stencil(native)?std::optional<std::pair<float,uint8_t>>{{1.f,0}}:
                         b.shadow.uniform_depth(spec);
                     if(!seed)gpu=false; // preserve nonuniform depth via reference path
-                }else if(writes_depth){
-                    // Color does not consume the old depth/stencil. Shadow
-                    // metadata remains authoritative until a future read.
-                    if(fully_overwrites_depth_stencil(native))seed=std::make_pair(1.f,uint8_t(0));
-                    else ++b.depth_write_only;
+                    // Do not submit against unseeded native depth. M40
+                    // entered this path during the now-black movie.
+                    if(!needs_depth&&seed)++b.depth_write_only;
                 }
             }
         }

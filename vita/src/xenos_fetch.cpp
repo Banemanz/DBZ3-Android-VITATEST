@@ -1,6 +1,7 @@
 #include "vita_recomp/xenos_fetch.hpp"
 #include <algorithm>
 #include <cstring>
+#include <cstdio>
 #include <cmath>
 #include <stdexcept>
 namespace vita_recomp::render {
@@ -108,24 +109,41 @@ std::array<float,4> read_vertex_fetch(const GpuRing& ring,const VertexFetch& f,u
                                      uint32_t stride,int32_t offset,uint32_t format,uint32_t swizzle,uint8_t conversion,int8_t exponent){
     return read_vertex_fetch_bytes(ring.physical_read(f.physical,f.bytes),f,index,stride,offset,format,swizzle,conversion,exponent);
 }
-TextureFetch texture_fetch(const GpuRing& ring,unsigned slot){
+TextureFetch texture_fetch(const GpuRing& ring,unsigned slot,bool allow_null){
     if(slot>=32)throw std::invalid_argument("texture fetch slot");
     uint32_t v[6];for(unsigned i=0;i<6;++i)v[i]=reg(ring,0x4800+slot*6+i);
-    // Decode storage requirements separately from sampling policy. Mip
-    // filtering, bias and an address for unused mips do not change level 0.
-    if((v[0]&3)!=2||(v[0]&0x3fcu)||(v[1]&0x400u)||((v[5]>>9)&3)!=1)
-        throw std::invalid_argument("unsupported texture type/signedness/dimension");
+    // ReXGlue's Vulkan path uses transparent black for an invalid or
+    // absent resource. An unused sampler may overlap vertex fetch constants.
+    // Never attempt to dereference a vertex descriptor as texture memory.
+    const unsigned type=v[0]&3,dimension=(v[5]>>9)&3;
+    auto reject=[&](const char* reason)->void{
+        char detail[240];
+        std::snprintf(detail,sizeof(detail),"%s slot=%u type=%u dim=%u sign=%02x fmt=%u raw=%08x/%08x/%08x/%08x/%08x/%08x",
+            reason,slot,type,dimension,(v[0]>>2)&255,v[1]&63,v[0],v[1],v[2],v[3],v[4],v[5]);
+        throw std::invalid_argument(detail);
+    };
+    if(type!=2||(!(v[1]&0xfffff000u)&&!(v[5]&0xfffff000u))){
+        if(!allow_null)reject("unbound texture descriptor");
+        TextureFetch f{};f.unbound=true;f.width=f.height=1;f.swizzle=0x688;return f;
+    }
+    // Sign bits on source components eliminated by swizzle are inert.
+    // Preserve strict rejection for actual unsupported conversions.
+    for(unsigned i=0;i<4;++i){
+        const unsigned c=(v[3]>>(1+3*i))&7;
+        if(c<4&&((v[0]>>(2+2*c))&3))reject("unsupported sampled texture signedness");
+    }
+    if(dimension!=1||((v[1]&0x400u)&&(v[2]>>26)))reject("unsupported texture dimension/stack");
     if((v[3]&1)||(v[3]&0x0007e000u)||(v[3]>>31))
-        throw std::invalid_argument("unsupported texture integer/exponent/storage border state");
+        reject("unsupported texture integer/exponent/storage border state");
     const unsigned mip=(v[3]>>23)&3,aniso=(v[3]>>25)&7;
     // A missing mip address means base level only (ReXGlue GetSubresourcesFromFetchConstant).
     // At native 544p prefer a level-zero approximation when it is eligible.
     // A nonzero minimum LOD still requires actual mip data.
     if(mip==3||((v[5]&0xfffff000u)&&((v[4]>>2)&15)))
-        throw std::invalid_argument("active texture mip chain");
-    if(aniso>1)throw std::invalid_argument("active anisotropic texture filter");
+        reject("active texture mip chain");
+    if(aniso>1)reject("active anisotropic texture filter");
     if((v[5]&3u)>1u)
-        throw std::invalid_argument("unsupported YUV border color");
+        reject("unsupported YUV border color");
     TextureFetch f{};
     f.physical=v[1]&0xfffff000u;f.endian=(v[1]>>6)&3;
     f.width=(v[2]&8191)+1;f.height=((v[2]>>13)&8191)+1;
@@ -139,18 +157,18 @@ TextureFetch texture_fetch(const GpuRing& ring,unsigned slot){
     if(mag!=min)f.min_filter=min?Filter::linear:Filter::point;
     f.border=(v[5]&1)?0xffffffffu:0u;
     switch(v[1]&63){
-        case 2:case 8:f.format=TextureFormat::r8;break;
+        case 2:case 8:case 9:f.format=TextureFormat::r8;break;
         case 3:f.format=TextureFormat::rgba1555;break;
-        case 6:f.format=TextureFormat::rgba8;break;
-        case 7:f.format=TextureFormat::rgb10a2;break;
+        case 6:case 14:case 50:case 62:f.format=TextureFormat::rgba8;break;
+        case 7:case 54:f.format=TextureFormat::rgb10a2;break;
         case 10:f.format=TextureFormat::rg8;break;
         case 15:f.format=TextureFormat::rgba4444;break;
         case 4:f.format=TextureFormat::rgb565_be;break;
-        case 18:f.format=TextureFormat::bc1;break;
-        case 19:f.format=TextureFormat::bc2;break;
-        case 20:f.format=TextureFormat::bc3;break;
+        case 18:case 51:f.format=TextureFormat::bc1;break;
+        case 19:case 52:f.format=TextureFormat::bc2;break;
+        case 20:case 53:f.format=TextureFormat::bc3;break;
         case 22:f.format=TextureFormat::d24s8;break;
-        default:throw std::invalid_argument("unsupported Xenos texture format");
+        default:reject("unsupported Xenos texture format");
     }
     if(!f.physical||!bounded_surface(f.width,f.height)||f.pitch<f.width||f.physical>=0x20000000)
         throw std::invalid_argument("texture fetch dimensions/range");
@@ -215,8 +233,9 @@ TextureLayout layout(const TextureFetch& f){
     return {cols,rows,unit,pitch_blocks,row_bytes,uint32_t(span),ox,oy};
 }
 }
-uint32_t texture_extent(const TextureFetch& f){return layout(f).span;}
+uint32_t texture_extent(const TextureFetch& f){return f.unbound?0:layout(f).span;}
 Texture read_texture(const GpuRing& ring,const TextureFetch& f){
+    if(f.unbound)return {1,1,{0}};
     auto [cols,rows,unit,pitch_blocks,row_bytes,span,ox,oy]=layout(f);
     auto raw=ring.physical_read(f.physical,span);
     Texture tex;

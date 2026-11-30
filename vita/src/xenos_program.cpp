@@ -142,6 +142,19 @@ std::shared_ptr<const ShaderProgram> decode_program(const GpuRing::Shader& words
     }
     return p;
 }
+uint32_t active_texture_mask(const ShaderProgram& p,const ShaderUniforms& u) noexcept{
+    uint32_t mask=0;
+    for(const auto& c:p.clauses){
+        const unsigned kind=c.kind&3;
+        if(kind==1&&bool((u.booleans[c.condition>>5]>>(c.condition&31))&1)!=bool(c.kind&4))continue;
+        for(unsigned j=0;j<c.count;++j){
+            const auto& i=p.ops[c.first+j];
+            if(i.fetch&&(i.a&31)==1)mask|=1u<<((i.a>>20)&31);
+        }
+        if(c.end&&kind!=2)break; // dynamic predicate may be false
+    }
+    return mask;
+}
 ShaderUniforms shader_uniforms(const GpuRing& r,bool vertex){
     ShaderUniforms u;
     const uint32_t defaults=(255u<<12)|(vertex?0u:256u);

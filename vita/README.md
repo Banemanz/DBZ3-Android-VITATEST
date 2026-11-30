@@ -1955,3 +1955,100 @@ does not establish shader registration coverage for runtime-generated
 programs, real draw uniforms, or GXM parity. The audit tool reports
 aggregate geometry only; no original shader words or data leave the
 owner-local workspace.
+
+## M41 — regression recovery and corpus-driven native backend
+
+M40 field evidence: loading background and movie center regressed to black;
+the title/menu reached an explicit unsupported texture descriptor. This
+revision fixes a *class* of descriptor/branch problems, restores conservative
+depth materialization, and validates per-draw fragment graphs against the
+independent interpreter. It does not promise recovered game visuals until
+the private build is exercised in Vita3K.
+
+* A non-texture or unbacked fetch in programmable execution follows ReXGlue's
+  transparent-null resource behavior; a vertex descriptor must never be
+  decoded as texture memory. Known untaken uniform clauses do not require
+  textures. Unsupported actual signed/dimensional conversions still fail
+  explicitly, with all six descriptor words and slot/format/dimension.
+* Decode supported storage-format aliases 9, 14, 50–54 and 62; only discard
+  signedness on channels removed by the swizzle. A single stacked slice
+  is accepted. This is not general signed/cube/volume texture conversion.
+* Sample real draw inputs against the interpreter before using the scalar
+  DAG or four-lane graph. On ARM, keep the interpreter for conditional
+  shader control until field parity is confirmed; a failed SIMD check
+  falls back to scalar. Numerical checks are sampled, not exhaustive.
+* Restore depth materialization before depth-writing native draws; count
+  only genuinely seeded writes. Fix single-UV GXP vertex layout and probe
+  exact mixed-filter masks separately (flat vs perspective). Native
+  profiles remain fail-closed on numerical probe failures.
+* Register a full-surface RB-swapped resolve with its compensating fetch
+  swizzle and exact guest-byte identity; normalize the cache key only for
+  inert packed and BC-alpha flags. Do not skip guest-visible writes when
+  bytes differ.
+* New watchdog telemetry: GPU NULL TEX, per-slot rejection details,
+  FRAGMENT scalar/SIMD checks/rejections, mixed native profiles, AUDIO
+  ready/submitted/nonzero/mixed/underruns/errors. A black scanout or absent
+  audio is not evidence of fast or correct emulation.
+
+### Native renderer coverage contract
+
+The Android source already chose a higher-level D3D-native renderer in
+`docs/PLANO_RENDER_NATIVO.md`. Its Renut hook map
+(`docs/renut/HOOKMAP_BUDOKAI.md`, `patches/renut/0200*`,
+`patches/0077-renut-sdk-hooks.patch`) covers device initialization,
+draws, inline vertices, resolves, shaders, destroys, callbacks, fences
+and swap. It is the preferred semantic interception boundary, not a
+requirement to recreate Android's Vulkan backend. First verify each hook
+against the owner-local executable and preserve original calling/side-effect
+semantics. Use original PM4 path for uncaptured operations; never issue
+the same draw from both paths.
+
+| Layer | Reference | Vita implementation gate |
+| --- | --- | --- |
+| Guest CPU | ReXGlue PPC lowering + Android runtime | AOT remains; profile hot paths before native replacement; differential-check FP/VMX/endian semantics. |
+| Device state | Renut D3D hook/device map | Verified layout, resource lifetime and fence/callback/swap/query tests; no guessed ABI or device addresses. |
+| Shader frontend | ReXGlue decoded ALU/fetch/flow plus Renut offline shader cache | Owner-local shader audit; typed IR with source operands, control, masks, special math and resource bindings preserved. |
+| GPU shader backend | open-shacccg machine IR/GXP; Vita3K USSE/GXP decoder | Emit native ALU and nondependent texture-query variants first, then independent multi-tap and dependent SMP; compare native output to independent reference, including mixed filter and varying precision. |
+| Vertex input | Renut declarations and ReXGlue primitive processor | Convert/endian-swap once at resource update; native vertex programs consume streams; preserve draw topology and index bounds. |
+| Resource lifetime | ReXGlue shared-memory/texture/target caches | GXM resident textures and targets, BC when supported; track guest writes, alias views, invalidation and fences. Readback only for actual guest-visible dependency. |
+| Presentation | GXM display queue | Retain native surface through final scanout; explicit ordering at swap and true CPU-visible fences, no blanket CPU/GPU sync per draw. |
+| Audio | Existing Vita PCM transport and XMA path | Distinguish no source PCM from underruns and sink failures; test independently from graphics. |
+
+The expanded generic `tools/vita/audit-shader-coverage.cpp` reports only
+aggregate requirements (never shader code, addresses or game data).
+Locally extracted/deduplicated input: 34/34 VS, 72/72 PS decoded;
+all 72 PS graphs compiled under four environments (zero/all-one/two
+alternating boolean masks, one negative-uniform environment). 15 ALU-only,
+30 1–3 independent reads, 24 4+ independent reads, 3 dependent-coordinate
+shaders; 20 have 12–13 fetches in baseline graphs, 46 need special-math
+operations, max 17 live input lanes, max baseline graph 583 nodes.
+No observed guarded fetch, discard, partial export or mixed explicit
+filter requirement in these synthetic probes; dynamic sampler state and
+real game inputs may still require them. All 34 VS require the offline
+vertex patch template path. These counts refer to this extracted dataset,
+not proof of complete dynamic shader discovery or GPU compatibility; the
+Android documented inventory counts 74 PS.
+
+Do not implement one bespoke native shader at a time. Implement reusable
+operation families, create synthetic parity tests for every opcode/control,
+attribute and sampler mode, then run the entire owner-local corpus on
+each compiler change. Chart native draw/pixel coverage, CPU reference
+fallbacks by reason, actual guest-visible readbacks, waits and shader
+parity separately. Preserve a working exact-quality baseline and isolate
+optional approximations. A high-level hook is not automatically a GPU
+implementation: both the generalized native shader emitter and resource
+lifetime changes must land before the CPU rasterizer becomes exceptional.
+
+Acceptance targets: restore the M39 visible baseline first; progress into
+title/menu and in-game with no unsupported draw abort; measure contiguous
+load/movie/menu/gameplay separately. 30 FPS requires 33.3 ms total and
+60 FPS 16.7 ms; the current 1–1.9 s user-observed frames would require
+roughly 30–57x and 60–114x improvement respectively. Do not infer hardware
+performance from host fixtures, emulator display counters, or black frames.
+
+M41 Linux validation: runtime 291/291; loader/graphics 541/541;
+11 Python tests; ARM nearest-even 124584 cases; native backing shim pass.
+Private 45-object AOT build with VITA_HOT_OPT=3 and the same 17 explicit
+traps; ELF32 ARM EABI hard-float and VPK integrity verified. No emulator
+or physical Vita execution here. Native shader generator regenerated
+deterministically. Private VPK is not committed.

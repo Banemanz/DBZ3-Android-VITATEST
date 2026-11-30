@@ -12,12 +12,13 @@ struct TextureFetch {
     bool tiled=false;
     // Base level may be stored at a nonzero offset in the packed mip tail.
     bool packed=false,force_bc_alpha=false;
+    bool unbound=false; // ReXGlue-compatible transparent null resource, never guest memory
     Address address_u=Address::clamp,address_v=Address::clamp;
     Filter filter=Filter::point;
     std::optional<Filter> min_filter{};
     uint32_t border=0;
 };
-TextureFetch texture_fetch(const GpuRing&,unsigned slot);
+TextureFetch texture_fetch(const GpuRing&,unsigned slot,bool allow_null=false);
 TextureFetch scanout_fetch(const GpuRing&,uint32_t physical,uint32_t w,uint32_t h);
 uint32_t xenos_tiled_offset(uint32_t x,uint32_t y,uint32_t pitch_blocks,uint32_t block_bytes);
 uint32_t texture_extent(const TextureFetch&);

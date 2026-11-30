@@ -34,7 +34,9 @@ public:
     size_t shader_translations()const noexcept{return translations_;}
     size_t texture_decodes()const noexcept{return decodes_;}
     size_t resolved_texture_hits()const noexcept{return resolve_hits_;}
-    // Register exact guest bytes after an identity full-surface resolve.
+    size_t null_texture_bindings()const noexcept{return null_bindings_;}
+    void texture_log(FILE* f) noexcept {texture_log_=f;}
+    // Register exact guest bytes after a full-surface resolve (including compensating RB swizzle).
     // Reuse the identity-captured target for scanout if exact guest bytes
     // and the descriptor still match; otherwise perform the ordinary decode.
     std::shared_ptr<const Texture> scanout(const GpuRing& r,const TextureFetch& f){return cached_texture(r,f);}
@@ -56,7 +58,9 @@ private:
     std::vector<PlanCache> plans_;
     const std::optional<NativeShaderPlan>& cached_plan(const GpuRing::Shader&,const GpuRing::Shader&,bool depth_only);
     std::vector<TextureCache> textures_;
-    size_t texture_bytes_=0,frame_bytes_=0,translations_=0,decodes_=0,resolve_hits_=0;
+    size_t texture_bytes_=0,frame_bytes_=0,translations_=0,decodes_=0,resolve_hits_=0,null_bindings_=0;
+    FILE* texture_log_=nullptr;
+    uint32_t reported_null_=0;
     void cache_texture(const TextureFetch&,const uint8_t*,uint32_t,std::shared_ptr<const Texture>,bool resolved);
     std::shared_ptr<const Texture> cached_texture(const GpuRing&,const TextureFetch&);
 };

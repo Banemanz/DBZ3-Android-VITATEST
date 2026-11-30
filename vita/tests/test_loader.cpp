@@ -1998,6 +1998,15 @@ int main(int argc,char** argv){
                 check(got==want.color&&exported==want.color_mask,"M40 conditional export mask matches scalar oracle");
             }
         }
+        {
+            ShaderProgram branches;branches.texture_mask=7;
+            branches.ops={{1u|(0u<<20),0,0,true},{1u|(1u<<20),0,0,true},{1u|(2u<<20),0,0,true}};
+            branches.clauses={{0,1,0,5,true},{1,1,0,2,false},{2,1,0,0,true}};
+            ShaderUniforms u{};
+            check(active_texture_mask(branches,u)==6,"M41 untaken uniform branch needs no texture; dynamic branch retained");
+            u.booleans[0]=1;
+            check(active_texture_mask(branches,u)==1,"M41 uniform conditional end excludes unreachable texture descriptors");
+        }
         if(varying_program){
             auto f=clear_frame(0xff191919);auto p=std::make_shared<ProgrammableDraw>();
             p->pixel=varying_program;p->varying_mask=1;p->first_vertex=uint32_t(f.vertices.size());
@@ -2007,6 +2016,15 @@ int main(int argc,char** argv){
             Draw d{uint32_t(f.indices.size()),6,Material::color,Blend::opaque,false};d.programmable=p;d.depth=Depth::always;
             for(unsigned j:{0,1,2,0,2,3})f.indices.push_back(uint16_t(p->first_vertex+j));
             f.draws.push_back(d);Frame native=f;Draw lowered;
+            auto verified=prepare_draw_fragment(*p);
+            check(verified&&validate_draw_fragment(*p,*verified).scalar&&validate_draw_fragment(*p,*verified).simd,
+                "M41 real-draw scalar/SIMD validation agrees with independent oracle");
+            if(verified){
+                auto corrupt=*verified;
+                corrupt.color[0]=corrupt.color[1];
+                check(!validate_draw_fragment(*p,corrupt).scalar,"M41 altered graph is rejected against live vertex inputs");
+            }
+
             check(lower_native_draw(f,d,native,lowered)==NativeLower::unsupported,"M35 incompatible float color profile stays on interpreter");
             auto plan=lower_native_draw(f,d,native,lowered,{true,true,true,true});
             check(plan==NativeLower::supported&&lowered.float_color&&lowered.clip_position&&native.vertices[p->first_vertex+2].w==2,
@@ -2885,6 +2903,33 @@ int main(int argc,char** argv){
         check(packed.packed&&packed.width==640&&packed.height==480,"packed flag is inert before the mip tail");
         set(0x4803,(0x688u<<1)); // implicit mip filter, but no mip data address
         check(texture_fetch(ring,0).packed,"absent mip page reduces sampling to base level");
+        // Null texture groups are also used as vertex fetch registers.
+        // No pointer from them may reach the guest texture reader.
+        for(unsigned type:{0u,1u,3u}){
+            set(0x4800,0x85000000u|type);
+            auto missing=texture_fetch(ring,0,true);
+            check(missing.unbound&&texture_extent(missing)==0&&read_texture(ring,missing).rgba==std::vector<uint32_t>{0},
+                "M41 invalid/vertex/null texture yields transparent resource without dereference");
+            rejects([&]{(void)texture_fetch(ring,0);},"M41 strict fixed-function path refuses unbound texture");
+        }
+        set(0x4800,0x85000002u);set(0x4801,0);set(0x4805,0);
+        check(texture_fetch(ring,0,true).unbound,"M41 valid-type descriptor with no backing binds transparent null");
+        set(0x4800,0x85000002u);set(0x4805,0x200);
+        const unsigned alias_formats[]={9,14,50,51,52,53,54,62};
+        const TextureFormat alias_expected[]={TextureFormat::r8,TextureFormat::rgba8,TextureFormat::rgba8,
+            TextureFormat::bc1,TextureFormat::bc2,TextureFormat::bc3,TextureFormat::rgb10a2,TextureFormat::rgba8};
+        for(unsigned i=0;i<8;++i){
+            set(0x4801,0x1fb90080u|alias_formats[i]);
+            check(texture_fetch(ring,0).format==alias_expected[i],"M41 ReXGlue-equivalent base storage format aliases");
+        }
+        set(0x4801,0x1fb90086);set(0x4800,0x85000102); // signed W
+        set(0x4803,(0xa88u<<1)); // RGB + literal one, W unused
+        check(texture_fetch(ring,0).format==TextureFormat::rgba8,"M41 ignore signedness of unswizzled source channel");
+        set(0x4803,(0x688u<<1));
+        rejects([&]{(void)texture_fetch(ring,0,true);},"M41 actual unsupported signed conversion remains explicit");
+        try{(void)texture_fetch(ring,0,true);check(false,"M41 rich texture error");}
+        catch(const std::invalid_argument& e){check(std::string(e.what()).find("slot=0 type=2 dim=1 sign=40 fmt=6 raw=")!=std::string::npos,"M41 precise rejected texture header");}
+
 
     }
     // Host reference consumes the same indexed packet as native GXM.

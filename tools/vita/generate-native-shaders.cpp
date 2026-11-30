@@ -196,7 +196,11 @@ static bool triple_fragment(IrCompileResult& result){
 int main(int argc,char** argv){
     if(argc!=2)return 2;
     IrCompileResult clip,alpha,color,color_fragment,affine,dual,multiply,minimum,maximum,triple,poly;
-    if(!dual_vertex(clip,"clipUV")){
+    // A one-sampler vertex program must advertise one float2 TEXCOORD.
+    // Reusing the two-sampler output map made the stock texture fragment
+    // program incompatible on Vita3K (black in the perspective probe).
+    if(!compile_vertex_passthrough_varying({"clipPosition",4,0,11,0},{"clipUV",2,4,14,0},
+        IrVaryingSemantic::TexCoord,0,0,clip)){
         std::cerr<<clip.error<<"\n";return 1;
     }
     if(!compile_fragment_texture_tint_alpha_discard({"alphaCut",1,0},{"alphaTint",2},{"alphaTexture",0,0,false},0,0,alpha)){

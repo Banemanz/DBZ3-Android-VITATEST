@@ -93,16 +93,22 @@ AudioTransport::Submit AudioTransport::submit(uint32_t h,const GuestMemory& m,ui
     if(i==clients_.end())return Submit::invalid;
     if(!running_.load())return Submit::unavailable;
     if(i->second.size()>=queue_limit)return Submit::full;
-    i->second.push_back(frame);return Submit::ok;
+    i->second.push_back(frame);
+    submitted_.fetch_add(1,std::memory_order_relaxed);
+    if(std::any_of(frame.begin(),frame.end(),[](int16_t s){return s!=0;}))nonzero_.fetch_add(1,std::memory_order_relaxed);
+    return Submit::ok;
 }
 AudioTransport::Frame AudioTransport::mix(){
     std::array<int32_t,samples*2> accum{};
     std::lock_guard<std::mutex> lock(mutex_);
+    bool have_input=false;
     for(auto& client:clients_)if(!client.second.empty()){
+        have_input=true;
         auto& in=client.second.front();
         for(unsigned i=0;i<accum.size();++i)accum[i]+=in[i];
         client.second.pop_front();
     }
+    (have_input?mixed_:underruns_).fetch_add(1,std::memory_order_relaxed);
     Frame out{};
     for(unsigned i=0;i<out.size();++i)out[i]=int16_t(std::clamp(accum[i],-32768,32767));
     return out;
@@ -113,7 +119,7 @@ void AudioTransport::output_loop() noexcept {
     while(running_.load()){
         auto start=Clock::now();
         alignas(64) auto frame=mix();
-        if(sceAudioOutOutput(port_,frame.data())<0){running_.store(false);break;}
+        if(sceAudioOutOutput(port_,frame.data())<0){++output_errors_;running_.store(false);break;}
         // Vita3K may accept buffers faster than real hardware. Do not
         // spin and drain the queues unpaced when output returns immediately.
         std::this_thread::sleep_until(start+std::chrono::microseconds(5333));

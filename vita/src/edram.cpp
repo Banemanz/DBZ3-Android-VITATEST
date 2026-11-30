@@ -627,11 +627,11 @@ bool EdramBridge::present(const GpuRing& r,uint32_t physical,uint32_t w,uint32_t
     if(last_present_us_)wall_us_+=stamp-last_present_us_;
     last_present_us_=stamp;
     if(log_&&(presents_<=5||presents_%30==0)){
-        std::fprintf(log_,"GPU FRAME %u %ux%u center=%08x sample_diff=%u/64 avg_us draw=%u submit=%u resolve=%u scanout=%u decodes=%u resolve_hits=%u wall=%llu wait=%llu waits=%u submissions=%u\n",
+        std::fprintf(log_,"GPU FRAME %u %ux%u center=%08x sample_diff=%u/64 avg_us draw=%u submit=%u resolve=%u scanout=%u decodes=%u resolve_hits=%u wall=%llu wait=%llu waits=%u submissions=%u null_tex=%u\n",
             unsigned(presents_),w,h,center,different,unsigned(draw_us_/timed_frames_),unsigned(submit_us_/timed_frames_),
             unsigned(resolve_us_/timed_frames_),unsigned(present_us_/timed_frames_),unsigned(texture_decodes()),unsigned(resolved_texture_hits()),
             (unsigned long long)(presents_>1?wall_us_/timed_frames_:0),
-            (unsigned long long)(wait_us_/timed_frames_),sync_calls_,unsigned(submissions_));
+            (unsigned long long)(wait_us_/timed_frames_),sync_calls_,unsigned(submissions_),unsigned(pending_.null_texture_bindings()));
         std::fflush(log_);draw_us_=submit_us_=resolve_us_=present_us_=wall_us_=wait_us_=0;timed_frames_=sync_calls_=0;
     }
     return true;
@@ -789,7 +789,7 @@ bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
     }
     if(entry)entry->age=++age_;
     const bool rb_swap=!depth_resolve&&(info&(1u<<24))!=0;
-    const bool identity=!depth_resolve&&!rb_swap&&!rect.x0&&!rect.y0&&rect.x1==spec.width&&rect.y1==spec.height&&
+    const bool identity=!depth_resolve&&!rect.x0&&!rect.y0&&rect.x1==spec.width&&rect.y1==spec.height&&
                         pitch==spec.width&&h==spec.height;
     std::shared_ptr<const Texture> captured;
     Texture fallback;
@@ -813,6 +813,11 @@ bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
     // 8-pixel resolve alignment guarantees four-pixel contiguous segments.
     // One tiled-address calculation per 16 bytes; common 8-in-32 mode
     // becomes four word byte swaps, with no per-byte scattered stores.
+    // An RB-swapped resolve followed by a compensating fetch swizzle
+    // is still an identity view of the captured GXM image. Register
+    // that view under the exact physical bytes and composed swizzle.
+    // Other fetch swizzles still decode normally.
+    if(rb_swap)dest.swizzle=0x60a;
     const bool unchanged=identity&&pending_.unchanged_resolve(dest,out,span,image);
     if(!unchanged)pack_resolve_rgba8(out,span,image,tiled_pitch,{rect.x0,rect.y0,rect.x1,rect.y1},dest.endian,rb_swap);
     if(identity)pending_.remember_resolve(dest,out,span,std::move(captured));

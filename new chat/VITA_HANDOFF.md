@@ -2045,3 +2045,42 @@ Runtime 291/291, graphics 519/519, Python 11, legacy ALU 32138,
 ARM math 124584 and native backing shim passed. ARM ELF32 hard-float,
 archive verified. Linux synthetic 9-tap 281037→61418 us exact,
 11108 us 4x-axis preview. These are not measured emulator FPS.
+
+## M41 — recovery build and native coverage contract
+
+M40 emulator regression: green loading background gone, movie/title center
+black, explicit unsupported texture descriptor after ~1890 swaps. User
+requests native port architecture, fixed-target GXM optimization, and
+systematic reference-based implementation instead of repeated single-draw
+fixes. M41 recovery fixes descriptor nulls/active fetches/storage aliases,
+sampled scalar+SIMD oracle checks, conservative depth materialization,
+single-UV GXP vertex input, exact mixed sampler profiles, swapped resolve
+cache and audio telemetry. ARM conditional shaders retain interpreter
+until parity is proven. No claims of visual restoration or FPS improvement
+without Vita3K testing.
+
+Read `vita/README.md` M41 coverage contract: verified Android Renut XDK
+D3D hook map, owner-local shader extraction, ReXGlue frontend/resource
+semantics, open-shacccg GXP/USSE and Vita3K translator for parity.
+Next structural work is native D3D interception + GPU-resident resource
+lifetime + generalized shader backend, preserving PM4 fallback, not
+another collection of bespoke shader exceptions. The new audit
+`tools/vita/audit-shader-coverage.cpp` identifies corpus operation
+families across four uniform/BOOL environments; 34/34 VS, 72/72 PS,
+15 ALU-only, 30 1–3 independent reads, 24 4+ independent reads, 3
+dependent-coordinate, 46 special math, 20 with 12–13 baseline fetches.
+This is synthetic frontend coverage, not GPU parity or complete runtime
+shader discovery. Current extraction count differs from Renut's 74 PS
+inventory; reconcile owner-local extraction before claiming coverage.
+
+Private M41 build: out/vita/m41-release/VitaRecompProbe.vpk;
+VitaRecomp-M41-Local-AOT.vpk, 5582512 bytes,
+SHA256 3006e471d4a63df70f725f29b805258b8c16f9fe0c3602f121ae2c47a380e2b7.
+Runtime 291/291, loader/graphics 541/541, Python 11, ARM math 124584,
+native backing all passed. Host fixtures out/vita/m41-host; exact owner
+AOT objects reused from M40 (45 objects, 17 explicit traps). Preserve
+original disc verification and all private-input exclusions. Source-only
+PR; no game input, extracted shader corpus, generated AOT objects,
+private logs or VPK published. Field log to request: GPU NULL TEX / GPU
+DRAW REJECT raw descriptor, GPU FRAME center/resolve_hits, FRAGMENT
+validation counts, mixed GPU profiles, AUDIO nonzero/underrun/error counters.

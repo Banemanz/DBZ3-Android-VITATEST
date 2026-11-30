@@ -10,6 +10,7 @@
 #include <exception>
 #include <cfenv>
 #include <cstring>
+#include <atomic>
 #ifdef __vita__
 #include <psp2/kernel/cpu.h>
 #include <psp2/kernel/threadmgr.h>
@@ -281,7 +282,8 @@ void validate(const Frame& f){
                 for(unsigned j=0;j<16;++j)if(p.varying_mask&(1u<<j))for(float a:v.varying[j])
                     if(!std::isfinite(a)||std::abs(a)>1e15f)throw std::invalid_argument("invalid shader varying");
             }
-            if(p.pixel)for(unsigned j=0;j<32;++j)if(p.pixel->texture_mask&(1u<<j)){
+            const auto live_textures=p.pixel?active_texture_mask(*p.pixel,p.uniforms):0u;
+            if(p.pixel)for(unsigned j=0;j<32;++j)if(live_textures&(1u<<j)){
                 const auto& tex=p.samplers[j].texture;
                 if(!tex||std::find(f.textures.begin(),f.textures.end(),tex)==f.textures.end())
                     throw std::invalid_argument("unbound programmable sampler");
@@ -449,6 +451,53 @@ ShaderVec program_sample(const void* context,unsigned slot,float u,float v,int m
     return {c.r/255,c.g/255,c.b/255,c.a/255};
 }
 }
+namespace {
+std::atomic<uint32_t> validation_checked{},validation_scalar_rejects{},validation_simd_rejects{};
+bool equivalent_fragment(const ShaderVec& a,const ShaderVec& b,uint8_t mask){
+    for(unsigned k=0;k<4;++k)if(mask&(1u<<k)){
+        if(a[k]==b[k]||(std::isnan(a[k])&&std::isnan(b[k])))continue;
+        if(!std::isfinite(a[k])||!std::isfinite(b[k])||
+            std::abs(a[k]-b[k])>2e-6f*std::max(1.f,std::max(std::abs(a[k]),std::abs(b[k]))))return false;
+    }
+    return true;
+}
+}
+FragmentValidationStats fragment_validation_stats() noexcept{
+    return {validation_checked.load(std::memory_order_relaxed),validation_scalar_rejects.load(std::memory_order_relaxed),validation_simd_rejects.load(std::memory_order_relaxed)};
+}
+FragmentValidation validate_draw_fragment(const ProgrammableDraw& p,const FragmentPlan& plan){
+    if(!p.pixel||p.vertices.empty())return {};
+    ++validation_checked;
+    // Test real texture contents and uniforms at vertex, edge and interior
+    // locations. The original interpreter receives all live interpolators,
+    // not the compiler's liveness-pruned inputs. No guest/GPU mutation.
+    std::vector<float> scalar_scratch;std::vector<ShaderVec> vector_scratch;
+    ShaderBindings bindings{&p.uniforms,&p,nullptr,program_sample};
+    bool scalar=true,simd=!plan.may_discard;
+    try{
+        for(unsigned batch=0;batch<3;++batch){
+            std::array<ShaderVaryings,4> in{};
+            for(unsigned k=0;k<4;++k){
+                const size_t i=(batch*4+k)%p.vertices.size(),j=(i+1)%p.vertices.size(),l=(i+2)%p.vertices.size();
+                for(unsigned r=0;r<16;++r)if(p.varying_mask&(1u<<r))for(unsigned c=0;c<4;++c){
+                    const float a=p.vertices[i].varying[r][c],b=p.vertices[j].varying[r][c],d=p.vertices[l].varying[r][c];
+                    in[k][r][c]=batch==0?a:a==b&&b==d?a:batch==1?(a+b)*.5f:a*.23f+b*.31f+d*.46f;
+                }
+            }
+            std::array<ShaderVec,4> vec{};std::array<uint8_t,4> vec_mask{};
+            if(simd)plan.evaluate4(bindings,in,vector_scratch,vec,vec_mask);
+            for(unsigned k=0;k<4;++k){
+                auto want=execute_program(*p.pixel,bindings,0,&in[k]);bool discarded=false;uint8_t mask=0;
+                auto got=plan.evaluate(bindings,in[k],scalar_scratch,&discarded,&mask);
+                if(discarded!=want.discarded||(!discarded&&(mask!=want.color_mask||!equivalent_fragment(got,want.color,mask))))scalar=false;
+                if(simd&&(vec_mask[k]!=mask||!equivalent_fragment(vec[k],got,mask)))simd=false;
+            }
+        }
+    }catch(const std::invalid_argument&){scalar=false;simd=false;}
+    if(!scalar)++validation_scalar_rejects;
+    if(!simd&&!plan.may_discard)++validation_simd_rejects;
+    return {scalar,scalar&&simd};
+}
 std::optional<FragmentPlan> prepare_draw_fragment(const ProgrammableDraw& p,bool fold_solid_textures){
     if(!p.pixel||p.vertices.empty())return {};
     FragmentSpecialization spec;
@@ -613,14 +662,14 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
         if(!preserve)writes.assign(pixels.size(),0xff1fu); // explicit reset of all planes
         else if(writes.size()!=pixels.size())writes.assign(pixels.size(),0);
     }else writes.clear();
-    struct P {float x,y,z,iw,u,v;Pixel c;ShaderVaryings varying;float u2,v2,u3,v3;};
+    struct P {float x,y,z,iw,u,v;Pixel c;ShaderVaryings varying{};float u2,v2,u3,v3;};
     auto convert=[&](const Clip& v,const std::optional<Viewport>& vp){float iw=1/v.w;
         if(!vp)return P{(v.x*iw+1)*.5f*w,(1-v.y*iw)*.5f*h,v.z*iw,iw,v.u,v.v,v.c,v.varying,v.u2,v.v2,v.u3,v.v3};
         return P{v.x*iw*vp->xs+vp->xo,v.y*iw*vp->ys+vp->yo,v.z*iw*vp->zs+vp->zo,iw,v.u,v.v,v.c,v.varying,v.u2,v.v2,v.u3,v.v3};};
     auto edge=[](const P& a,const P& b,float x,float y){return (x-a.x)*(b.y-a.y)-(y-a.y)*(b.x-a.x);};
     // Constant fragment output depends only on immutable per-draw bindings,
     // not screen position. It can be evaluated once, including discard.
-    struct ConstantFragment {bool eligible=false,ready=false,discarded=false;Pixel color{};ShaderVaryings input{};std::shared_ptr<const FragmentPlan> plan;std::vector<float> scratch;std::vector<ShaderVec> batch_scratch;};
+    struct ConstantFragment {bool eligible=false,ready=false,discarded=false,simd=false;Pixel color{};ShaderVaryings input{};std::shared_ptr<const FragmentPlan> plan;std::vector<float> scratch;std::vector<ShaderVec> batch_scratch;};
     auto triangle=[&](P a,P b,P c,const Draw& d,const Texture* tex,const Texture* tex2,const Texture* tex3,ConstantFragment& constant,int top,int bottom){
         float area=edge(a,b,c.x,c.y);if(std::abs(area)<1e-6f)return;
         // Screen-space clockwise gives a negative edge area (Y down).
@@ -654,7 +703,7 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
         // Only batch pixels where no early test can suppress a texture
         // read and no fragment may discard. The four lanes remain covered
         // by the same triangle and ordinary raster writes stay in order.
-        const bool batch=constant.plan&&!constant.eligible&&!constant.plan->may_discard&&
+        const bool batch=constant.simd&&constant.plan&&!constant.eligible&&!constant.plan->may_discard&&
             constant.plan->nodes.size()>=32&&d.depth==Depth::always&&st.test==Depth::always&&!d.alpha_test;
         std::array<ShaderVec,4> batch_colors{};
         std::array<uint8_t,4> batch_masks{};
@@ -724,7 +773,7 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                             color=batch_colors[x-batch_x];color_mask=batch_masks[x-batch_x];
                         }else{
                             bool covered=batch&&x+3<=maxx;
-                            std::array<ShaderVaryings,4> inputs;
+                            std::array<ShaderVaryings,4> inputs{};
                             if(covered){
                                 interpolate(inputs[0],wa,wb,wc);
                                 for(unsigned k=1;k<4;++k){
@@ -741,7 +790,7 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                                 batch_x=x;batch_y=y;
                                 color=batch_colors[0];color_mask=batch_masks[0];
                             }else{
-                                ShaderVaryings varying;
+                                ShaderVaryings varying{};
                                 if(!constant.eligible)interpolate(varying,wa,wb,wc);
                                 const auto& input=constant.eligible?constant.input:varying;
                                 if(constant.plan){
@@ -877,7 +926,29 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
         if(d.programmable){
             const auto& p=*d.programmable;
             constant.eligible=true;
-            if(compile_fragments&&p.pixel){auto plan=prepare_draw_fragment(p);if(plan)constant.plan=std::make_shared<const FragmentPlan>(std::move(*plan));}
+            if(compile_fragments&&p.pixel){
+                auto plan=prepare_draw_fragment(p);
+                if(plan){
+                    auto checked=validate_draw_fragment(p,*plan);
+                    // M40's newly compiled guarded/conditional export
+                    // paths have not passed a real ARM pixel differential
+                    // across a full frame. Keep their interpreter oracle
+                    // as the default until a visible regression-free run.
+                    const bool conditional=std::any_of(p.pixel->clauses.begin(),p.pixel->clauses.end(),
+                        [](const auto& c){return (c.kind&3)==2;})||
+                        std::any_of(p.pixel->ops.begin(),p.pixel->ops.end(),
+                        [](const auto& op){return op.fetch?bool(op.b>>31):bool(op.b&(1u<<28));});
+#ifdef __vita__
+                    if(conditional)checked={false,false};
+#else
+                    (void)conditional;
+#endif
+                    if(checked.scalar){
+                        constant.plan=std::make_shared<const FragmentPlan>(std::move(*plan));
+                        constant.simd=checked.simd;
+                    }
+                }
+            }
             const auto mask=p.pixel?(p.varying_mask&(constant.plan?constant.plan->inputs:p.pixel->input_read_mask)):0;
             for(unsigned j=0;j<16;++j)if(mask&(1u<<j)){
                 constant.input[j]=p.vertices.front().varying[j];

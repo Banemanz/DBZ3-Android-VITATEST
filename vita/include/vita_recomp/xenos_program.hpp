@@ -40,6 +40,7 @@ struct ShaderProgram {
 };
 std::shared_ptr<const ShaderProgram> decode_program(const GpuRing::Shader&,bool vertex,std::string& error,bool audit_unpatched=false);
 ShaderUniforms shader_uniforms(const GpuRing&,bool vertex);
+uint32_t active_texture_mask(const ShaderProgram&,const ShaderUniforms&) noexcept;
 // Shader environments supplied by the draw bridge and CPU rasterizer.
 // Callbacks operate on immutable, validated resource backing.
 struct ShaderBindings {

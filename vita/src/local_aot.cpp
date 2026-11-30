@@ -71,7 +71,7 @@ void run_local_aot(const std::string& root,const std::string& destination,render
         size_t native=size_t(info.size_user);
         size_t available=(native>24*mib?native-24*mib:0)+56*mib;
         budget=std::clamp(available,native>=192*mib?256*mib:160*mib,288*mib);
-        if(log)std::fprintf(log,"NATIVE FREE USER RAM %u bytes\n",unsigned(native));
+        if(log)std::fprintf(log,"NATIVE FREE USER RAM %u bytes\nNATIVE FREE CDRAM %u bytes\n",unsigned(native),unsigned(info.size_cdram>0?info.size_cdram:0));
     }
 #endif
     auto exec=std::make_unique<Exec>(budget);

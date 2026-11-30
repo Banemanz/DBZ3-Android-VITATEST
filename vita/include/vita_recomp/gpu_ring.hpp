@@ -82,6 +82,8 @@ private:
     uint32_t address_=0,capacity_=0,read_=0,write_=0,writeback_=0,frequency_=0,since_writeback_=0;
     bool installed_=false,vblank_=false;
     uint64_t presented_frames_=0;
+    // Xenos CP bin predicate state. It spans nested indirect buffers.
+    uint64_t bin_mask_=0xffffffffull,bin_select_=0xffffffffull;
     uint32_t mapped(uint32_t p,uint32_t bytes,bool writable)const;
     uint32_t available()const;
     uint32_t word(uint32_t offset)const;

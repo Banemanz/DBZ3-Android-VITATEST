@@ -30,10 +30,27 @@ void check(int code,const char* operation){
 enum class Map {data,vertex,fragment};
 struct Block {
     SceUID uid=-1;void* data=nullptr;uint32_t bytes=0,offset=0;Map map=Map::data;bool mapped=false;
-    Block(uint32_t requested,SceKernelMemBlockType type,Map m,SceGxmMemoryAttribFlags attr):map(m){
-        uint32_t align=type==SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW?256*1024:4096;
-        bytes=(requested+align-1)&~(align-1);
-        uid=sceKernelAllocMemBlock("VitaRecompGxm",type,bytes,nullptr);
+    Block(uint32_t requested,SceKernelMemBlockType type,Map m,SceGxmMemoryAttribFlags attr,
+          bool prefer_cdram=false):map(m){
+        // Prefer dedicated GPU RAM for large render surfaces. CDRAM
+        // comes in 256 KiB blocks; avoid that overhead for small surfaces.
+        // Keep room for scanout and driver work and fall back to uncached
+        // user RAM if CDRAM is unavailable or fragmented.
+        constexpr uint32_t cdram_align=256*1024,reserve=8*1024*1024;
+        if(prefer_cdram&&m==Map::data&&requested>=cdram_align){
+            SceKernelFreeMemorySizeInfo info{};info.size=sizeof(info);
+            const uint32_t rounded=(requested+cdram_align-1)&~(cdram_align-1);
+            if(sceKernelGetFreeMemorySize(&info)>=0&&info.size_cdram>0&&
+               uint64_t(info.size_cdram)>=uint64_t(rounded)+reserve){
+                uid=sceKernelAllocMemBlock("VitaRecompGxm",SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW,rounded,nullptr);
+                if(uid>=0)bytes=rounded;
+            }
+        }
+        if(uid<0){
+            uint32_t align=type==SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW?cdram_align:4096;
+            bytes=(requested+align-1)&~(align-1);
+            uid=sceKernelAllocMemBlock("VitaRecompGxm",type,bytes,nullptr);
+        }
         check(uid,"gpu allocation");
         try{
             check(sceKernelGetMemBlockBase(uid,&data),"gpu memory base");
@@ -90,7 +107,7 @@ struct NativeTarget {
     void allocate_color(unsigned i){
         // Construct the new descriptor before dropping the prior storage;
         // exported immutable images may still own that backing.
-        auto block=std::make_shared<Block>(pitch*spec.height*4,SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::data,SCE_GXM_MEMORY_ATTRIB_RW);
+        auto block=std::make_shared<Block>(pitch*spec.height*4,SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::data,SCE_GXM_MEMORY_ATTRIB_RW,true);
         SceGxmColorSurface output{};SceGxmTexture texture{};
         check(sceGxmColorSurfaceInit(&output,SCE_GXM_COLOR_FORMAT_A8B8G8R8,SCE_GXM_COLOR_SURFACE_LINEAR,
             SCE_GXM_COLOR_SURFACE_SCALE_NONE,SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT,spec.width,spec.height,pitch,block->data),"offscreen color");
@@ -107,8 +124,8 @@ struct NativeTarget {
         for(unsigned i=0;i<2;++i)allocate_color(i);
         uint32_t dw=(spec.width+SCE_GXM_TILE_SIZEX-1)&~(SCE_GXM_TILE_SIZEX-1);
         uint32_t dh=(spec.height+SCE_GXM_TILE_SIZEY-1)&~(SCE_GXM_TILE_SIZEY-1);
-        d=std::make_unique<Block>(dw*dh*4,SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::data,SCE_GXM_MEMORY_ATTRIB_RW);
-        s=std::make_unique<Block>(dw*dh*4,SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::data,SCE_GXM_MEMORY_ATTRIB_RW);
+        d=std::make_unique<Block>(dw*dh*4,SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::data,SCE_GXM_MEMORY_ATTRIB_RW,true);
+        s=std::make_unique<Block>(dw*dh*4,SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::data,SCE_GXM_MEMORY_ATTRIB_RW,true);
         check(sceGxmDepthStencilSurfaceInit(&depth,SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24,
             SCE_GXM_DEPTH_STENCIL_SURFACE_TILED,dw,d->data,s->data),"offscreen depth");
         sceGxmDepthStencilSurfaceSetBackgroundDepth(&depth,1.f);
@@ -216,8 +233,8 @@ class Renderer {
     bool initialized=false,in_scene=false;unsigned back=0,front=1;
     std::atomic<int> display_status{0};
     Block& block(uint32_t n,SceKernelMemBlockType type=SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,
-                 Map m=Map::data,SceGxmMemoryAttribFlags attr=SCE_GXM_MEMORY_ATTRIB_RW){
-        blocks.push_back(std::make_unique<Block>(n,type,m,attr));return *blocks.back();
+                 Map m=Map::data,SceGxmMemoryAttribFlags attr=SCE_GXM_MEMORY_ATTRIB_RW,bool prefer_cdram=false){
+        blocks.push_back(std::make_unique<Block>(n,type,m,attr,prefer_cdram));return *blocks.back();
     }
     void make_pipeline(Pipeline& p,const SceGxmProgram& v,const SceGxmProgram& f,bool textured,const Pipeline* shared=nullptr){
         check(sceGxmProgramCheck(&v),"vertex shader");check(sceGxmProgramCheck(&f),"fragment shader");
@@ -297,7 +314,8 @@ public:
         }
         uint32_t dw=(width+SCE_GXM_TILE_SIZEX-1)&~(SCE_GXM_TILE_SIZEX-1);
         uint32_t dh=(height+SCE_GXM_TILE_SIZEY-1)&~(SCE_GXM_TILE_SIZEY-1);
-        auto& d=block(dw*dh*4);auto& s=block(dw*dh*4);
+        auto& d=block(dw*dh*4,SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::data,SCE_GXM_MEMORY_ATTRIB_RW,true);
+        auto& s=block(dw*dh*4,SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::data,SCE_GXM_MEMORY_ATTRIB_RW,true);
         check(sceGxmDepthStencilSurfaceInit(&depth,SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24,SCE_GXM_DEPTH_STENCIL_SURFACE_TILED,dw,d.data,s.data),"depth surface");
         sceGxmDepthStencilSurfaceSetBackgroundDepth(&depth,1.f);
         sceGxmDepthStencilSurfaceSetForceLoadMode(&depth,SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);

@@ -1215,3 +1215,54 @@ No change to original-disc verification, assets, or graphics path.
 
 **Private M22 VPK:** 5,352,928 bytes, SHA-256
 `96627d453ebe80f38bb7b7e5a3239df727c04565ba103a10ebe274f4bbd3ce1b`. Install over VRTP00001.
+
+## M23 — next observed GPU blocker and CDRAM policy
+
+M22 owner log shows no allocation failures in the heartbeat (4 VM calls,
+87,011,328 bytes committed, 86,491,136 native). Free user RAM at launch
+298,844,160 bytes; guest budget 301,989,888 bytes. Startup continues past
+the previous heap stall into a new unsupported PM4 packet after
+XNotifyGetNext on the main guest thread.
+Exact failing words:
+`c0006000 ffffffff c0006200 ffffffff c0006100 00000000 c0006300 00000000 00022080`.
+The first eight words are Xenos split bin mask/select writes and the
+final header begins a type-0 register packet (three consecutive writes).
+Reference: pinned ReXGlue command_processor.cpp / xenos.h. All six
+bin opcodes 0x50/51/60/61/62/63 now supported, combined words high then
+low; partial writes preserve other half. Type-3 predicate checks the
+64-bit intersection; false suppresses full packet side effects,
+including nested streams. Predicated XE_SWAP follows reference skip.
+Both masks start at 0x00000000ffffffff. Zero context update (0x5e)
+and address-free EVENT_WRITE (0x46; events 0,1,5,6,9,15,22)
+synchronize ordered backend work before acknowledgment. No synthetic
+occlusion or screen-extent responses. Remaining unsupported reference
+commands: 0x23 visibility, 0x5a extent, 0x5b depth sample events;
+0x58 only supports explicit shader-done data, not counter mode.
+These need actual query/counter contracts rather than stub successes.
+
+Regression fixture includes exact initial headers, bit-63 predicate,
+combined register order, nested command stream, budget continuation,
+predicated swap, bounds and pending cache flush retirement. Large GXM
+color/depth/stencil allocations prefer CDRAM where free size permits
+256 KiB rounding plus 8 MiB reserve, fallback to uncached user RAM on
+allocation failure. Existing display buffers remain CDRAM, no change
+to texture upload budgets or to AOT context/memory layouts. Initial
+log also records native free CDRAM. VitaSDK native GXM APIs compiled;
+real Vita3K/hardware not yet verified. 544p native output and 60 Hz
+remain targets, not measured throughput; full shader specialization,
+CPU resolve/retile cost, guest scheduling and native GPU retirement
+still merit optimization after first real frame. Source-only PR; keep
+the 45 existing private ARMv7 AOT objects out of Git. Original ISO
+verification and media install unchanged.
+
+Validation: Linux runtime 281/281, loader/graphics 287/287, tooling
+11/11, ARMv7 math 124,584 cases plus nondefault rounding, native
+backing shim all checks. Full native Cortex-A9 hard-float build
+completed with 45 local AOT objects, 17 fail-closed unresolved
+runtime import traps (unchanged coverage), ELF32 ARM and ZIP CRC
+verified. No actual game ISO available here; test on Vita3K is
+required to confirm the next boot stage.
+
+**Private M23 VPK:** 5,361,498 bytes, SHA-256
+`4f21a3c12df6737dd3d0931003fb66f047dc4a3104aa7f6338d8f062d4262e20`.
+Install over VRTP00001 preserving the verified installed media.

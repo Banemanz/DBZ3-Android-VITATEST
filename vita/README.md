@@ -815,3 +815,47 @@ native memblock branch with a finite memory budget and disabled heap
 fallback. It verifies successful native allocation, smaller segments
 under fragmentation, and transactional failure/recovery. It is not an
 actual Vita3K execution test.
+
+### M23 Xenos bin programming and Vita memory placement
+
+The M22 owner run reached the command stream beginning with
+`c0006000 ffffffff c0006200 ffffffff c0006100 00000000 c0006300 00000000`,
+followed by a type-0 register write. These are four writes to the
+64-bit PFP bin mask/select. Implement the split commands 0x60–0x63,
+combined high-then-low commands 0x50/0x51, and the type-3 predicate
+bit using intersection of the two masks. A false predicate consumes
+the framed packet with no state change, including skipped indirect
+buffers, writes and draws. An executing unsupported opcode still stops.
+Predicated synthetic XE_SWAP commands are skipped, following pinned
+ReXGlue behavior. Initialization resets both masks to 0x00000000ffffffff.
+The zero-context update and address-free deallocation/completion/cache
+flush events are ordered against real backend retirement. The remaining
+screen-extent, visibility and depth-sample queries need actual query
+semantics; no visible/sample values or fake frames are generated.
+
+Vita's physical RAM specification is 512 MB main + 128 MB video RAM,
+but those totals do not describe its available application memblocks.
+The M22 Vita3K report was 298,844,160 free user bytes (285 MiB) with a
+288 MiB logical guest backing budget, before the runtime's other costs.
+GXM now prefers CDRAM for large color and depth/stencil render surfaces,
+respecting 256 KiB granularity and an 8 MiB reserve, with allocation
+fallback to uncached user RAM. Retain scanout's existing CDRAM policy;
+do not switch guest backing or small texture allocations wholesale to
+CDRAM. Report free CDRAM with the initial native-user-memory report.
+This is a hardware-oriented memory placement policy, not an observed
+performance gain on hardware.
+
+At 960x544 there are 522,240 pixels (approximately 56.7% of 720p).
+The application aims to use the native GXM rasterizer and reusable
+shader/texture snapshots, not reproduce Xenos GPU timing or all of its
+eDRAM behavior. The CPU-side vertex specialization, endian conversion,
+tiled resolve readbacks, synchronous submission/retirement and guest
+scheduler may dominate frame time even with relatively light assets.
+The current renderer's shader and state subsets are still limited.
+A 60 Hz scanout target is not a claim of 60 FPS gameplay; profiling on
+real hardware will only be meaningful after valid frames are observed.
+Sources: pinned ReXGlue command_processor.cpp and xenos.h; VitaSDK
+psp2/kernel/sysmem.h and gxm.h; Sony's PCH-1000 specification
+(https://sonyinteractive.com/en/corporate/release/2011/111019b.html);
+Microsoft/IBM Xbox 360 hardware architecture presentation
+(https://old.hotchips.org/wp-content/uploads/hc_archives/hc22/HC22.23.215-1-Jensen-XBox360.pdf).

@@ -895,6 +895,58 @@ int main(int argc,char** argv){
             bool complete()const noexcept override{return done;}
         } sink;
         ring.set_draw_sink(&sink);
+        // Replay the startup bin programming sequence from a real failure.
+        // Then exercise both halves, combined writes, and predication across
+        // ring wrap, budget yields and nested command lists.
+        auto pred=[&](uint32_t op,std::initializer_list<uint32_t> args){
+            const auto start=at%64;packet(op,args);
+            auto h=mem->load<uint32_t>(v+4*start);
+            mem->store<uint32_t>(v+4*start,h|1);
+        };
+        packet(0x60,{0xffffffff});packet(0x62,{0xffffffff});
+        packet(0x61,{0});packet(0x63,{0});
+        mem->store<uint32_t>(v+4*(at++%64),0x00022080);
+        for(auto value:{0u,0x100010u,0x200020u})mem->store<uint32_t>(v+4*(at++%64),value);
+        ring.submit(at%64);
+        check(ring.pump().state==GpuRing::State::idle&&read(0x2080)==0&&read(0x2081)==0x100010&&read(0x2082)==0x200020,
+              "startup four bin packets and subsequent type-0 register write");
+        pred(0x55,{0x2303,0x5555});
+        check(ring.pump().state==GpuRing::State::idle&&read(0x2303)==0x5555,"matching low bin executes predicated command");
+        packet(0x60,{0});packet(0x61,{0x80000000});packet(0x63,{0x40000000});
+        pred(0x55,{0x2303,0x9999});pred(0x7f,{0xdeadbeef});
+        check(ring.pump().state==GpuRing::State::idle&&read(0x2303)==0x5555,
+              "disjoint high/low bits suppress writes and unsupported predicated opcode");
+        packet(0x63,{0x80000000});pred(0x55,{0x2303,0xaaaa});
+        check(ring.pump().state==GpuRing::State::idle&&read(0x2303)==0xaaaa,"bit 63 selects a predicated command");
+        packet(0x50,{0,1});packet(0x51,{1,0});pred(0x55,{0x2303,0xbbbb});
+        check(ring.pump().state==GpuRing::State::idle&&read(0x2303)==0xaaaa,"combined bin words are high then low");
+        packet(0x51,{0,1});pred(0x55,{0x2303,0xcccc});
+        check(ring.pump(3).state==GpuRing::State::budget&&read(0x2303)==0xaaaa&&
+              ring.pump().state==GpuRing::State::idle&&read(0x2303)==0xcccc,"bin state survives pump budget");
+        // Child list changes predicate state; following parent packets see it.
+        const uint32_t child[]={0xc0006200,0,0xc0015501,0x2303,0xdddd};
+        for(size_t i=0;i<sizeof(child)/sizeof(child[0]);++i)mem->store<uint32_t>(v+0x2400+uint32_t(i)*4,child[i]);
+        packet(0x3f,{p+0x2400,5});pred(0x55,{0x2303,0xeeee});
+        check(ring.pump().state==GpuRing::State::idle&&read(0x2303)==0xcccc,"nested indirect state and false predicate persist into parent");
+        packet(0x62,{1});pred(0x64,{GpuRing::swap_signature,p+0x4000,32,32});
+        check(ring.pump().state==GpuRing::State::idle&&ring.presented_frames()==0,"predicated swap never acknowledges a fake presentation");
+        auto bad=at%64;packet(0x60,{1,2});
+        check(ring.pump().state==GpuRing::State::unsupported&&ring.read_pointer()==bad,"malformed bin count remains unconsumed");
+        mem->store<uint32_t>(v+4*bad,0xc0011000);ring.pump();
+        // Event barriers do not publish state while queued work is pending.
+        sink.done=false;auto event_start=at%64;packet(0x46,{6});packet(0x5e,{0});
+        check(ring.pump().state==GpuRing::State::blocked&&ring.read_pointer()==event_start,"cache flush waits for true retirement");
+        sink.done=true;
+        check(ring.pump().state==GpuRing::State::idle&&read(0x21f9)==6,"cache flush completes and context update retires");
+        bad=at%64;packet(0x46,{21});
+        check(ring.pump().state==GpuRing::State::unsupported&&ring.read_pointer()==bad&&read(0x21f9)==6,
+              "sample-count event cannot fabricate query result");
+        mem->store<uint32_t>(v+4*bad,0xc0001000);ring.pump();
+        ring.initialize(p,5);at=0;ring.enable_writeback(p+0x1000,2);
+        pred(0x55,{0x2303,0x1234});
+        check(ring.pump().state==GpuRing::State::idle&&read(0x2303)==0x1234,"reset restores default low-bit bin state");
+        // Re-upload shaders after resetting the ring.
+        packet(0x2b,{0,3,0x11,0x22,0x33});packet(0x2b,{1,3,0x44,0x55,0x66});ring.pump();
         mem->store<uint32_t>(v+0x2200,0x00020001);
         mem->store<uint32_t>(v+0x2204,0x00040003);
         packet(0x22,{0,(4u<<16)|6u,p+0x2200,4u|(2u<<30)});

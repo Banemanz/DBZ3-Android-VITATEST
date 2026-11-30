@@ -46,6 +46,7 @@ void GpuRing::shutdown(){
     if(installed_){memory_.set_mmio({});installed_=false;}
     vblank_=false;regs_.reset();indirect_.clear();me_init_.clear();shaders_={};shader_cache_={};
     address_=capacity_=read_=write_=writeback_=frequency_=since_writeback_=0;
+    bin_mask_=bin_select_=0xffffffffull;
 }
 void GpuRing::initialize(uint32_t physical,uint32_t log2){
     if(log2<3||log2>17)throw std::invalid_argument("GPU ring size");
@@ -63,6 +64,7 @@ void GpuRing::initialize(uint32_t physical,uint32_t log2){
     init(reg_base,physical);init(reg_control,log2);init(reg_read,0);init(reg_write,0);init(reg_readback,0);
     regs_=std::move(regs);address_=address;capacity_=bytes/4;read_=write_=writeback_=frequency_=since_writeback_=0;
     indirect_.clear();me_init_.clear();shaders_={};shader_cache_={};
+    bin_mask_=bin_select_=0xffffffffull;
 }
 void GpuRing::enable_writeback(uint32_t physical,uint32_t block){
     if(!active()||block<2||block>19)throw std::invalid_argument("GPU read pointer writeback");
@@ -243,11 +245,41 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
             if(!valid_shadow(a)||!valid_shadow(b))return unsupported();
             store_register(a,word(1));store_register(b,word(2));
         }else if(type==3){
-            // Bin predication is not implemented; do not consume a command
-            // whose behavior depends on missing hardware state.
-            if(header&1)return unsupported();
             uint32_t op=(header>>8)&0x7f;
-            if(op==0x10){ /* documented NOP payload */ }
+            // ReXGlue/Xenia bin predicates apply only to type 3 packets.
+            // A false predicate retires the entire framed packet without
+            // executing any of its side effects, even inside indirect lists.
+            // The virtual XE_SWAP extension is never executed predicated.
+            if((header&1)&&(!(bin_select_&bin_mask_)||op==0x64)){
+                advance(total);consumed+=total;writeback(false);continue;
+            }
+            if(op==0x60||op==0x61||op==0x62||op==0x63){
+                if(count!=1)return unsupported();
+                auto& bits=op<0x62?bin_mask_:bin_select_;
+                uint64_t value=word(1);
+                if(op&1)bits=(bits&0xffffffffull)|(value<<32);
+                else bits=(bits&0xffffffff00000000ull)|value;
+            }else if(op==0x50||op==0x51){
+                if(count!=2)return unsupported();
+                auto& bits=op==0x50?bin_mask_:bin_select_;
+                bits=(uint64_t(word(1))<<32)|word(2);
+            }else if(op==0x5e){ // CONTEXT_UPDATE: zero is the supported context.
+                if(count!=1||word(1)||!sink_)return unsupported();
+                if(!sink_->synchronize()){writeback(false);return {State::blocked,consumed,header};}
+            }else if(op==0x46){ // Address-free EVENT_WRITE; retire before publishing.
+                if(count!=1||!sink_)return unsupported();
+                const auto event=word(1);
+                // Deallocation, context completion and cache/tile flush
+                // are satisfied by retiring all ordered native work. Events
+                // with counters, query state or memory output need real
+                // implementations; don't silently synthesize those.
+                switch(event){
+                    case 0:case 1:case 5:case 6:case 9:case 15:case 22:break;
+                    default:return unsupported();
+                }
+                if(!sink_->synchronize()){writeback(false);return {State::blocked,consumed,header};}
+                store_register(0x21f9,event);
+            }else if(op==0x10){ /* documented NOP payload */ }
             else if(op==0x3b){ // INVALIDATE_STATE: no hardware state pointers.
                 // A draw snapshots register and shader state, while texture
                 // cache hits revalidate guest contents. Retire queued work

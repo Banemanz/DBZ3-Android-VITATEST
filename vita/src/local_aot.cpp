@@ -115,6 +115,9 @@ public:
                 std::fprintf(log_,"AUDIO ready=%u submitted=%u nonzero=%u mixed=%u underruns=%u errors=%u FRAGMENT checked=%u scalar_rejects=%u simd_rejects=%u\n",
                     unsigned(kernel_.audio().healthy()),audio.submitted,audio.nonzero,audio.mixed,audio.underruns,audio.output_errors,
                     fragment.checked,fragment.scalar_rejects,fragment.simd_rejects);
+                std::fprintf(log_,"AUDIO BATCH blocks=%u native_batches=%u callbacks=%u\n",AudioTransport::output_batch,audio.batches,audio.callbacks);
+                const auto xma=XmaDevice::stats();
+                std::fprintf(log_,"XMA NATIVE work=%u decode=%u decode_us32=%u work_us32=%u\n",xma.work_calls,xma.decode_calls,xma.decode_us,xma.work_us);
                 std::fprintf(log_,"D3D HOOK block=%u/%u query=%u/%u draw=%u swap=%u resolve=%u kickoff=%u sync=%u begin=%u ring=%u/%u inline=%u/%u blocker=%u clear=%u\n",
                     d3d_fast[0].load(),d3d_calls[0].load(),d3d_fast[1].load(),d3d_calls[1].load(),
                     d3d_calls[2].load(),d3d_calls[3].load(),d3d_calls[4].load(),d3d_calls[5].load(),

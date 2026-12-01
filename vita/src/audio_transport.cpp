@@ -76,7 +76,7 @@ bool AudioTransport::start(){
     if(output_.joinable())return false; // failed native sink, explicit failure
     if(manual_){running_.store(true);return true;}
 #ifdef __vita__
-    port_=sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_MAIN,samples,48000,SCE_AUDIO_OUT_MODE_STEREO);
+    port_=sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_MAIN,samples*output_batch,48000,SCE_AUDIO_OUT_MODE_STEREO);
     if(port_<0)return false;
     int volume[2]={SCE_AUDIO_VOLUME_0DB,SCE_AUDIO_VOLUME_0DB};
     if(sceAudioOutSetVolume(port_,SceAudioOutChannelFlag(SCE_AUDIO_VOLUME_FLAG_L_CH|SCE_AUDIO_VOLUME_FLAG_R_CH),volume)<0){
@@ -103,7 +103,7 @@ uint32_t AudioTransport::add_client(){
     std::lock_guard<std::mutex> lock(mutex_);
     if(!running_.load()||clients_.size()>=client_limit||next_>UINT16_MAX)return 0;
     auto handle=0x41550000u|next_++;
-    clients_.emplace(handle,std::deque<Frame>{});
+    clients_.try_emplace(handle);
     return handle;
 }
 bool AudioTransport::remove_client(uint32_t h){
@@ -119,6 +119,10 @@ bool AudioTransport::ready(uint32_t h)const{
 size_t AudioTransport::queued(uint32_t h)const{
     std::lock_guard<std::mutex> lock(mutex_);auto i=clients_.find(h);
     return i==clients_.end()?0:i->second.size();
+}
+uint32_t AudioTransport::submissions(uint32_t h)const{
+    std::lock_guard<std::mutex> lock(mutex_);auto i=clients_.find(h);
+    return i==clients_.end()?0:i->second.submissions;
 }
 AudioTransport::Submit AudioTransport::submit(uint32_t h,const GuestMemory& m,uint32_t p){
     // Guest reads happen outside the audio queue mutex. Only the guest
@@ -136,33 +140,55 @@ AudioTransport::Submit AudioTransport::submit(uint32_t h,const GuestMemory& m,ui
     if(i==clients_.end())return Submit::invalid;
     if(!running_.load())return Submit::unavailable;
     if(i->second.size()>=queue_limit)return Submit::full;
-    i->second.push_back(frame);
+    i->second.push(frame);
     submitted_.fetch_add(1,std::memory_order_relaxed);
     if(std::any_of(frame.begin(),frame.end(),[](int16_t s){return s!=0;}))nonzero_.fetch_add(1,std::memory_order_relaxed);
     return Submit::ok;
 }
-AudioTransport::Frame AudioTransport::mix(){
-    // Move consumed frames out under the lock, then mix without blocking
-    // a producer. Silence and the common single-client path need no sum.
-    Frame out{};
-    std::array<Frame,client_limit-1> additional;
-    unsigned count=0;
+void AudioTransport::mix_into(Frame* frames,unsigned count){
+    // Consume consecutive guest blocks with a single lock acquisition.
+    // Saturate once per sample after all client contributions, preserving
+    // the old mix order and zero-filling only the genuinely empty blocks.
+    std::array<std::array<int32_t,samples*2>,output_batch> sums;
+    std::array<unsigned,output_batch> contributors{};
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        for(auto& client:clients_)if(!client.second.empty()){
-            if(count==0)out=client.second.front();
-            else additional[count-1]=client.second.front();
-            ++count;client.second.pop_front();
+        for(auto& [handle,queue]:clients_){
+            (void)handle;
+            for(unsigned n=0;n<count&&!queue.empty();++n){
+                auto& c=contributors[n];
+                if(!c)frames[n]=queue.front();
+                else {
+                    const auto& second=queue.front();
+                    auto& sum=sums[n];
+                    if(c==1)for(unsigned i=0;i<frames[n].size();++i)sum[i]=int32_t(frames[n][i])+second[i];
+                    else for(unsigned i=0;i<frames[n].size();++i)sum[i]+=second[i];
+                }
+                ++c;queue.pop();
+            }
         }
     }
-    (count?mixed_:underruns_).fetch_add(1,std::memory_order_relaxed);
-    if(count<=1)return out;
-    // Saturate once, not after each client; preserve cancellation.
-    for(unsigned i=0;i<out.size();++i){
-        int32_t sum=out[i];
-        for(unsigned j=1;j<count;++j)sum+=additional[j-1][i];
-        out[i]=int16_t(std::clamp(sum,-32768,32767));
+    unsigned filled=0;
+    for(unsigned n=0;n<count;++n){
+        const unsigned c=contributors[n];
+        if(!c){frames[n].fill(0);continue;}
+        ++filled;
+        if(c==1)continue;
+        auto& out=frames[n];
+        for(unsigned i=0;i<out.size();++i){
+            out[i]=int16_t(std::clamp(sums[n][i],-32768,32767));
+        }
     }
+    if(filled)mixed_.fetch_add(filled,std::memory_order_relaxed);
+    if(count>filled)underruns_.fetch_add(count-filled,std::memory_order_relaxed);
+}
+AudioTransport::Frame AudioTransport::mix(){
+    Frame out;mix_into(&out,1);return out;
+}
+AudioTransport::Batch AudioTransport::mix_batch(){
+    static_assert(sizeof(Batch)==sizeof(Frame)*output_batch);
+    Batch out;mix_into(out.data(),output_batch);
+    batches_.fetch_add(1,std::memory_order_relaxed);
     return out;
 }
 void AudioTransport::output_loop() noexcept {
@@ -170,11 +196,11 @@ void AudioTransport::output_loop() noexcept {
     using Clock=std::chrono::steady_clock;
     while(running_.load()){
         auto start=Clock::now();
-        alignas(64) auto frame=mix();
-        if(sceAudioOutOutput(port_,frame.data())<0){++output_errors_;running_.store(false);break;}
+        alignas(64) auto frame=mix_batch();
+        if(sceAudioOutOutput(port_,frame.front().data())<0){++output_errors_;running_.store(false);break;}
         // Vita3K may accept buffers faster than real hardware. Do not
         // spin and drain the queues unpaced when output returns immediately.
-        std::this_thread::sleep_until(start+std::chrono::microseconds(5333));
+        std::this_thread::sleep_until(start+std::chrono::microseconds(21333));
     }
 #endif
 }

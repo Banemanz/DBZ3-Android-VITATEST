@@ -182,6 +182,7 @@ class Renderer {
         bool graph=false;
         std::vector<std::shared_ptr<const Texture>> textures;
         std::vector<std::shared_ptr<Block>> native;
+        std::vector<std::shared_ptr<const CompactTexture>> compact;
     };
     std::array<Flight,flight_limit> flights{};
     unsigned flight_count=0,flight_peak=0;
@@ -308,8 +309,10 @@ class Renderer {
     size_t exported_generations=0,exported_bytes=0;
     struct GenerationCopyStats {size_t copies=0,bytes=0;};
     std::shared_ptr<GenerationCopyStats> generation_copy_stats=std::make_shared<GenerationCopyStats>();
-    size_t native_scanout=0,native_export_pending=0;
+    size_t native_scanout=0,native_export_pending=0,scanout_views=0;
+    uint64_t scanout_view_bytes=0;
     unsigned native_scanout_count[2]{},native_scanout_black[2]{};
+    uint64_t scanout_hash[2]{};unsigned scanout_hash_frames=0,scanout_alternating=0,scanout_same=0,scanout_changed=0;
     Flight* producing(void* address)noexcept{
         for(unsigned i=0;i<flight_count;++i)if(flights[i].color==address)return &flights[i];
         return nullptr;
@@ -346,7 +349,8 @@ class Renderer {
     size_t pool_direct_bindings=0,pool_saved_bytes=0;
     std::vector<std::shared_ptr<const Texture>> scene_texture_leases;
     std::vector<std::shared_ptr<Block>> scene_native_leases;
-    void clear_scene_leases()noexcept{scene_texture_leases.clear();scene_native_leases.clear();}
+    std::vector<std::shared_ptr<const CompactTexture>> scene_compact_leases;
+    void clear_scene_leases()noexcept{scene_texture_leases.clear();scene_native_leases.clear();scene_compact_leases.clear();}
     bool pooled_texture(const std::shared_ptr<const Texture>& image,SceGxmTexture& out){
         if((!pool_probe_active&&!pool_direct_enabled)||image->depth24||image->width!=texture_pitch(image->width)||!image->cpu_resident())return false;
         void* base=nullptr;size_t capacity=0;
@@ -360,6 +364,54 @@ class Renderer {
         if(sceGxmTextureInitLinear(&out,image->pixels().data(),SCE_GXM_TEXTURE_FORMAT_A8B8G8R8,image->width,image->height,0)<0)return false;
         // Keep underlying pixels alive across asynchronous submission.
         scene_texture_leases.push_back(image);++pool_direct_bindings;pool_saved_bytes+=image->pixel_count()*4;return true;
+    }
+    static constexpr std::array<SceGxmTextureFormat,unsigned(CompactProfile::count)> compact_formats{
+        SCE_GXM_TEXTURE_FORMAT_U8_000R,SCE_GXM_TEXTURE_FORMAT_U8_111R,SCE_GXM_TEXTURE_FORMAT_U8_RRRR,
+        SCE_GXM_TEXTURE_FORMAT_U8_0RRR,SCE_GXM_TEXTURE_FORMAT_U8_1RRR,SCE_GXM_TEXTURE_FORMAT_U8_R000,
+        SCE_GXM_TEXTURE_FORMAT_U8_R111,
+        SCE_GXM_TEXTURE_FORMAT_U8U8_00GR,SCE_GXM_TEXTURE_FORMAT_U8U8_GRRR,SCE_GXM_TEXTURE_FORMAT_U8U8_RGGG,
+        SCE_GXM_TEXTURE_FORMAT_U8U8_GRGR,SCE_GXM_TEXTURE_FORMAT_U8U8_00RG,SCE_GXM_TEXTURE_FORMAT_U8U8_GR,
+        SCE_GXM_TEXTURE_FORMAT_UBC1_ABGR,SCE_GXM_TEXTURE_FORMAT_UBC1_1BGR,
+        SCE_GXM_TEXTURE_FORMAT_UBC2_ABGR,SCE_GXM_TEXTURE_FORMAT_UBC2_1BGR,
+        SCE_GXM_TEXTURE_FORMAT_UBC3_ABGR,SCE_GXM_TEXTURE_FORMAT_UBC3_1BGR
+    };
+    uint32_t compact_bind_mask=0;
+    size_t compact_bindings=0,compact_misses=0;
+    uint64_t compact_uploaded_bytes=0,compact_rgba_avoided=0;
+    bool bind_compact(const std::shared_ptr<const Texture>& image,SceGxmTexture& out){
+        auto p=compact_texture(*image);
+        std::optional<CompactProfile> profile;
+        if(p)profile=p->profile;
+        else if(!image->cpu_resident()&&image->deferred&&!image->deferred->physical_view()){
+            auto source=image->deferred->view_source();
+            if(source&&source->width==image->width&&source->height==image->height)p=compact_texture(*source);
+            if(p){
+                TextureFetch f{};f.width=p->width;f.height=p->height;f.format=p->format;
+                const auto sw=image->deferred->view_swizzle();
+                for(unsigned c=0;c<4;++c){
+                    auto lane=(sw>>(3*c))&7u;
+                    if(lane<4){
+                        lane=(p->swizzle>>(3*lane))&7u;
+                        if(lane==3&&p->force_alpha)lane=5;
+                    }
+                    f.swizzle|=lane<<(3*c);
+                }
+                profile=compact_profile(f);
+            }
+        }
+        if(!p||!profile||!(compact_bind_mask&(1u<<unsigned(*profile))))return false;
+        void* base=nullptr;size_t capacity=0;
+        if(!render_storage_range(p->bytes.data(),p->bytes.size(),base,capacity)||base!=mapped_pool){
+            ++compact_misses;return false;
+        }
+        if(sceGxmTextureInitLinear(&out,p->bytes.data(),compact_formats[unsigned(*profile)],
+                                   p->width,p->height,0)<0){++compact_misses;return false;}
+        // CPU observation can release the deferred callback's payload
+        // even while this scene is in flight. Pin the byte storage itself.
+        scene_texture_leases.push_back(image);scene_compact_leases.push_back(p);
+        ++compact_bindings;compact_uploaded_bytes+=p->bytes.size();
+        if(image->pixel_count()*4>p->bytes.size())compact_rgba_avoided+=image->pixel_count()*4-p->bytes.size();
+        return true;
     }
     size_t cache_bytes=0,cache_charge=0,cache_uploads=0,cache_reuses=0;
     uint64_t frame_number=0;
@@ -428,7 +480,7 @@ class Renderer {
                 descriptors[i+1]=native->texture;scene_texture_leases.push_back(image);
                 scene_native_leases.push_back(native->storage);++alias_samples;continue;
             }
-            if(pooled_texture(image,descriptors[i+1]))continue;
+            if(bind_compact(image,descriptors[i+1])||pooled_texture(image,descriptors[i+1]))continue;
             auto found=std::find_if(cache.begin(),cache.end(),[&](const auto& t){return t.source.lock()==image;});
             if(found!=cache.end()){descriptors[i+1]=found->texture;scene_texture_leases.push_back(image);continue;}
             size_t bytes=allocation_size(*image);
@@ -645,7 +697,7 @@ public:
         // Callers select the stream AFTER all potential fences.
         auto& f=flights[flight_count++];
         f.rt=rt;f.graph=graph;f.color=output?sceGxmColorSurfaceGetData(output):nullptr;
-        f.textures.swap(scene_texture_leases);f.native.swap(scene_native_leases);
+        f.textures.swap(scene_texture_leases);f.native.swap(scene_native_leases);f.compact.swap(scene_compact_leases);
         pending_scene=true;graph_flight=graph;flight_peak=std::max(flight_peak,flight_count);
         graph_queued+=graph&&flight_count>1;
     }
@@ -805,6 +857,7 @@ public:
         for(auto& p:graph_cache)release_graph(*p);
         graph_cache.clear();
         pool_direct_enabled=probe_pooled_textures();
+        probe_compact_textures();
         if(log){std::fprintf(log,"GPU POOLED TEXTURE PROBE pass=%u\n",unsigned(pool_direct_enabled));std::fflush(log);}
         if(log){std::fprintf(log,"GPU NATIVE PROFILES clip_uv=%u alpha_cut=%u clip_alpha_cut=%u float_color=%u affine=%u clip_affine=%u dual_mask=%u affine_wide=%u clip_affine_wide=%u dual_flat_mask=%u combine_point=%u combine_point_flat=%u\n",
             unsigned(caps.clip_uv),unsigned(caps.alpha_cut),unsigned(caps.clip_alpha_cut),unsigned(caps.float_color),unsigned(caps.affine_texture),unsigned(caps.clip_affine_texture),unsigned(caps.texture_combine_mask),unsigned(caps.affine_wide),unsigned(caps.clip_affine_wide),unsigned(caps.texture_combine_flat_mask),unsigned(caps.texture_combine_point_mask),unsigned(caps.texture_combine_point_flat_mask));std::fflush(log);}
@@ -849,16 +902,21 @@ public:
     // exact point-sampled physical grid against CPU address arithmetic.
     // The producer remains an immutable native generation.
     bool grid_trial(unsigned src_aa,unsigned dst_aa,unsigned w,unsigned h,bool native,
-                    uint64_t* elapsed=nullptr,uint64_t* wait=nullptr){
+                    uint64_t* elapsed=nullptr,uint64_t* wait=nullptr,bool fine=true){
         const auto a=grid_spec(src_aa,w,h),b=grid_spec(dst_aa,w,h);
         const unsigned sx=src_aa==2,sy=src_aa!=0,dx=dst_aa==2,dy=dst_aa!=0;
         Texture pattern{a.width,a.height,RenderPixels(size_t(a.width)*a.height)};
-        for(unsigned y=0;y<a.height;++y)for(unsigned x=0;x<a.width;++x)
-            pattern.rgba[size_t(y)*a.width+x]=0xff000000u|((x*19+y*31)&255u)|(((x*7+y*17)&255u)<<8)|(((x*11+y*23)&255u)<<16);
+        for(unsigned y=0;y<a.height;++y)for(unsigned x=0;x<a.width;++x){
+            const auto px=fine?x:x/8,py=fine?y:y/8;
+            pattern.rgba[size_t(y)*a.width+x]=0xff000000u|((px*19+py*31)&255u)|(((px*7+py*17)&255u)<<8)|(((px*11+py*23)&255u)<<16);
+        }
         auto overlay=clear_frame(0);
         overlay.draws[0].color_mask=0;overlay.draws[0].depth_write=false;overlay.draws[0].depth=Depth::always;
         auto begin=PerfClock::now();
         submit(a,texture_frame(pattern),false,{},true);
+        const auto producer_pixels=snapshot(a);
+        unsigned producer_mismatch=0;
+        for(size_t n=0;n<pattern.rgba.size();++n)producer_mismatch+=producer_pixels.rgba[n]!=pattern.rgba[n];
         auto original=capture(a,true);
         EdramBacking backing;
         if(!backing.publish_color(a,original))throw std::runtime_error("grid producer publish");
@@ -882,9 +940,18 @@ public:
         if(wait)*wait=std::chrono::duration_cast<std::chrono::microseconds>(done-recorded).count();
         bool pass=!native||(grid_restore_bindings==before+1&&!logical->cpu_resident()&&!original->cpu_resident());
         const auto got=snapshot(b);
-        for(unsigned y=0;y<b.height;++y)for(unsigned x=0;x<b.width;++x)
-            pass&=got.rgba[size_t(y)*b.width+x]==pattern.rgba[size_t((y<<dy)>>sy)*a.width+((x<<dx)>>sx)];
-        discard(b);return pass;
+        unsigned mismatches=0;
+        for(unsigned y=0;y<b.height;++y)for(unsigned x=0;x<b.width;++x){
+            auto expected=producer_pixels.rgba[size_t((y<<dy)>>sy)*a.width+((x<<dx)>>sx)];
+            auto actual=got.rgba[size_t(y)*b.width+x];
+            if(actual!=expected){
+                if(!mismatches&&probe_log)std::fprintf(probe_log,"GPU GRID PIXEL src=%u dst=%u xy=%u,%u actual=%08x expected=%08x\n",src_aa,dst_aa,x,y,actual,expected);
+                ++mismatches;
+            }
+        }
+        if(probe_log&&native)std::fprintf(probe_log,"GPU GRID PARITY src=%u dst=%u producer_mismatch=%u mismatch=%u native_bind=%u\n",
+            src_aa,dst_aa,producer_mismatch,mismatches,unsigned(grid_restore_bindings==before+1));
+        discard(b);return pass&&!producer_mismatch&&!mismatches;
     }
     void probe_physical_grids(){
         if(!readback_certified)return;
@@ -892,7 +959,8 @@ public:
             const unsigned x=unsigned(int(b==2)-int(a==2)+1),y=unsigned(int(b!=0)-int(a!=0)+1);
             const unsigned bit=1u<<(x+3*y);
             bool pass=false;physical_grid_mask|=bit;
-            try{pass=grid_trial(a,b,80,32,true);}
+            try{const bool coarse=grid_trial(a,b,80,32,true,nullptr,nullptr,false);
+                const bool fine=grid_trial(a,b,80,32,true);pass=coarse&&fine;}
             catch(const std::exception& e){
                 if(in_scene)throw;
                 if(probe_log)std::fprintf(probe_log,"GPU GRID REJECT %s\n",e.what());
@@ -903,6 +971,62 @@ public:
             if(probe_log)std::fprintf(probe_log,"GPU GRID PROBE src=%u dst=%u pass=%u\n",a,b,unsigned(pass));
         }
     }
+#if !defined(VITA_RECOMP_LOCAL_AOT)
+    // Streaming source, Xenos tile/endian ingestion, real native upload,
+    // draw and finish. No game assets, host-only timing or fake FPS.
+    void benchmark_compact_ingestion(FILE* out){
+        constexpr unsigned w=640,h=480;
+        const TargetSpec spec{0,1024,320,320,240,0};
+        GuestMemory mem(8*1024*1024);PhysicalArena arena(mem);GpuRing ring(mem,arena);
+        const auto address=arena.allocate(2*1024*1024,0x20000004,0,0x1fffffff,4096);
+        if(!address)throw std::runtime_error("compact bench arena");
+        const uint32_t physical=arena.physical_address(address);
+        const auto saved=certified_compact_profiles();
+        struct Reset {uint32_t mask;~Reset(){certify_compact_profiles(mask);}} reset{saved};
+        for(auto fmt:{TextureFormat::r8,TextureFormat::rg8,TextureFormat::bc1,TextureFormat::bc2,TextureFormat::bc3}){
+            TextureFetch f{};f.physical=physical;f.width=w;f.height=h;f.pitch=w;f.tiled=true;f.endian=2;f.format=fmt;
+            f.swizzle=fmt==TextureFormat::rg8?0x908u:0x688u;
+            auto profile=compact_profile(f);if(!profile)continue;
+            auto span=texture_extent(f);
+            auto* raw=ring.physical_write(physical,span);
+            for(unsigned n=0;n<span;++n)raw[n]=uint8_t(n*11+(n/31)*17);
+            RenderPixels baseline;
+            for(bool compact:{false,true}){
+                if(compact&&!(saved&(1u<<unsigned(*profile)))){
+                    std::fprintf(out,"ingest_%u_native,320,240,0,0,0,0,0,0,0,UNAVAILABLE\n",unsigned(fmt));continue;
+                }
+                certify_compact_profiles(compact?saved:0);
+                std::array<uint64_t,7> total{},ingest{},waits{};
+                bool exact=true;auto before=full_waits;auto binds=compact_bindings;
+                for(unsigned n=0;n<total.size();++n){
+                    raw=ring.physical_write(physical,span);
+                    raw[0]=uint8_t(19*n); // fresh immutable generation
+                    const auto begin=PerfClock::now();
+                    auto image=read_texture_for_gpu(ring,f);
+                    const auto decoded=PerfClock::now();
+                    submit(spec,texture_frame(image),false);
+                    const auto recorded=PerfClock::now();finish_pending();
+                    const auto done=PerfClock::now();
+                    total[n]=std::chrono::duration_cast<std::chrono::microseconds>(done-begin).count();
+                    ingest[n]=std::chrono::duration_cast<std::chrono::microseconds>(decoded-begin).count();
+                    waits[n]=std::chrono::duration_cast<std::chrono::microseconds>(done-recorded).count();
+                    if(n==total.size()-1){
+                        auto got=snapshot(spec).rgba;
+                        if(!compact)baseline=std::move(got);else exact=got==baseline&&!image->cpu_resident();
+                    }
+                    discard(spec);
+                }
+                if(compact)exact&=compact_bindings>=binds+total.size();
+                std::sort(total.begin(),total.end());std::sort(ingest.begin(),ingest.end());std::sort(waits.begin(),waits.end());
+                std::fprintf(out,"ingest_%u_%s,320,240,7,1,%llu,%llu,%llu,%u,0,%s\n",unsigned(fmt),compact?"native":"cpu",
+                    (unsigned long long)total[3],(unsigned long long)total[6],(unsigned long long)waits[3],unsigned(full_waits-before),exact?"PASS":"FAIL");
+                if(probe_log)std::fprintf(probe_log,"BENCH COMPACT fmt=%u native=%u ingest_median_us=%llu packed_binds=%u total_median_us=%llu\n",
+                    unsigned(fmt),unsigned(compact),(unsigned long long)ingest[3],unsigned(compact_bindings-binds),(unsigned long long)total[3]);
+            }
+            std::fflush(out);
+        }
+    }
+#endif
     void benchmark_physical_grids(FILE* out){
         for(auto direction:{std::pair{2u,0u},std::pair{0u,2u}}){
             const auto [a,b]=direction;
@@ -928,6 +1052,95 @@ public:
                 std::fflush(out);
             }
         }
+    }
+    // GPU format verification, not merely descriptor construction. A
+    // failed profile remains on the exact ordinary decode/upload path.
+    void probe_compact_textures(){
+        certify_compact_profiles(0);compact_bind_mask=0;
+        if(!pool_direct_enabled||!readback_certified)return;
+        const TargetSpec spec{0,8,32,32,32,0};
+        auto lanes=[](unsigned r,unsigned g,unsigned b,unsigned a){return uint16_t(r|(g<<3)|(b<<6)|(a<<9));};
+        const uint16_t components[]={lanes(0,4,4,4),lanes(0,5,5,5),lanes(0,0,0,0),
+            lanes(0,0,0,4),lanes(0,0,0,5),lanes(4,4,4,0),lanes(5,5,5,0),
+            lanes(0,1,4,4),lanes(0,0,0,1),lanes(1,1,1,0),lanes(0,1,0,1),lanes(1,0,4,4),lanes(0,1,4,5)};
+        for(unsigned i=0;i<unsigned(CompactProfile::count);++i){
+            bool pass=false;unsigned mismatches=0;
+            try{
+                auto p=std::make_shared<CompactTexture>();p->profile=CompactProfile(i);
+                p->width=32;p->height=32;p->force_alpha=false;
+                if(i<unsigned(CompactProfile::bc1)){
+                    p->format=i<unsigned(CompactProfile::rg00)?TextureFormat::r8:TextureFormat::rg8;
+                    auto unit=texture_unit(p->format);p->pitch=32*unit;p->swizzle=components[i];
+                    p->bytes.resize(32*p->pitch);
+                    for(unsigned y=0;y<32;++y)for(unsigned x=0;x<32;++x){
+                        auto* q=p->bytes.data()+y*p->pitch+x*unit;
+                        q[0]=uint8_t((x/8)*53+(y/8)*17+13);
+                        if(unit==2)q[1]=uint8_t((x/8)*11+(y/8)*47+91);
+                    }
+                }else{
+                    unsigned n=i-unsigned(CompactProfile::bc1);
+                    p->format=TextureFormat(unsigned(TextureFormat::bc1)+n/2);
+                    p->swizzle=0x688;p->force_alpha=bool(n&1);
+                    auto unit=texture_unit(p->format);p->pitch=8*unit;p->bytes.resize(8*p->pitch);
+                    for(unsigned y=0;y<8;++y)for(unsigned x=0;x<8;++x){
+                        auto* block=p->bytes.data()+y*p->pitch+x*unit;
+                        // Distinct 565 endpoints, interpolation codes, alpha
+                        // selectors and transparent BC1 mode, all constant
+                        // across adjacent 8x8 cells for reduced-scale devices.
+                        const unsigned cell=x/2+4*(y/2);
+                        if(p->format==TextureFormat::bc2)std::fill_n(block,8,uint8_t((cell&15)*17));
+                        if(p->format==TextureFormat::bc3){
+                            block[0]=cell&1?21:211;block[1]=cell&1?231:17;
+                            uint64_t codes=0;for(unsigned a=0;a<16;++a)codes|=uint64_t(cell%8)<<(a*3);
+                            for(unsigned a=0;a<6;++a)block[a+2]=uint8_t(codes>>(8*a));
+                        }
+                        auto* c=block+(p->format==TextureFormat::bc1?0:8);
+                        uint16_t first=cell&1?0x18a3:0xf761,second=cell&1?0xd495:0x055c;
+                        c[0]=uint8_t(first);c[1]=uint8_t(first>>8);c[2]=uint8_t(second);c[3]=uint8_t(second>>8);
+                        std::fill_n(c+4,4,uint8_t((cell%4)*85));
+                    }
+                }
+                auto expected=decode_texture_linear(p->bytes.data(),p->bytes.size(),p->width,p->height,p->format,p->pitch);
+                for(auto& value:expected.rgba){
+                    if(p->force_alpha)value|=0xff000000u;
+                    value=swizzle_rgba8(value,p->swizzle);
+                }
+                auto image=make_compact_texture(p);
+                compact_bind_mask|=1u<<i;
+                auto count=compact_bindings;
+                submit(spec,texture_frame(image),false);
+                auto got=snapshot(spec);
+                for(size_t n=0;n<got.rgba.size();++n)if(got.rgba[n]!=expected.rgba[n]){
+                    if(mismatches<1&&probe_log)std::fprintf(probe_log,"GPU COMPACT PIXEL profile=%u index=%u actual=%08x expected=%08x\n",i,unsigned(n),got.rgba[n],expected.rgba[n]);
+                    ++mismatches;
+                }
+                pass=!mismatches&&compact_bindings>count&&!image->cpu_resident();
+                if(pass){
+                    auto challenge=std::make_shared<CompactTexture>(*p);
+                    for(unsigned n=0;n<challenge->bytes.size();++n)
+                        challenge->bytes[n]=uint8_t((n*137u+n/11u*29u)^0x93u);
+                    auto reference=make_compact_texture(challenge)->cpu_copy();
+                    auto actual=make_compact_texture(challenge);
+                    auto sampled=[&](std::shared_ptr<const Texture> t){
+                        auto frame=texture_frame(std::move(t));frame.draws[0].filter=Filter::linear;
+                        for(auto& vertex:frame.vertices){vertex.u+=.25f/32;vertex.v+=.25f/32;}
+                        submit(spec,frame,false);return snapshot(spec).rgba;
+                    };
+                    auto want=sampled(std::make_shared<const Texture>(std::move(reference)));
+                    auto before=compact_bindings;auto got=sampled(actual);
+                    for(size_t n=0;n<got.size();++n)mismatches+=got[n]!=want[n];
+                    pass=!mismatches&&compact_bindings>before&&!actual->cpu_resident();
+                }
+            }catch(const std::exception& e){
+                if(in_scene)throw;
+                if(probe_log)std::fprintf(probe_log,"GPU COMPACT REJECT profile=%u %s\n",i,e.what());
+            }
+            finish_pending();if(find(spec))discard(spec);
+            if(!pass)compact_bind_mask&=~(1u<<i);
+            if(probe_log)std::fprintf(probe_log,"GPU COMPACT PROBE profile=%u pass=%u mismatches=%u\n",i,unsigned(pass),mismatches);
+        }
+        certify_compact_profiles(compact_bind_mask);
+        if(probe_log){std::fprintf(probe_log,"GPU COMPACT MASK %05x\n",compact_bind_mask);std::fflush(probe_log);}
     }
     bool probe_pooled_textures(){
         // Device gate: two distinct, nonuniform CPU-authored pool textures
@@ -1362,24 +1575,47 @@ public:
                     // Certified retired native color can feed the
                     // existing nearest-neighbor CPU scanout directly.
                     // No intermediate GPU upload or RenderPixels copy.
-                    auto alias=std::find_if(aliases.begin(),aliases.end(),[&](const auto& a){return a.source.lock()==image;});
-                    if(!image->cpu_resident()&&alias!=aliases.end()){
-                        scanout_point_words(static_cast<const uint32_t*>(alias->storage->data),
-                            image->width,image->height,texture_pitch(image->width),
-                            static_cast<uint32_t*>(direct_buffers[next]->data),width,height,display_pitch);
+                    auto source=image;
+                    uint16_t swizzle=0x688;
+                    // A derived channel view is a logical alias, not a new
+                    // image. Sample its immutable backing and transform only
+                    // pixels actually sent to the display.
+                    if(!image->cpu_resident()&&image->deferred&&!image->deferred->physical_view()){
+                        auto original=image->deferred->view_source();
+                        if(original&&original->width==image->width&&original->height==image->height){
+                            source=std::move(original);swizzle=image->deferred->view_swizzle();
+                            ++scanout_views;scanout_view_bytes+=image->pixel_count()*4;
+                        }
+                    }
+                    auto* dst=static_cast<uint32_t*>(direct_buffers[next]->data);
+                    if(auto* alias=find_alias(source);!source->cpu_resident()&&alias){
+                        scanout_point_swizzled(static_cast<const uint32_t*>(alias->storage->data),
+                            source->width,source->height,texture_pitch(source->width),dst,width,height,display_pitch,swizzle);
                         ++native_scanout;
-                    }else scanout_point(*image,static_cast<uint32_t*>(direct_buffers[next]->data),width,height,display_pitch);
+                    }else scanout_point_swizzled(source->pixels().data(),source->width,source->height,source->width,
+                            dst,width,height,display_pitch,swizzle);
                 }
                 if(probe_log){
                     auto* pixels=static_cast<const uint32_t*>(direct_buffers[next]->data);
                     auto center=pixels[(height/2)*display_pitch+width/2];bool black=true;
-                    for(unsigned y=0;y<8;++y)for(unsigned x=0;x<8;++x)
-                        black&=!(pixels[size_t((2*y+1)*height/16)*display_pitch+(2*x+1)*width/16]&0xffffffu);
+                    uint64_t hash=0xcbf29ce484222325ull;
+                    for(unsigned y=0;y<8;++y)for(unsigned x=0;x<8;++x){
+                        const auto rgb=pixels[size_t((2*y+1)*height/16)*display_pitch+(2*x+1)*width/16]&0xffffffu;
+                        black&=!rgb;hash=(hash^rgb)*0x100000001b3ull;
+                    }
+                    if(scanout_hash_frames){
+                        scanout_same+=hash==scanout_hash[0];scanout_changed+=hash!=scanout_hash[0];
+                        scanout_alternating+=scanout_hash_frames>=2&&hash==scanout_hash[1]&&hash!=scanout_hash[0];
+                    }
+                    scanout_hash[1]=scanout_hash[0];scanout_hash[0]=hash;++scanout_hash_frames;
                     unsigned parity=scanout_count&1u;++native_scanout_count[parity];native_scanout_black[parity]+=black;
                     if(scanout_count<8||scanout_count%30==29){
                         std::fprintf(probe_log,"GPU SCANOUT DISPLAY frame=%u center=%08x even_black=%u/%u odd_black=%u/%u\n",scanout_count+1,center,
                             native_scanout_black[0],native_scanout_count[0],native_scanout_black[1],native_scanout_count[1]);
+                        std::fprintf(probe_log,"GPU SCANOUT CADENCE frame=%u hash=%016llx consecutive_same=%u changed=%u alternating_ab=%u\n",
+                            scanout_count+1,(unsigned long long)hash,scanout_same,scanout_changed,scanout_alternating);
                         native_scanout_count[0]=native_scanout_count[1]=native_scanout_black[0]=native_scanout_black[1]=0;
+                        scanout_same=scanout_changed=scanout_alternating=0;
                     }
                 }
                 {PerfTimer timer{scanout_wait_us};present_display(direct_buffers[next]->data);}
@@ -1852,6 +2088,9 @@ public:
     void benchmark_native(FILE* out){
         std::fprintf(out,"case,width,height,samples,scenes_per_sample,median_us,p95_us,terminal_wait_median_us,context_waits,queued,parity\n");
         benchmark_physical_grids(out);
+#if !defined(VITA_RECOMP_LOCAL_AOT)
+        benchmark_compact_ingestion(out);
+#endif
         for(const auto& shape:{std::pair{480u,272u},std::pair{640u,480u},std::pair{960u,544u}}){
             const auto [w,h]=shape;
             for(bool stress:{false,true})
@@ -1979,6 +2218,33 @@ public:
             return false;
         }
     }
+    // Approximate preview ONLY: if the full-resolution graph failed its
+    // oracle, independently compile and certify the smaller render target.
+    // A reduced pipeline has a distinct width/height certification key.
+    // Scratch is a private, nonoverlapping native target, never a guest
+    // EDRAM owner. Return its immutable sampled lease, not a CPU copy.
+    std::shared_ptr<const Texture> try_preview_graph(const TargetSpec& output,
+            const NativeGraphPacket& packet,const Frame& reduced){
+        if(targets.size()>=max_targets)return {};
+        TargetSpec scratch{0,0,packet.width,packet.width,packet.height,0};
+        const auto tiles=target_tiles(scratch);
+        if(!tiles||tiles>1024)return {};
+        bool free=false;
+        for(int base=int(2048-2*tiles);base>=0;--base){
+            scratch.color_base=uint32_t(base);scratch.depth_base=uint32_t(base)+tiles;
+            if(targets_overlap(scratch,output))continue;
+            if(std::none_of(targets.begin(),targets.end(),[&](const auto& t){return targets_overlap(scratch,t->spec);})){
+                free=true;break;
+            }
+        }
+        if(!free)return {};
+        if(!try_graph(scratch,packet,false,reduced,reduced.draws.front()))return {};
+        try{
+            auto image=capture(scratch,true);
+            discard(scratch);
+            return image;
+        }catch(...){if(find(scratch)&&!in_scene)discard(scratch);throw;}
+    }
     void clear_depth(const TargetSpec& spec,float depth_value,uint8_t stencil){
         finish_pending();prune_aliases();
         auto& t=ensure(spec,true);
@@ -2094,9 +2360,11 @@ public:
             unsigned(graph_validation_draws),unsigned(graph_flat_validations),unsigned(graph_challenges),unsigned(graph_challenge_passes));
         std::fprintf(log,"GPU NATIVE GENERATIONS exported=%u pending_exports=%u bytes=%llu cpu_copies=%u cpu_bytes=%llu direct_scanout=%u aliases=%u\n",
             unsigned(exported_generations),unsigned(native_export_pending),(unsigned long long)exported_bytes,unsigned(generation_copy_stats->copies),(unsigned long long)generation_copy_stats->bytes,unsigned(native_scanout),unsigned(aliases.size()));
+        std::fprintf(log,"GPU SCANOUT VIEWS count=%u avoided_bytes=%llu\n",unsigned(scanout_views),(unsigned long long)scanout_view_bytes);
         std::fprintf(log,"GPU PASS REPLAY graph=%u fixed=%u captures=%u pinned=%u\n",
             unsigned(graph_replays),unsigned(fixed_replays),unsigned(pass_captures),
             unsigned((graph_replay?graph_replay->storage->bytes:0)+(fixed_replay?fixed_replay->storage->bytes:0)));
+        std::fprintf(log,"GPU COMPACT INGEST mask=%05x binds=%u misses=%u bytes=%llu rgba_avoided=%llu\n",compact_bind_mask,unsigned(compact_bindings),unsigned(compact_misses),(unsigned long long)compact_uploaded_bytes,(unsigned long long)compact_rgba_avoided);
         std::fprintf(log,"GPU POOL DIRECT bindings=%u saved_upload_bytes=%llu\n",unsigned(pool_direct_bindings),(unsigned long long)pool_saved_bytes);
         std::fprintf(log,"GPU READBACK transfer_mode=%u transfers=%u recovered=%u time_us=%llu certified=%u primed_slots=%u slot_failures=%u slot_transfer=%u\n",unsigned(explicit_readback),transfer_reads,transfer_recoveries,(unsigned long long)readback_us,unsigned(readback_certified),primed_slots,slot_failures,slot_transfer_fallbacks);
         std::fprintf(log,"GPU TARGET RESIDENCY alloc=%u reuse=%u idle=%u bytes=%u\n",unsigned(target_allocations),unsigned(target_reuses),unsigned(idle_targets.size()),unsigned(idle_bytes()));
@@ -2125,7 +2393,7 @@ struct GxmBackend::Impl {
 #else
     unsigned preview_factor=0;
 #endif
-    size_t preview_draws=0;
+    size_t preview_draws=0,preview_gpu_attempts=0,preview_gpu_draws=0;
     size_t native_draws=0,cpu_draws=0,transfers=0,uniform_seeds=0,frames=0,dual_draws=0,triple_draws=0,cpu_lowered=0,fast_clears=0,clip_draws=0,alpha_draws=0,msaa_draws=0;
     NativeGraphCache material_cache;
     size_t graph_attempts=0,graph_compiled=0,graph_draws=0,graph_dep_compiled=0,graph_dep_draws=0,depth_only_elided=0,depth_only_journaled=0;uint64_t graph_us=0;
@@ -2208,6 +2476,7 @@ struct GxmBackend::Impl {
                 unsigned(unsupported_draws),unsigned(profile_rejects),unsigned(depth_rejects),unsigned(avoided_reads),
                 (unsigned long long)lower_us,(unsigned long long)cpu_us,(unsigned long long)native_us,
                 unsigned(shadow.replay_hits()),unsigned(shadow.replay_misses()),unsigned(shadow.replay_bytes()),unsigned(lattice_draws),unsigned(depth_write_only),preview_factor,unsigned(preview_draws),(unsigned long long)preview_us);
+            std::fprintf(log,"GPU PREVIEW NATIVE attempts=%u passed=%u cpu_fallback=%u\n",unsigned(preview_gpu_attempts),unsigned(preview_gpu_draws),unsigned(preview_draws-preview_gpu_draws));
             const auto& mc=material_cache.stats();
             std::fprintf(log,"GPU MATERIAL CACHE hits=%llu misses=%llu stores=%llu evictions=%llu bypass=%llu\n",
                 (unsigned long long)mc.hits,(unsigned long long)mc.misses,(unsigned long long)mc.stores,
@@ -2424,9 +2693,21 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
             uint32_t rw=0,rh=0;
             if(auto reduced=postprocess_preview(frame,frame.draws[first],spec.width,spec.height,b.preview_factor,rw,rh)){
                 PerfTimer timer{b.preview_us};
-                ReferenceSurface small;
-                reference_submit(*reduced,small,rw,rh,false);
-                auto upsample=texture_frame(std::make_shared<const Texture>(std::move(small.color)));
+                std::shared_ptr<const Texture> preview_image;
+                std::string preview_reason;
+                if(auto packet=b.material_cache.compile(*reduced,reduced->draws.front(),rw,rh,&preview_reason)){
+                    ++b.preview_gpu_attempts;
+                    try{preview_image=b.renderer.try_preview_graph(spec,*packet,*reduced);}
+                    catch(const NativeReadbackUnavailable&){/* exact reduced CPU fallback */}
+                    catch(const std::bad_alloc&){/* optional preview allocation */}
+                }
+                const bool native_preview=bool(preview_image);
+                if(!preview_image){
+                    ReferenceSurface small;
+                    reference_submit(*reduced,small,rw,rh,false);
+                    preview_image=std::make_shared<const Texture>(std::move(small.color));
+                }
+                auto upsample=texture_frame(std::move(preview_image));
                 upsample.draws.front().filter=Filter::linear;
                 auto state=b.find(spec);const bool cold=state==b.native_targets.end();
                 bool passed=true;
@@ -2441,7 +2722,7 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
                     else state->native_written(false);
                     // Full opaque color: no previous color or depth consumed.
                     b.shadow.mark_full_native_color(spec);
-                    ++b.preview_draws;++b.native_draws;
+                    ++b.preview_draws;b.preview_gpu_draws+=native_preview;++b.native_draws;
                     ++first;continue;
                 }
             }

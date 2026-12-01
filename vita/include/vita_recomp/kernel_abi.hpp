@@ -129,7 +129,11 @@ public:
         if(r.writes_r3)c.r3.u64=r.value;
         return true;
     }
+    // Extremely frequent SDK query; read the current guest KTHREAD field
+    // directly, not a constant, and preserve the normal import trace.
+    uint32_t current_process_type()const {return memory_.load<uint8_t>(thread().kthread+0x73);}
     template<class C> bool dispatch(uint16_t ordinal,C& c,std::optional<double> f1={}) {
+        if(ordinal==0x66){c.r3.u64=current_process_type();return true;}
         if(KernelFormat::supports(ordinal)){
             uint32_t value=format_.invoke(ordinal,{c.r3.u64,c.r4.u64,c.r5.u64,c.r6.u64,c.r7.u64,c.r8.u64,c.r9.u64,c.r10.u64},uint32_t(c.r1.u64));
             c.r3.u64=uint64_t(int64_t(int32_t(value)));

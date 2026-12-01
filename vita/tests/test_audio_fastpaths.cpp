@@ -72,6 +72,25 @@ int main(){
     for(auto h:{h1,h2,h3})assert(a.submit(h,mem,p)==AudioTransport::Submit::ok);
     auto mixed=a.mix();for(unsigned i=0;i<mixed.size();++i)assert(mixed[i]==std::clamp(3*int(reference[i]),-32768,32767));
     assert(a.mix()==AudioTransport::Frame{});
+    // A batched sink emits exactly the same block sequence as independent
+    // single-block pulls, including uneven client queues and silence.
+    AudioTransport b;assert(b.enable_manual_output()&&b.start());
+    const auto b1=b.add_client(),b2=b.add_client(),b3=b.add_client();
+    for(unsigned n=0;n<13;++n){
+        for(auto [ha,hb]:{std::pair{h1,b1},std::pair{h2,b2},std::pair{h3,b3}}){
+            unsigned count=(n+ha)%5;
+            for(unsigned j=0;j<count;++j){
+                assert(a.submit(ha,mem,p)==b.submit(hb,mem,p));
+            }
+        }
+        auto batch=a.mix_batch();
+        for(auto& block:batch)assert(block==b.mix());
+    }
+    assert(a.stats().batches==13&&a.submissions(h1)>1);
+    for(unsigned j=0;j<AudioTransport::queue_limit;++j)assert(b.submit(b1,mem,p)==AudioTransport::Submit::ok);
+    assert(!b.ready(b1)&&b.submit(b1,mem,p)==AudioTransport::Submit::full);
+    (void)b.mix_batch();assert(b.queued(b1)==AudioTransport::queue_limit-AudioTransport::output_batch);
+    assert(b.remove_client(b1)&&b.submissions(b1)==0);
     using Clock=std::chrono::steady_clock;
     uint32_t checksum=0;
     auto measure=[&](auto fun,unsigned count){

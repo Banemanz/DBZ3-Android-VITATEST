@@ -21,7 +21,7 @@ if [[ -n "${VITA_XMA_FFMPEG:-}" ]]; then
     ff="$VITA_XMA_FFMPEG"
     test -f "$ff/libavcodec/libavcodec.a"
     test -f "$ff/libavutil/libavutil.a"
-    "$CXX" -std=c++17 -O2 -Wno-deprecated-declarations -isystem "$ff" -isystem "$ff/src" \
+    "$CXX" -std=c++17 -O2 -ffp-contract=off -frounding-math -Wno-deprecated-declarations -I vita/include -isystem "$ff" -isystem "$ff/src" \
       -c vita/src/xma_codec.cpp -o "$OUT/xma-codec.o"
     FLAGS+=(-DVITA_RECOMP_XMA_CODEC)
     CODEC_LIBS=("$OUT/xma-codec.o" "$ff/libavcodec/libavcodec.a" "$ff/libavutil/libavutil.a" -lm)
@@ -98,3 +98,13 @@ python3 -m unittest discover -s vita/tests -p 'test_*.py' -v
     vita/src/guest_memory.cpp vita/tests/test_native_backing.cpp \
     -Wl,--wrap=memalign -o "$OUT/test-native-backing"
 "$OUT/test-native-backing"
+
+# XMA PCM conversion: scalar + synthetic NEON parity (no private audio).
+XMA_PCM_FLAGS=()
+if [[ -n "${VITA_REXSDK:-}" ]]; then
+    XMA_PCM_FLAGS=(-DVITA_RECOMP_TEST_NEON -isystem "$VITA_REXSDK/thirdparty/simde")
+fi
+"$CXX" "${FLAGS[@]}" "${XMA_PCM_FLAGS[@]}" -ffp-contract=off -frounding-math vita/tests/test_xma_pcm.cpp -o "$OUT/test-xma-pcm"
+"$OUT/test-xma-pcm"
+"$CXX" "${FLAGS[@]}" -ffp-contract=off "${OBJECTS[@]}" vita/tests/test_audio_fastpaths.cpp "${CODEC_LIBS[@]}" -o "$OUT/test-audio-fastpaths"
+"$OUT/test-audio-fastpaths"

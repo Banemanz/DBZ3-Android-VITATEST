@@ -318,6 +318,8 @@ Frame texture_frame(std::shared_ptr<const Texture> image);
 void scanout_point(const Texture&,uint32_t* dst,uint32_t w,uint32_t h,uint32_t pitch);
 void scanout_point_words(const uint32_t* source,uint32_t source_width,uint32_t source_height,uint32_t source_pitch,
                          uint32_t* destination,uint32_t width,uint32_t height,uint32_t pitch);
+void scanout_point_swizzled(const uint32_t* source,uint32_t source_width,uint32_t source_height,uint32_t source_pitch,
+                            uint32_t* destination,uint32_t width,uint32_t height,uint32_t pitch,uint16_t swizzle);
 uint32_t texture_pitch(uint32_t width);
 size_t texture_storage(const Texture&);
 const Texture& texture_for(const Frame&,uint16_t slot);

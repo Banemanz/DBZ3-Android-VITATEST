@@ -482,6 +482,18 @@ int main(int argc,char** argv){
                 check(out[y*13+11]==0xdeadbeef&&out[y*13+12]==0xdeadbeef,"scanout pitch padding");
             }
         }
+        {
+            std::vector<uint32_t> source(8*5),out(13*9,0xdeadbeef),expected(13*9,0xdeadbeef);
+            for(unsigned n=0;n<source.size();++n)source[n]=0x12345678u+n*0x09020301u;
+            for(unsigned sw:{0x688u,0x60au,0xa88u,0xa0au,0x104u})
+                for(unsigned w:{5u,11u})for(unsigned h:{3u,9u}){
+                    std::fill(out.begin(),out.end(),0xdeadbeef);std::fill(expected.begin(),expected.end(),0xdeadbeef);
+                    scanout_point_swizzled(source.data(),5,5,8,out.data(),w,h,13,uint16_t(sw));
+                    for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x)
+                        expected[y*13+x]=swizzle_rgba8(source[((2*y+1)*5/(2*h))*8+(2*x+1)*5/(2*w)],uint16_t(sw));
+                    check(out==expected,"M59 fused scanout swizzle and padded layout");
+                }
+        }
         auto pixels=reference_draw(f,64,32);
         check((pixels[16*64+12]&255)==200&&(pixels[16*64+50]>>16&255)==240,"actual independent texture draws after resource destruction");
         rejects([&]{device.release(a);},"reject stale texture handle");
@@ -1930,6 +1942,11 @@ int main(int argc,char** argv){
             }
             mem->write(v+0x4000,storage.data(),storage.size());
             rgba_exact&=read_texture(ring,f).rgba==expected_rgba;
+            for(unsigned swizzle:{0x60au,0xa88u,0xa0au,0x104u}){
+                f.swizzle=swizzle;auto got=read_texture(ring,f);
+                for(size_t n=0;n<got.rgba.size();++n)rgba_exact&=got.rgba[n]==swizzle_rgba8(expected_rgba[n],uint16_t(swizzle));
+            }
+            f.swizzle=0x688;
         }
         check(rgba_exact,"direct RGBA8 decode all endian modes, odd tails, linear/tiled macro boundaries");
         // Nonuniform R8/RG8 across odd tails, macro boundaries and
@@ -1954,6 +1971,42 @@ int main(int argc,char** argv){
             planes_exact&=read_texture(ring,f).rgba==want;
         }
         check(planes_exact,"M46 fused R8/RG8 plane decode matches independent lane mapping");
+        // Compact ingestion must retain exact pixels without expanding
+        // a plane or BC stream until the CPU explicitly reads it.
+        bool compact_exact=true,padding_exact=true;
+        certify_compact_profiles((1u<<unsigned(CompactProfile::count))-1);
+        for(auto fmt:{TextureFormat::r8,TextureFormat::rg8,TextureFormat::bc1,TextureFormat::bc2,TextureFormat::bc3})
+        for(bool tiled:{false,true})for(unsigned endian=0;endian<4;++endian)
+        for(bool packed:{false,true}){
+            f.format=fmt;f.width=fmt>=TextureFormat::bc1?32:37;f.height=fmt>=TextureFormat::bc1?16:15;
+            f.pitch=64;f.tiled=tiled;f.endian=endian;f.packed=packed;f.force_bc_alpha=false;
+            f.swizzle=0x688u;
+            // RG00: 0,1,4,4.
+            if(fmt==TextureFormat::rg8)f.swizzle=0x908u;
+            std::vector<uint8_t> storage(texture_extent(f));
+            for(unsigned n=0;n<storage.size();++n)storage[n]=uint8_t((n*131u+n/7u)^0x5a);
+            mem->write(v+0x4000,storage.data(),storage.size());
+            auto image=read_texture_for_gpu(ring,f);auto payload=compact_texture(*image);
+            compact_exact&=bool(payload)&&!image->cpu_resident();
+            if(payload)compact_exact&=payload->bytes.size()<image->pixel_count()*4;
+            NativeTextureViews views;auto view=views.get(image,0x60a);
+            compact_exact&=view&&!view->cpu_resident()&&!image->cpu_resident();
+            auto eager=read_texture(ring,f);compact_exact&=image->pixels()==eager.rgba&&image->cpu_resident();
+            // A renderer must pin payload bytes across asynchronous GPU
+            // consumption, independently of the image's lazy callback.
+            compact_exact&=payload&&!payload->bytes.empty()&&!compact_texture(*image);
+            if(view)for(size_t n=0;n<eager.rgba.size();++n)compact_exact&=view->pixels()[n]==swizzle_rgba8(eager.rgba[n],0x60a);
+            auto copy=storage;copy[copy.size()-1]^=0xff;
+            // Compare to the independently decoded image, not merely the raw bytes.
+            mem->write(v+0x4000,copy.data(),copy.size());
+            auto other=read_texture(ring,f);
+            padding_exact&=texture_bytes_equal(f,storage.data(),copy.data(),copy.size())==(other.rgba==eager.rgba);
+        }
+        // Verify all representable component permutations, including
+        // rejection of unsupported physical formats.
+        certify_compact_profiles(0);
+        check(compact_exact,"M59 compact plane/BC endian/tile/packed parity and lazy ownership");
+        check(padding_exact,"M59 padding-only cache comparison");
         // Packed base-level offsets in pixels (RGBA) or 4x4 blocks
         // (BC2). Unused bytes deliberately contain a distinct color.
         bool packed_base=true;
@@ -3347,6 +3400,35 @@ int main(int argc,char** argv){
         }
         check(render_storage_stats().used==before.used&&render_storage_stats().largest_free==before.largest_free,
               "M47 fragmented pool restores contiguous free span");
+    }
+    {
+        using namespace render;
+        // More than the old 32-entry cap, but well within the exact byte
+        // budget: repeated menu/model textures must keep their identity.
+        constexpr unsigned count=64,extent=4096;
+        GuestMemory mem(count*extent+65536);
+        PhysicalArena physical(mem);GpuRing ring(mem,physical);
+        auto v=physical.allocate(count*extent,4,0,0xffffffff,4096);
+        auto pa=physical.physical_address(v);
+        XenosDrawBridge bridge;
+        std::array<TextureFetch,count> fetch{};
+        std::array<std::shared_ptr<const Texture>,count> original{};
+        for(unsigned i=0;i<count;++i){
+            std::array<uint32_t,256> pixels;pixels.fill(0xff000000+i);
+            mem.write(v+i*extent,pixels.data(),sizeof(pixels));
+            auto& desc=fetch[i];desc.physical=pa+i*extent;desc.width=desc.height=16;desc.pitch=32;
+            desc.format=TextureFormat::rgba8;desc.swizzle=0x688;
+            original[i]=bridge.scanout(ring,desc);
+        }
+        bool exact=true;
+        for(unsigned n=0;n<30;++n)for(unsigned i=0;i<count;++i)
+            exact&=bridge.scanout(ring,fetch[i])==original[i];
+        check(exact&&bridge.texture_decodes()==count&&bridge.texture_evictions()==0&&
+            bridge.cached_texture_count()==count&&bridge.cached_texture_bytes()<1024*1024,
+            "M59.1 64-texture working set avoids old 32-entry LRU thrash");
+        const uint32_t changed=0xffaa55ff;mem.write(v,&changed,4);
+        check(bridge.scanout(ring,fetch[0])!=original[0]&&original[0]->pixels()[0]==0xff000000,
+            "M59.1 expanded cache retains immutable old texture lease after guest write");
     }
     // Optional native host preview uses the exact framebuffer renderer.
     if(argc==2){

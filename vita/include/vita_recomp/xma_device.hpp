@@ -18,6 +18,8 @@ public:
     bool read(uint32_t address,unsigned size,uint64_t& value);
     bool write(uint32_t address,unsigned size,uint64_t value);
     bool codec_available()const noexcept;
+    struct Stats {uint32_t work_calls=0,decode_calls=0,decode_us=0,work_us=0;};
+    static Stats stats() noexcept;
 private:
     struct Decoder;
     GuestMemory& memory_;

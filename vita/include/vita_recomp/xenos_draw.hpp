@@ -32,6 +32,7 @@ public:
     // Retain shader translations and hot pooled texture data under ordinary
     // pressure. Fail-safe full eviction remains available before decode.
     void trim_optional_caches() noexcept;
+    size_t cached_texture_count() const noexcept{return textures_.size();}
     size_t texture_evictions() const noexcept{return texture_evictions_;}
     size_t cached_texture_bytes() const noexcept{return texture_bytes_;}
     bool complete()const noexcept override{return !in_flight_&&frame_.draws.empty();}

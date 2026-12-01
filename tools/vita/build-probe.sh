@@ -46,7 +46,7 @@ if [[ -n "${VITA_XMA_FFMPEG:-}" ]]; then
     test -f "$ff/libavcodec/libavcodec.a"
     test -f "$ff/libavutil/libavutil.a"
     "$BIN/arm-vita-eabi-g++" -std=c++17 -O2 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
-      -fno-short-enums -Wno-deprecated-declarations -isystem "$ff" -isystem "$ff/src" \
+      -fno-short-enums -ffp-contract=off -frounding-math -Wno-deprecated-declarations -I vita/include -isystem "$ff" -isystem "$ff/src" \
       -c vita/src/xma_codec.cpp -o "$OUT/xma-codec.o"
     FLAGS+=(-DVITA_RECOMP_XMA_CODEC)
     EXTRA_SOURCES+=("$OUT/xma-codec.o")

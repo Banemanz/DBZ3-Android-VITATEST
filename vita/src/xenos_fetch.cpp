@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cmath>
 #include <stdexcept>
+#include <atomic>
+#include <mutex>
 namespace vita_recomp::render {
 namespace {
 uint32_t reg(const GpuRing& ring,uint32_t n){
@@ -242,6 +244,127 @@ TextureLayout layout(const TextureFetch& f){
 }
 }
 uint32_t texture_extent(const TextureFetch& f){return f.unbound?0:layout(f).span;}
+bool texture_bytes_equal(const TextureFetch& f,const uint8_t* a,const uint8_t* b,size_t extent){
+    if(!a||!b)return false;
+    const auto [cols,rows,unit,pitch_blocks,row_bytes,span,ox,oy]=layout(f);
+    if(extent!=span)return false;
+    if(!std::memcmp(a,b,extent))return true;
+    // An unrelated guest write to alignment padding must not cause
+    // another untile, decode, allocation, and GPU upload. Endian lanes
+    // may cross the logical endpoint; account for them explicitly.
+    const unsigned group=std::min(8u,16u/unit),xor_lane=endian_xor[f.endian];
+    for(uint32_t y=0;y<rows;++y)for(uint32_t x=0;x<cols;){
+        unsigned n=std::min(group-(x+ox)%group,cols-x);
+        auto at=f.tiled?xenos_tiled_offset(x+ox,y+oy,pitch_blocks,unit):(y+oy)*row_bytes+(x+ox)*unit;
+        unsigned count=n*unit;
+        if(uint64_t((at+count-1)|xor_lane)>=span)return false;
+        if(!(at&3)&&!(count&3)){if(std::memcmp(a+at,b+at,count))return false;}
+        else for(unsigned i=0;i<count;++i)if(a[(at+i)^xor_lane]!=b[(at+i)^xor_lane])return false;
+        x+=n;
+    }
+    return true;
+}
+namespace {
+constexpr uint16_t lanes(unsigned r,unsigned g,unsigned b,unsigned a){return uint16_t(r|(g<<3)|(b<<6)|(a<<9));}
+std::atomic<uint32_t> compact_mask{0};
+struct RegisteredCompact {
+    std::weak_ptr<const DeferredTexturePixels> owner;
+    std::weak_ptr<const CompactTexture> data;
+};
+std::mutex compact_mutex;
+std::vector<RegisteredCompact> compact_registry;
+}
+std::optional<CompactProfile> compact_profile(const TextureFetch& f) noexcept{
+    if(f.unbound||!bounded_surface(f.width,f.height))return {};
+    if(f.format==TextureFormat::r8||f.format==TextureFormat::rg8){
+        uint16_t normalized=0;
+        for(unsigned i=0;i<4;++i){
+            unsigned n=(f.swizzle>>(3*i))&7;
+            if(n>5)return {};
+            if(n<4)n=f.format==TextureFormat::r8?0:unsigned(n!=0);
+            normalized|=uint16_t(n<<(3*i));
+        }
+        if(f.format==TextureFormat::r8){
+            constexpr uint16_t table[]={lanes(0,4,4,4),lanes(0,5,5,5),lanes(0,0,0,0),
+                lanes(0,0,0,4),lanes(0,0,0,5),lanes(4,4,4,0),lanes(5,5,5,0)};
+            for(unsigned i=0;i<std::size(table);++i)if(normalized==table[i])return CompactProfile(i);
+        }else{
+            constexpr uint16_t table[]={lanes(0,1,4,4),lanes(0,0,0,1),lanes(1,1,1,0),
+                lanes(0,1,0,1),lanes(1,0,4,4),lanes(0,1,4,5)};
+            for(unsigned i=0;i<std::size(table);++i)if(normalized==table[i])return CompactProfile(unsigned(CompactProfile::rg00)+i);
+        }
+    }else if(f.format>=TextureFormat::bc1&&f.format<=TextureFormat::bc3&&
+             !(f.width%8)&&!(f.height%4)&&(f.swizzle==0x688||f.swizzle==0xa88)){
+        return CompactProfile(unsigned(CompactProfile::bc1)+2*(unsigned(f.format)-unsigned(TextureFormat::bc1))+
+            unsigned(f.force_bc_alpha||f.swizzle==0xa88));
+    }
+    return {};
+}
+void certify_compact_profiles(uint32_t mask) noexcept{compact_mask.store(mask,std::memory_order_release);}
+uint32_t certified_compact_profiles() noexcept{return compact_mask.load(std::memory_order_acquire);}
+std::shared_ptr<const Texture> make_compact_texture(std::shared_ptr<const CompactTexture> payload){
+    if(!payload)throw std::invalid_argument("missing compact payload");
+    auto image=std::make_shared<Texture>();
+    image->width=payload->width;image->height=payload->height;
+    image->deferred=std::make_shared<DeferredTexturePixels>(size_t(image->width)*image->height,[payload]{
+        auto t=decode_texture_linear(payload->bytes.data(),payload->bytes.size(),payload->width,payload->height,payload->format,payload->pitch);
+        for(auto& pixel:t.rgba){
+            if(payload->force_alpha)pixel|=0xff000000u;
+            if(payload->swizzle!=0x688)pixel=swizzle_rgba8(pixel,payload->swizzle);
+        }
+        return std::move(t.rgba);
+    });
+    {
+        std::lock_guard lock(compact_mutex);
+        std::erase_if(compact_registry,[](const auto& i){return i.owner.expired()||i.data.expired();});
+        compact_registry.push_back({image->deferred,payload});
+    }
+    return image;
+}
+std::shared_ptr<const CompactTexture> compact_texture(const Texture& t) noexcept{
+    if(t.cpu_resident()||!t.deferred)return {};
+    std::lock_guard lock(compact_mutex);
+    for(const auto& i:compact_registry)if(i.owner.lock()==t.deferred)return i.data.lock();
+    return {};
+}
+std::shared_ptr<const Texture> read_texture_for_gpu(const GpuRing& ring,const TextureFetch& f){
+    auto profile=compact_profile(f);
+    if(!profile||!(certified_compact_profiles()&(1u<<unsigned(*profile))))return std::make_shared<const Texture>(read_texture(ring,f));
+    const auto [cols,rows,unit,pitch_blocks,row_bytes,span,ox,oy]=layout(f);
+    const auto* raw=ring.physical_read(f.physical,span);
+    auto p=std::make_shared<CompactTexture>();
+    p->profile=*profile;p->format=f.format;p->width=f.width;p->height=f.height;
+    p->swizzle=uint16_t(f.swizzle);p->force_alpha=f.force_bc_alpha;
+    const bool compressed=f.format>=TextureFormat::bc1&&f.format<=TextureFormat::bc3;
+    p->pitch=(compressed?cols:texture_pitch(f.width))*unit;
+    p->bytes.resize(size_t(p->pitch)*rows);
+    const unsigned xor_lane=endian_xor[f.endian];
+    for(uint32_t y=0;y<rows;++y){
+        auto* dst=p->bytes.data()+size_t(y)*p->pitch;
+        for(uint32_t x=0;x<cols;){
+            // Each contiguous microtile run ends at both the 8-block
+            // and the byte-interleave boundary. BC uses individual blocks.
+            unsigned group=std::min(8u,16u/unit);
+            unsigned n=std::min(group-(x+ox)%group,cols-x);
+            auto at=f.tiled?xenos_tiled_offset(x+ox,y+oy,pitch_blocks,unit):(y+oy)*row_bytes+(x+ox)*unit;
+            unsigned count=n*unit;
+            if(uint64_t((at+count-1)|xor_lane)>=span)throw std::invalid_argument("compact tiled extent");
+            if(!xor_lane)std::memcpy(dst+x*unit,raw+at,count);
+            else if((at|count)&3u)for(unsigned i=0;i<count;++i)dst[x*unit+i]=raw[(at+i)^xor_lane];
+            else for(unsigned i=0;i<count;i+=4){
+                auto value=word_le(raw+at+i,f.endian);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+                std::memcpy(dst+x*unit+i,&value,4);
+#else
+                dst[x*unit+i]=uint8_t(value);dst[x*unit+i+1]=uint8_t(value>>8);
+                dst[x*unit+i+2]=uint8_t(value>>16);dst[x*unit+i+3]=uint8_t(value>>24);
+#endif
+            }
+            x+=n;
+        }
+    }
+    return make_compact_texture(std::move(p));
+}
 Texture read_texture(const GpuRing& ring,const TextureFetch& f){
     if(f.unbound)return {1,1,{0}};
     auto [cols,rows,unit,pitch_blocks,row_bytes,span,ox,oy]=layout(f);
@@ -286,7 +409,19 @@ Texture read_texture(const GpuRing& ring,const TextureFetch& f){
     }
     if(f.format==TextureFormat::rgba8||f.format==TextureFormat::d24s8){
         // RGBA8 has four adjacent pixels per 16-byte microtile segment.
-        // Bypass the intermediate linear byte image and its second copy.
+        // Combine endian permutation and descriptor swizzle during the
+        // single untile write, instead of traversing the full texture again.
+        const auto swizzle=f.format==TextureFormat::d24s8?0x688u:f.swizzle;
+        for(unsigned k=0;k<4;++k)if(((swizzle>>(3*k))&7)>5)throw std::invalid_argument("texture swizzle");
+        auto convert=[swizzle](uint32_t px){
+            switch(swizzle){
+                case 0x688:return px;
+                case 0x60a:return (px&0xff00ff00u)|((px&0xffu)<<16)|((px>>16)&0xffu);
+                case 0xa88:return px|0xff000000u;
+                case 0xa0a:return (px&0xff00u)|((px&0xffu)<<16)|((px>>16)&0xffu)|0xff000000u;
+                default:return swizzle_rgba8(px,uint16_t(swizzle));
+            }
+        };
         tex={f.width,f.height,RenderPixels(size_t(cols)*rows)};
         for(uint32_t y=0;y<rows;++y)for(uint32_t x=0;x<cols;){
             unsigned count=std::min(4u,cols-x);
@@ -294,12 +429,14 @@ Texture read_texture(const GpuRing& ring,const TextureFetch& f){
             if(uint64_t(at)+count*4>span)throw std::invalid_argument("RGBA tiled extent");
             auto dst=tex.rgba.data()+size_t(y)*cols+x;
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-            if(!f.endian)std::memcpy(dst,raw+at,count*4);
+            if(!f.endian&&swizzle==0x688)std::memcpy(dst,raw+at,count*4);
             else
 #endif
-                for(unsigned i=0;i<count;++i)dst[i]=word_le(raw+at+i*4,f.endian);
+                for(unsigned i=0;i<count;++i)dst[i]=convert(word_le(raw+at+i*4,f.endian));
             x+=count;
         }
+        if(f.format==TextureFormat::d24s8){tex.depth24=true;tex.depth_swizzle=uint16_t(f.swizzle);}
+        return tex;
     }else{
         // Apply byte-lane endian permutation to the original storage, then
         // untile individual blocks; RGB565 decoder uses big-endian words.
@@ -314,10 +451,6 @@ Texture read_texture(const GpuRing& ring,const TextureFetch& f){
             }
         }
         tex=decode_texture_linear(linear.data(),linear.size(),f.width,f.height,f.format);
-    }
-    if(f.format==TextureFormat::d24s8){
-        tex.depth24=true;tex.depth_swizzle=uint16_t(f.swizzle);
-        return tex;
     }
     // R5G6B5 Xenos stores R in the low bits and replicates B in W
     // before the descriptor swizzle; the linear decoder uses RGB565.

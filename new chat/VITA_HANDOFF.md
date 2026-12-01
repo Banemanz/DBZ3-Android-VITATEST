@@ -2380,3 +2380,32 @@ LINE_STRIP packet 0x00050083 and invalid-type retained textures. Both
 handled with original synthetic PM4/texture regression fixtures; line
 stroke raster edge rules approximate, background and crash still to be
 verified in actual title. Use M58.1 exact by default; see M58 decision log.
+
+
+## M59 — compact texture ingestion, byte leases and fused scanout
+
+Read [M59_COMPACT_TEXTURE_INGEST_AND_FUSED_SCANOUT.md](M59_COMPACT_TEXTURE_INGEST_AND_FUSED_SCANOUT.md) first.
+M58.1 trace confirmed 5466 EDRAM grid hits, 0 tile expansions and 0 actual
+color restores, but failed all native grid/channel/feedback gates.
+5300 generation copies / 4.08 GB, 2640 derived resolve views, native direct
+scanout 0. Texture decodes increased 177 -> 667 in 30 frames, draw time
+273.6ms in last window; owner still sees <1 FPS and loading flicker.
+The movie CPU decoder remains unprofiled and opener codec unverified.
+
+M59 native compact plane/BC payloads with exact per-format gates, GXM
+mapped-pool binding, independent bytes flight retention and lazy component
+views; stable RGBA fallback. Fused direct display resize and channel map,
+superseded-cache-only projection cleanup, semantic live-byte equality,
+RGBA decode fusion, sparse cadence hash and exact coarse/fine grid
+diagnostics. Asset-free benchmark adds 640x480 source ingest/GXM draw
+comparison. Source/test/docs only to PR; private AOT and game data remain
+outside GitHub. Do not treat host timing as Vita FPS, or claim an actual
+flicker/crash fix before owner test.
+
+## M59.1 continuation — batched audio, trace-directed native compilation
+See [M59.1_PROFILED_AOT_AUDIO_AND_GPU_PREVIEW.md](M59.1_PROFILED_AOT_AUDIO_AND_GPU_PREVIEW.md).
+M59 pending changes found locally were committed first; the next changes
+are M59.1. Latest owner log to 4,393 frames demonstrates major late
+fallback/texture thrashing signal, not proven codec causality. Run exact
+and Preview4 privately, preserve original-disc gate. Use the profile
+compiler script to recompile only matched hot functions from new logs.

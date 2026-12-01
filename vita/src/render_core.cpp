@@ -248,21 +248,48 @@ void scanout_point(const Texture& t,uint32_t* dst,uint32_t w,uint32_t h,uint32_t
     if(t.depth24||uint64_t(t.width)*t.height!=t.pixel_count())throw std::invalid_argument("invalid scanout image");
     scanout_point_words(t.pixels().data(),t.width,t.height,t.width,dst,w,h,pitch);
 }
-void scanout_point_words(const uint32_t* source,uint32_t sw,uint32_t sh,uint32_t stride,
-                         uint32_t* dst,uint32_t w,uint32_t h,uint32_t pitch){
+namespace {
+template<unsigned Swizzle>
+void scanout_impl(const uint32_t* source,uint32_t sw,uint32_t sh,uint32_t stride,
+                  uint32_t* dst,uint32_t w,uint32_t h,uint32_t pitch,uint16_t dynamic_swizzle){
     if(!source||!dst||!bounded_surface(sw,sh)||!bounded_surface(w,h)||stride<sw||pitch<w)
         throw std::invalid_argument("invalid scanout extent");
-    std::vector<uint32_t> columns(w);
-    for(uint32_t x=0;x<w;++x)columns[x]=uint32_t((uint64_t(2*x+1)*sw)/(2*w));
+    std::array<uint32_t,max_surface_dimension> columns{};
+    if(w!=sw)for(uint32_t x=0;x<w;++x)columns[x]=uint32_t((uint64_t(2*x+1)*sw)/(2*w));
+    auto convert=[dynamic_swizzle](uint32_t v){
+        if constexpr(Swizzle==0x688)return v;
+        else if constexpr(Swizzle==0x60a)return (v&0xff00ff00u)|((v&0xffu)<<16)|((v>>16)&0xffu);
+        else if constexpr(Swizzle==0xa88)return v|0xff000000u;
+        else if constexpr(Swizzle==0xa0a)return 0xff000000u|(v&0xff00u)|((v&0xffu)<<16)|((v>>16)&0xffu);
+        else return swizzle_rgba8(v,dynamic_swizzle);
+    };
     uint32_t prev=UINT32_MAX;
     for(uint32_t y=0;y<h;++y){
         auto row=uint32_t((uint64_t(2*y+1)*sh)/(2*h));
         auto* out=dst+size_t(y)*pitch;
         const auto* src=source+size_t(row)*stride;
         if(row==prev)std::copy_n(out-pitch,w,out);
-        else if(w==sw)std::copy_n(src,w,out);
-        else for(uint32_t x=0;x<w;++x)out[x]=src[columns[x]];
+        else if(w==sw){
+            if constexpr(Swizzle==0x688)std::copy_n(src,w,out);
+            else for(uint32_t x=0;x<w;++x)out[x]=convert(src[x]);
+        }else for(uint32_t x=0;x<w;++x)out[x]=convert(src[columns[x]]);
         prev=row;
+    }
+}
+}
+void scanout_point_words(const uint32_t* source,uint32_t sw,uint32_t sh,uint32_t stride,
+                         uint32_t* dst,uint32_t w,uint32_t h,uint32_t pitch){
+    scanout_impl<0x688>(source,sw,sh,stride,dst,w,h,pitch,0x688);
+}
+void scanout_point_swizzled(const uint32_t* source,uint32_t sw,uint32_t sh,uint32_t stride,
+                            uint32_t* dst,uint32_t w,uint32_t h,uint32_t pitch,uint16_t swizzle){
+    for(unsigned c=0;c<4;++c)if(((swizzle>>(3*c))&7)>5)throw std::invalid_argument("invalid scanout swizzle");
+    switch(swizzle){
+        case 0x688:scanout_impl<0x688>(source,sw,sh,stride,dst,w,h,pitch,swizzle);break;
+        case 0x60a:scanout_impl<0x60a>(source,sw,sh,stride,dst,w,h,pitch,swizzle);break;
+        case 0xa88:scanout_impl<0xa88>(source,sw,sh,stride,dst,w,h,pitch,swizzle);break;
+        case 0xa0a:scanout_impl<0xa0a>(source,sw,sh,stride,dst,w,h,pitch,swizzle);break;
+        default:scanout_impl<0xffff>(source,sw,sh,stride,dst,w,h,pitch,swizzle);break;
     }
 }
 uint32_t texture_pitch(uint32_t w){
@@ -976,8 +1003,8 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                             color=batch_colors[x-batch_x];color_mask=batch_masks[x-batch_x];
                         }else{
                             bool covered=batch&&x+lanes-1<=maxx;
-                            std::array<ShaderVaryings,lanes> inputs{};
                             if(covered){
+                                std::array<ShaderVaryings,lanes> inputs{};
                                 interpolate(inputs[0],wa,wb,wc);
                                 for(int k=1;k<lanes;++k){
                                     float ea=edge(b,c,x+k+.5f,y+.5f),eb=edge(c,a,x+k+.5f,y+.5f),ec=edge(a,b,x+k+.5f,y+.5f);
@@ -987,12 +1014,13 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                                     const float sum=ea+eb+ec;ea/=sum;eb/=sum;ec/=sum;
                                     interpolate(inputs[k],ea,eb,ec);
                                 }
+                                if(covered){
+                                    constant.plan->evaluate16(bindings,inputs,constant.batch_scratch,batch_colors,batch_masks);
+                                    batch_x=x;batch_y=y;batch_count=lanes;
+                                    color=batch_colors[0];color_mask=batch_masks[0];
+                                }
                             }
-                            if(covered){
-                                constant.plan->evaluate16(bindings,inputs,constant.batch_scratch,batch_colors,batch_masks);
-                                batch_x=x;batch_y=y;batch_count=lanes;
-                                color=batch_colors[0];color_mask=batch_masks[0];
-                            }else{
+                            if(!covered){
                                 ShaderVaryings varying{};
                                 if(!constant.eligible)interpolate(varying,wa,wb,wc);
                                 const auto& input=constant.eligible?constant.input:varying;
@@ -1142,7 +1170,14 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                         std::any_of(p.pixel->ops.begin(),p.pixel->ops.end(),
                         [](const auto& op){return op.fetch?bool(op.b>>31):bool(op.b&(1u<<28));});
 #ifdef __vita__
-                    if(conditional)checked={false,false};
+                    // A conditional source may have become a straight-line
+                    // specialization via uniform predicates. Only allow those
+                    // proven full exports with no residual guarded reads or
+                    // kills; the genuinely dynamic branch oracle remains.
+                    if(conditional&&(plan->may_discard||plan->color_mask!=15||
+                       plan->possible_color_mask!=15||
+                       std::any_of(plan->fetches.begin(),plan->fetches.end(),[](const auto& f){return f.guard!=UINT16_MAX;})))
+                        checked={false,false};
 #else
                     (void)conditional;
 #endif
@@ -1214,7 +1249,13 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
             }
             minx=std::clamp(minx,float(sc.left),float(sc.right));maxx=std::clamp(maxx,float(sc.left),float(sc.right));
             miny=std::clamp(miny,float(sc.top),float(sc.bottom));maxy=std::clamp(maxy,float(sc.top),float(sc.bottom));
-            if((maxx-minx)*(maxy-miny)>=65536.f&&maxy-miny>=48.f){
+            // Preview4 has only 19,200 pixels at 640x480 yet can invoke a
+            // long guest pixel program at every one. Use shaded work, not
+            // output pixels alone, to decide whether native CPU cores help.
+            const size_t cost=d.programmable&&d.programmable->pixel?
+                (constant.plan?constant.plan->nodes.size():d.programmable->pixel->ops.size()*8):1;
+            const float area=(maxx-minx)*(maxy-miny);
+            if((area>=65536.f||(cost>=32&&area>=4096.f))&&maxy-miny>=48.f){
                 if(auto* pool=raster_pool()){
                     const int split1=int(miny+(maxy-miny)/3),split2=int(miny+(maxy-miny)*2/3);
                     const int rows[]={int(sc.top),split1,split2,int(sc.bottom)};

@@ -86,7 +86,11 @@ uint32_t KernelAbi::trace_begin(const char* name,uint32_t lr,const std::array<ui
         progress_.import.store(name,std::memory_order_relaxed);
         progress_.lr.store(lr,std::memory_order_relaxed);
         progress_.imports.store(ticket,std::memory_order_relaxed);
-        publish_progress(2);
+        // Import hot path: maintain the complete bounded crash history,
+        // but sample GPU/wait telemetry at checkpoints and MMIO only.
+        progress_.thread.store(r.thread,std::memory_order_relaxed);
+        progress_.phase.store(2,std::memory_order_relaxed);
+        progress_.sequence.fetch_add(1,std::memory_order_release);
     }
 #ifndef __vita__
     if(observer_)observer_(name);
@@ -97,7 +101,7 @@ void KernelAbi::trace_end(uint32_t ticket,uint32_t r3)noexcept{
     if(!ticket)return;
     auto& r=import_trace_[(ticket-1)%import_trace_.size()];
     if(r.sequence==ticket){r.result=r3;r.returned=true;}
-    publish_progress(1);
+    progress_.phase.store(1,std::memory_order_relaxed);
 }
 void KernelAbi::dump_import_trace(FILE* f)const noexcept{
     if(!f||!trace_sequence_)return;
@@ -382,18 +386,27 @@ uint32_t KernelAbi::register_audio(uint32_t desc,uint32_t out){
         if(wrapper){
             memory_.store<uint32_t>(wrapper,arg);
             auto status=create_worker({0,0,0,0,routine,0,0},[this,h,routine,wrapper]{
-                // Fill on demand; the device thread consumes only host copies.
+                // Produce at most one native output batch per turn, rather
+                // than scheduling another guest thread after every 256
+                // samples. Recompiled checkpoints still allow preemption.
                 while(audio_.registered(h)&&audio_.healthy()){
-                    if(audio_.ready(h)){
-                        auto before=audio_.queued(h);
+                    unsigned produced=0;
+                    for(;produced<AudioTransport::output_batch&&audio_.ready(h);++produced){
+                        const auto before=audio_.submissions(h);
+                        audio_.note_callback();
                         run_(routine,{wrapper,0,0,0});
-                        if(!audio_.registered(h))break;
-                        if(audio_.queued(h)>before){scheduler_.yield();continue;}
+                        if(!audio_.registered(h)||audio_.submissions(h)==before)break;
                     }
-                    // A finite poll also allows the scheduler to wake if all
-                    // other guest threads are blocked and native output drains.
-                    scheduler_.wait([]()->std::optional<uint32_t>{return {};},
-                        GuestScheduler::after_ticks(53330),0);
+                    if(!audio_.registered(h)||!audio_.healthy())break;
+                    if(produced==AudioTransport::output_batch){scheduler_.yield();continue;}
+                    // A full queue becomes runnable immediately on the next
+                    // scheduler pump after consumption. If the guest callback
+                    // could not produce a block, don't spin on ready().
+                    const bool full=!audio_.ready(h);
+                    scheduler_.wait([this,h,full]()->std::optional<uint32_t>{
+                        if(!audio_.registered(h)||!audio_.healthy()||(full&&audio_.ready(h)))return 0u;
+                        return {};
+                    },GuestScheduler::after_ticks(53330),0);
                 }
                 audio_.remove_client(h);pool_.release(wrapper);return 0u;
             });

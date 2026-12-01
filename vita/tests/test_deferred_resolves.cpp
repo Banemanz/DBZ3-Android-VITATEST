@@ -91,6 +91,16 @@ void alternate_views(){
     const auto guest=arena.allocate(span,0x20000004,0,0x1fffffff,4096);
     check(guest!=0,"alternate view memory");const auto p=arena.physical_address(guest);
     auto a=pattern(w,h,18);XenosDrawBridge bridge;
+    {
+        auto first=pattern(w,h,7),next=pattern(w,h,9);
+        auto dst=fetch(p,w,h,0,false);dst.swizzle=0x60a;
+        auto src=fetch(p,w,h,0,false);auto key=resolve_projection_key(src);
+        check(ring.defer_physical_write(p,span,key,first,writer),"M59 install old generation");
+        auto view=bridge.scanout(ring,dst);std::weak_ptr<const Texture> lifetime=view;
+        view.reset();
+        check(ring.defer_physical_write(p,span,key,next,writer),"M59 install replacement generation");
+        check(bridge.scanout(ring,src)==next&&lifetime.expired(),"M59 retire cache-only projected channel generation");
+    }
     for(unsigned from=0;from<4;++from)for(bool rb:{false,true})
         for(unsigned to=0;to<4;++to)for(unsigned swizzle:{0x688u,0x60au,0xa20u,0x900u,0x053u}){
             auto src=fetch(p,w,h,from,rb),dst=fetch(p,w,h,to,false);dst.swizzle=swizzle;
@@ -491,6 +501,71 @@ void bench_changed_grid(){
              <<": force_expand_us="<<eager.first<<" tile_supersede_us="<<lazy.first
              <<" retired_tiles="<<lazy.second<<" final_decode=exact\n";
 }
+void bench_ingest(const char* screenshot){
+    constexpr unsigned w=640,h=480,n=40;
+    GuestMemory mem(8*1024*1024);PhysicalArena arena(mem);GpuRing ring(mem,arena);
+    auto address=arena.allocate(2*1024*1024,0x20000004,0,0x1fffffff,4096);
+    check(address!=0,"M59 ingest arena");
+    const auto physical=arena.physical_address(address);
+    certify_compact_profiles((1u<<unsigned(CompactProfile::count))-1);
+    for(auto fmt:{TextureFormat::r8,TextureFormat::rg8,TextureFormat::bc1,TextureFormat::bc2,TextureFormat::bc3}){
+        TextureFetch f{};f.physical=physical;f.width=w;f.height=h;f.pitch=w;f.tiled=true;f.endian=2;f.format=fmt;
+        f.swizzle=fmt==TextureFormat::rg8?0xb08u:0x688u;
+        const auto span=texture_extent(f);auto* raw=ring.physical_write(physical,span);
+        std::memset(raw,0,span);
+        auto unit=texture_unit(fmt);auto bw=fmt>=TextureFormat::bc1?4u:1u;
+        if(bw==1){
+            for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x){
+                auto at=xenos_tiled_offset(x,y,w,unit);
+                unsigned color=(x*191/w+y*63/h+((x/32+y/32)%2)*19)&255;
+                raw[at^3]=uint8_t(color);
+                if(unit==2)raw[(at+1)^3]=uint8_t((y*191/h+x*63/w)&255);
+            }
+        }else for(unsigned k=0;k<span;++k)raw[k]=uint8_t(k*13+k/11*7);
+        uint64_t slow=0,fast=0;size_t packed=0;
+        std::shared_ptr<const Texture> lazy;
+        Texture eager;
+        for(unsigned i=0;i<n;++i){
+            raw[0]=uint8_t(i*19);
+            auto start=std::chrono::steady_clock::now();
+            eager=read_texture(ring,f);
+            auto stop=std::chrono::steady_clock::now();
+            slow+=std::chrono::duration_cast<std::chrono::microseconds>(stop-start).count();
+            start=std::chrono::steady_clock::now();
+            lazy=read_texture_for_gpu(ring,f);auto payload=compact_texture(*lazy);
+            stop=std::chrono::steady_clock::now();
+            fast+=std::chrono::duration_cast<std::chrono::microseconds>(stop-start).count();
+            check(payload&&!lazy->cpu_resident(),"M59 unexpanded GPU payload");
+            packed=payload->bytes.size();
+        }
+        check(eager.rgba==lazy->pixels(),"M59 exact fallback from compact ingestion");
+        std::cout<<"M59 INGEST fmt="<<unsigned(fmt)<<" "<<w<<"x"<<h<<" host_eager_total_us="<<slow
+            <<" compact_total_us="<<fast<<" iterations="<<n<<" rgba_bytes="<<w*h*4<<" compact_bytes="<<packed<<" parity=exact\n";
+        if(screenshot&&fmt==TextureFormat::rg8){
+            auto file=std::string(screenshot)+".m59-ingest.ppm";
+            std::ofstream out(file,std::ios::binary);out<<"P6\n"<<w*2<<" "<<h<<"\n255\n";
+            for(unsigned y=0;y<h;++y)for(unsigned p=0;p<2;++p)for(unsigned x=0;x<w;++x){
+                const auto c=(p?lazy->pixels():eager.rgba)[size_t(y)*w+x];
+                const char rgb[]={char(c),char(c>>8),char(c>>16)};out.write(rgb,3);
+            }
+            check(bool(out),"M59 compact comparison image");
+            constexpr unsigned dw=480,dh=272;
+            RenderPixels expected(dw*dh),actual(dw*dh);
+            auto view=channel_texture_view(lazy,0x60a);
+            scanout_point(*view,expected.data(),dw,dh,dw);
+            scanout_point_swizzled(eager.rgba.data(),w,h,w,actual.data(),dw,dh,dw,0x60a);
+            check(expected==actual,"M59 fused scanout exact at 480x272");
+            std::ofstream screen(std::string(screenshot)+".m59-scanout.ppm",std::ios::binary);
+            screen<<"P6\n"<<dw*2<<" "<<dh<<"\n255\n";
+            for(unsigned y=0;y<dh;++y)for(unsigned p=0;p<2;++p)for(unsigned x=0;x<dw;++x){
+                const auto c=(p?actual:expected)[size_t(y)*dw+x];
+                const char rgb[]={char(c),char(c>>8),char(c>>16)};screen.write(rgb,3);
+            }
+            check(bool(screen),"M59 scanout comparison image");
+        }
+    }
+    certify_compact_profiles(0);
+}
 void bench(const char* screenshot){
     constexpr unsigned w=640,h=480,n=160;
     const uint32_t span=w*h*4;
@@ -524,4 +599,4 @@ void bench(const char* screenshot){
     }
 }
 }
-int main(int argc,char** argv){aliases();alternate_views();native_generation();bounds();depth_journal();physical_color_generations();masked_native_projection();tile_ownership();native_archive_roundtrip();bench_archive();physical_grid_views();bench_changed_grid();bench(argc>1?argv[1]:nullptr);std::cout<<checks<<" deferred physical/EDRAM checks passed\n";}
+int main(int argc,char** argv){aliases();alternate_views();native_generation();bounds();depth_journal();physical_color_generations();masked_native_projection();tile_ownership();native_archive_roundtrip();bench_archive();physical_grid_views();bench_changed_grid();bench_ingest(argc>1?argv[1]:nullptr);bench(argc>1?argv[1]:nullptr);std::cout<<checks<<" deferred physical/EDRAM checks passed\n";}

@@ -1,4 +1,5 @@
 #include "vita_recomp/native_lower.hpp"
+#include "vita_recomp/xenos_fetch.hpp"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -506,6 +507,12 @@ std::shared_ptr<const Texture> NativeTextureViews::get(const std::shared_ptr<con
     for(unsigned j=0;j<4;++j)if(((channels>>(3*j))&7)>5)return {};
     while(!entries_.empty()&&(entries_.size()>=16||bytes_+bytes>budget)){
         bytes_-=texture_storage(*entries_.front().view);entries_.erase(entries_.begin());
+    }
+    // A component view of a compact source can be rebound as another
+    // certified GXM descriptor without expanding or copying its bytes.
+    if(compact_texture(*src)){
+        auto image=channel_texture_view(src,channels);
+        entries_.push_back({src,channels,image});bytes_+=bytes;return image;
     }
     auto image=std::make_shared<Texture>();image->width=src->width;image->height=src->height;image->rgba.resize(src->pixel_count());
     for(size_t i=0;i<image->rgba.size();++i){

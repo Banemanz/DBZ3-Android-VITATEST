@@ -1,6 +1,8 @@
 #include "vita_recomp/xma_device.hpp"
 #include "vita_recomp/xma_bitcopy.hpp"
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -15,6 +17,13 @@ int vita_xma_decode(void*,const uint8_t*,unsigned,unsigned,uint8_t*);
 
 namespace vita_recomp {
 namespace {
+std::atomic<uint32_t> work_calls{},decode_calls{},decode_us{},work_us{};
+using XmaClock=std::chrono::steady_clock;
+struct XmaTimer {
+    std::atomic<uint32_t>& total;
+    XmaClock::time_point start=XmaClock::now();
+    ~XmaTimer(){total.fetch_add(uint32_t(std::chrono::duration_cast<std::chrono::microseconds>(XmaClock::now()-start).count()),std::memory_order_relaxed);}
+};
 constexpr uint32_t input_valid=0x00300000,output_valid=0x80000000;
 #ifdef VITA_RECOMP_XMA_CODEC
 constexpr uint32_t bit_offset_mask=0x03ffffff,packet_bits=16384,packet_bytes=2048,block_bytes=256;
@@ -43,7 +52,12 @@ struct XmaDevice::Decoder {
     }
     bool decode(const uint8_t* raw,unsigned bits,unsigned channels){
         std::array<uint8_t,2048> decoded{};
-        int status=vita_xma_decode(ctx,raw,bits,channels,decoded.data());
+        int status;
+        {
+            decode_calls.fetch_add(1,std::memory_order_relaxed);
+            XmaTimer timer{decode_us};
+            status=vita_xma_decode(ctx,raw,bits,channels,decoded.data());
+        }
         if(status<0)return false;
         if(!status){carry_valid=false;return true;}
         unsigned head=192*channels*2,tail=320*channels*2;
@@ -59,6 +73,10 @@ struct XmaDevice::Decoder {
 };
 XmaDevice::XmaDevice(GuestMemory& m,PhysicalArena& p):memory_(m),physical_(p){}
 XmaDevice::~XmaDevice(){if(base_)physical_.release(base_);}
+XmaDevice::Stats XmaDevice::stats() noexcept{
+    return {work_calls.load(std::memory_order_relaxed),decode_calls.load(std::memory_order_relaxed),
+        decode_us.load(std::memory_order_relaxed),work_us.load(std::memory_order_relaxed)};
+}
 bool XmaDevice::codec_available()const noexcept{
 #ifdef VITA_RECOMP_XMA_CODEC
     return vita_xma_available();
@@ -169,6 +187,7 @@ void XmaDevice::work(unsigned id){
     if(!(w[1]&output_valid))return;
     if(!(w[0]&input_valid)&&!decoders_[id])return;
     if(!codec_available())throw std::runtime_error("XMA compressed audio requires xmaframes decoder");
+    work_calls.fetch_add(1,std::memory_order_relaxed);XmaTimer timer{work_us};
 #ifndef VITA_RECOMP_XMA_CODEC
     return;
 #else

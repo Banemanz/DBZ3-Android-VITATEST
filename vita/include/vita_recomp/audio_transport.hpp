@@ -2,7 +2,6 @@
 #include "guest_memory.hpp"
 #include <array>
 #include <atomic>
-#include <deque>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -12,8 +11,9 @@ namespace vita_recomp {
 // All audio-thread buffers are host-owned. It may never touch guest RAM.
 class AudioTransport {
 public:
-    static constexpr unsigned samples=256,queue_limit=8,client_limit=8;
+    static constexpr unsigned samples=256,queue_limit=8,client_limit=8,output_batch=4;
     using Frame=std::array<int16_t,samples*2>;
+    using Batch=std::array<Frame,output_batch>;
     enum class Submit {ok,invalid,full,unavailable};
     ~AudioTransport(){stop();}
     AudioTransport()=default;
@@ -26,21 +26,37 @@ public:
     bool registered(uint32_t handle)const;
     bool ready(uint32_t handle)const;
     size_t queued(uint32_t handle)const;
+    uint32_t submissions(uint32_t handle)const;
     Submit submit(uint32_t handle,const GuestMemory&,uint32_t samples_address);
     Frame mix();
+    Batch mix_batch();
+    void note_callback() noexcept {callbacks_.fetch_add(1,std::memory_order_relaxed);}
     bool healthy()const noexcept{return running_.load();}
     static Frame decode(const GuestMemory&,uint32_t address);
-    struct Stats {uint32_t submitted=0,nonzero=0,mixed=0,underruns=0,output_errors=0;};
-    Stats stats()const noexcept{return {submitted_.load(),nonzero_.load(),mixed_.load(),underruns_.load(),output_errors_.load()};}
+    struct Stats {uint32_t submitted=0,nonzero=0,mixed=0,underruns=0,output_errors=0,batches=0,callbacks=0;};
+    Stats stats()const noexcept{return {submitted_.load(),nonzero_.load(),mixed_.load(),underruns_.load(),output_errors_.load(),batches_.load(),callbacks_.load()};}
 private:
     mutable std::mutex mutex_;
-    std::map<uint32_t,std::deque<Frame>> clients_;
+    // Fixed-size FIFO: no allocator traffic while streaming, no copies
+    // between deque blocks. The guest and sink still share a short lock.
+    struct Queue {
+        std::array<Frame,queue_limit> storage;
+        unsigned read=0,count=0;
+        uint32_t submissions=0;
+        size_t size()const noexcept{return count;}
+        bool empty()const noexcept{return !count;}
+        void push(const Frame& f){storage[(read+count)%queue_limit]=f;++count;++submissions;}
+        const Frame& front()const{return storage[read];}
+        void pop(){read=(read+1)%queue_limit;--count;}
+    };
+    std::map<uint32_t,Queue> clients_;
     std::atomic<bool> running_{false};
-    std::atomic<uint32_t> submitted_{0},nonzero_{0},mixed_{0},underruns_{0},output_errors_{0};
+    std::atomic<uint32_t> submitted_{0},nonzero_{0},mixed_{0},underruns_{0},output_errors_{0},batches_{0},callbacks_{0};
     bool manual_=false;
     uint32_t next_=0;
     int port_=-1;
     std::thread output_;
     void output_loop() noexcept;
+    void mix_into(Frame* frames,unsigned count);
 };
 }

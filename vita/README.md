@@ -2313,3 +2313,34 @@ stroke triangles after programmable vertex evaluation (edge/join coverage
 is approximate) and retained type-zero texture fetch constants with fully
 mapped backing, per the Android 0201 patch and ReXGlue compatibility
 behavior. True null/vertex descriptors remain neutral or strictly rejected.
+
+### M59 native compact ingestion and fused scanout
+
+Guest R8/RG8 planes and compatible BC1/2/3 blocks are normalized in their
+original byte representation (Xenos untile, packed base and endian
+conversion). Separate exact GXM point/linear format gates admit direct
+mapped-pool sampling; any unsupported or failed case keeps the CPU
+decoder. Immutable packed bytes are pinned independently across native
+scene flights. Component-remapped native materials can reuse the same
+packed backing through certified descriptors. CPU-side RGBA decoding
+combines endian and channel selection in one traversal.
+
+Fused scanout samples the original channel-view backing without a
+second expanded image; cache-only superseded projections are released
+promptly, and otherwise-unused texture alignment bytes no longer force
+a decode. The asset-free benchmark now exercises streaming texture
+ingestion and GXM sampling under normal and pressure runs. See
+[M59 architecture and source index](../new%20chat/M59_COMPACT_TEXTURE_INGEST_AND_FUSED_SCANOUT.md)
+for the M58.1 trace, shader comparison, gate boundaries and diagnostics.
+
+### M59.1 local performance feedback
+See [M59.1 handoff](../new%20chat/M59.1_PROFILED_AOT_AUDIO_AND_GPU_PREVIEW.md)
+for the trace-selected GCC optimization overlay and reproducible private
+object cache build procedure. The original AOT sources, object cache and
+game media remain local. Audio uses a batched native 1,024-sample sink
+with unchanged 256-sample guest ABI, native XMA PCM vector conversion
+and explicit work counters. Preview4 first tries a separately certified
+reduced GXM graph; full-resolution numerical gates are unchanged and
+unsupported cases retain reference software rendering. Texture cache
+entries increased to 128 within unchanged byte limits. No gameplay
+FPS or graphics-correctness claim until tested on Vita/Vita3K.

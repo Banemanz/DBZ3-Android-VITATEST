@@ -1,6 +1,8 @@
-# Vita native architecture: source-of-truth index (M57)
+# Vita native architecture: source-of-truth index (M59)
 
 Read this before rediscovering the stack.
+
+**M59:** [M59_COMPACT_TEXTURE_INGEST_AND_FUSED_SCANOUT.md](M59_COMPACT_TEXTURE_INGEST_AND_FUSED_SCANOUT.md) — M58.1 trace through 2640, 19 device-gated compact texture profiles, native descriptor composition, byte-storage flight leases, single-pass RGBA and direct scanout, padding-aware identity, cadence and grid failure diagnostics, streaming hardware benchmark and source reference map.
 
 **M57:** [M57_COMPILED_MATERIALS_AND_FEEDBACK_GRAPH.md](M57_COMPILED_MATERIALS_AND_FEEDBACK_GRAPH.md) — Wii-inspired compiled material dispatch, verified native D3D ring/inline allocation, device-gated GPU feedback dependencies; private exact/Preview4 builds.
 
@@ -295,3 +297,10 @@ Files: render_core.hpp (deferred view metadata), native_graph.cpp
 transition signatures), gxm_renderer.cpp (device certification and binding),
 vita_benchmark.cpp (real kernel memory reservation). Compare per-frame
 counter deltas; exact native device parity and FPS still unmeasured.
+
+## M59.1 hot-path index
+[Trace-selected compiler, audio, preview route](M59.1_PROFILED_AOT_AUDIO_AND_GPU_PREVIEW.md):
+`tools/vita/profile_aot.py`, `compile-profile-aot.sh` (private outputs),
+`audio_transport.cpp`, `xma_pcm.hpp`, `xma_device.cpp`,
+`kernel_abi.cpp`, `gxm_renderer.cpp` (reduced native scratch),
+`render_core.cpp`, `xenos_draw.cpp` (bounded larger LRU).

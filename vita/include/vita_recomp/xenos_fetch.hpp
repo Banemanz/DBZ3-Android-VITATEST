@@ -52,6 +52,29 @@ TextureFetch texture_fetch(const GpuRing&,unsigned slot,bool allow_null=false);
 TextureFetch scanout_fetch(const GpuRing&,uint32_t physical,uint32_t w,uint32_t h);
 uint32_t xenos_tiled_offset(uint32_t x,uint32_t y,uint32_t pitch_blocks,uint32_t block_bytes);
 uint32_t texture_extent(const TextureFetch&);
+// Compare only bytes actually sampled by this base-level layout; padding is not texture content.
+bool texture_bytes_equal(const TextureFetch&,const uint8_t*,const uint8_t*,size_t extent);
+// Texture ingestion profiles represent only exact, directly sampleable GXM
+// layouts. A renderer certifies each profile independently before guest use.
+enum class CompactProfile:uint8_t {
+    r000,r111,rrrr,rrr0,rrr1,zero_r,one_r,
+    rg00,rrrg,gggr,rgrg,gr00,rg01,
+    bc1,bc1_opaque,bc2,bc2_opaque,bc3,bc3_opaque,count
+};
+struct CompactTexture {
+    CompactProfile profile;
+    TextureFormat format;
+    uint32_t width,height,pitch;
+    uint16_t swizzle;
+    bool force_alpha;
+    RenderBuffer<uint8_t> bytes;
+};
+std::optional<CompactProfile> compact_profile(const TextureFetch&) noexcept;
+void certify_compact_profiles(uint32_t mask) noexcept;
+uint32_t certified_compact_profiles() noexcept;
+std::shared_ptr<const Texture> make_compact_texture(std::shared_ptr<const CompactTexture>);
+std::shared_ptr<const CompactTexture> compact_texture(const Texture&) noexcept;
+std::shared_ptr<const Texture> read_texture_for_gpu(const GpuRing&,const TextureFetch&);
 Texture read_texture(const GpuRing&,const TextureFetch&);
 std::array<float,4> read_vertex_fetch_bytes(const uint8_t* data,const VertexFetch&,uint32_t index,
                                            uint32_t stride,int32_t offset,uint32_t format,uint32_t swizzle,

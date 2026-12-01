@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <new>
+#include "vita_recomp/xma_pcm.hpp"
 extern "C" {
 #include <libavcodec/avcodec.h>
 }
@@ -45,12 +46,7 @@ extern "C" int vita_xma_decode(void* ptr,const uint8_t* raw,unsigned bits,unsign
     if(status==AVERROR(EAGAIN))return 0;
     if(status<0||c.frame->format!=AV_SAMPLE_FMT_FLTP||c.frame->nb_samples!=512||
        !c.frame->data[0]||(channels==2&&!c.frame->data[1]))return -1;
-    for(unsigned i=0;i<512;++i)for(unsigned ch=0;ch<channels;++ch){
-        float sample=reinterpret_cast<const float*>(c.frame->data[ch])[i];
-        if(!std::isfinite(sample))sample=0;
-        auto s=uint16_t(int16_t(std::lrint(std::clamp(sample,-1.f,1.f)*32767.f)));
-        unsigned at=(i*channels+ch)*2;
-        out[at]=uint8_t(s>>8);out[at+1]=uint8_t(s);
-    }
+    vita_recomp::xma_interleave_pcm(reinterpret_cast<const float*>(c.frame->data[0]),
+        reinterpret_cast<const float*>(c.frame->data[1]),out,512,channels);
     return 1;
 }

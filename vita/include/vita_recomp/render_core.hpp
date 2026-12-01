@@ -222,6 +222,11 @@ struct PlaneClear {uint32_t rgba;float depth;uint8_t stencil;};
 // Track uniform color/depth/stencil through full-plane writes (including
 // separate depth-only clear draws) without copying EDRAM.
 std::optional<PlaneClear> uniform_plane_clear(const Frame&,std::optional<PlaneClear> prior={}) noexcept;
+// Exact subset of the metadata-only rectangle raster. A certificate
+// carries the precise write mask, including previously untouched lanes.
+struct UniformDepthWrite {std::pair<float,uint8_t> value;uint16_t mask;};
+std::optional<UniformDepthWrite> uniform_metadata_depth(const Frame&,uint32_t,uint32_t,
+    std::optional<std::pair<float,uint8_t>>) noexcept;
 Frame texture_frame(Texture image);
 Frame texture_frame(std::shared_ptr<const Texture> image);
 // Presentation-only point blit: never evaluates a guest fragment or changes EDRAM.

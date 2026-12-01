@@ -181,16 +181,34 @@ void pack_resolve_rgba8(uint8_t* out,size_t span,const Texture& image,uint32_t p
     if(r.left==r.right||r.top==r.bottom)return;
     const size_t last_tile=size_t((r.bottom-1)/32)*(pitch/32)+(r.right-1)/32;
     if((last_tile+1)*4096>span)throw std::invalid_argument("resolve pack extent");
+    // Macro tiles are a permutation of all 1024 words. For a proved
+    // uniform image use a contiguous 4 KiB tile instead of 256 swizzles.
+    // Edge tiles still touch only the requested rectangle.
+    const auto first=image.rgba.front();
+    const bool uniform=std::all_of(image.rgba.begin(),image.rgba.end(),[&](uint32_t v){return v==first;});
+    std::array<uint32_t,1024> solid_tile;
+    if(uniform){
+        uint32_t word=first;
+        if(rb_swap)word=(word&0xff00ff00u)|((word&255)<<16)|((word>>16)&255);
+        constexpr unsigned lanes[]={0,1,3,2};
+        uint32_t packed=0;auto* raw=reinterpret_cast<uint8_t*>(&packed);
+        for(unsigned c=0;c<4;++c)raw[c^lanes[endian]]=uint8_t(word>>(8*c));
+        solid_tile.fill(packed);
+    }
     for(unsigned ty=r.top/32;ty<=(r.bottom-1)/32;++ty)
       for(unsigned tx=r.left/32;tx<=(r.right-1)/32;++tx){
         uint8_t* tile=out+(size_t(ty)*(pitch/32)+tx)*4096;
         const unsigned x0=std::max(r.left,tx*32),x1=std::min(r.right,(tx+1)*32);
         const unsigned y0=std::max(r.top,ty*32),y1=std::min(r.bottom,(ty+1)*32);
+        if(uniform&&x1-x0==32&&y1-y0==32){
+            std::memcpy(tile,solid_tile.data(),4096);continue;
+        }
         for(unsigned y=y0;y<y1;++y){
             const uint32_t* src=image.rgba.data()+size_t(y)*image.width+x0;
             const auto* lane=offsets.data()+(y%32)*8+(x0%32)/4;
             for(unsigned x=x0;x<x1;x+=4,src+=4,++lane){
                 uint8_t* dst=tile+*lane;
+                if(uniform){std::memcpy(dst,solid_tile.data(),16);continue;}
 #if (defined(__ARM_NEON)||defined(VITA_RECOMP_TEST_NEON)) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
                 auto value=vld1q_u32(src);
                 if(rb_swap){
@@ -251,6 +269,36 @@ void EdramBacking::write(size_t address,uint32_t value,uint32_t mask,uint32_t in
     if(mask==0xffffffffu)tile->words[word]=value;
     else{auto prior=tile->valid[word]?tile->words[word]:initial;tile->words[word]=(prior&~mask)|(value&mask);}tile->valid.set(word);
 }
+void EdramBacking::fill_run(size_t address,size_t count,uint32_t value){
+    if(address>=tile_count*tile_words||count>tile_words-address%tile_words)
+        throw std::invalid_argument("EDRAM fill run extent");
+    auto& tile=tiles_[address/tile_words];const auto offset=address%tile_words;
+    if(!tile){tile=std::make_unique<Tile>();++allocated_;}
+    std::fill_n(tile->words.begin()+offset,count,value);
+    if(count==tile_words)tile->valid.set();
+    else for(size_t i=offset;i<offset+count;++i)tile->valid.set(i);
+}
+namespace {
+// Full physical lanes of a certified uniform plane: fill complete EDRAM
+// tiles contiguously, handle pitch padding and depth half-swaps at edges.
+void archive_uniform(EdramBacking& backing,const TargetSpec& t,bool depth,uint32_t word){
+    const PhysicalPlane plane(t,depth);
+    const unsigned w=t.width<<plane.x_log,h=t.height<<plane.y_log;
+    for(unsigned ty=0;ty<(h+15)/16;++ty)for(unsigned tx=0;tx<(w+79)/80;++tx){
+        const size_t tile=(size_t(plane.base)+ty*plane.pitch_tiles+tx)*EdramBacking::tile_words;
+        const unsigned cols=std::min(80u,w-tx*80),rows=std::min(16u,h-ty*16);
+        if(cols==80&&rows==16){backing.fill_run(tile,EdramBacking::tile_words,word);continue;}
+        for(unsigned y=0;y<rows;++y){
+            const auto row=tile+y*80;
+            if(!depth||cols==80)backing.fill_run(row,cols,word);
+            else{
+                backing.fill_run(row+40,std::min(cols,40u),word);
+                if(cols>40)backing.fill_run(row,cols-40,word);
+            }
+        }
+    }
+}
+}
 ReferenceTargetRenderer::Entry& ReferenceTargetRenderer::open_target(const TargetSpec& t){
     validate_target(t);
     if(targets_.size()>=max_targets)throw std::invalid_argument("new target budget");
@@ -266,6 +314,7 @@ ReferenceTargetRenderer::Entry& ReferenceTargetRenderer::open_target(const Targe
         const auto tile_count=target_tiles(t);
         const bool has_color=backing_->has_tiles(t.color_base,tile_count),has_depth=backing_->has_tiles(t.depth_base,tile_count);
         if(has_color)e.uniform_color.reset();
+        if(has_depth){e.uniform_depth.reset();e.depth_known=false;e.depth_all_samples=false;}
         if(has_color||has_depth){
             const PhysicalPlane color(t,false),depth(t,true);
             for(uint32_t y=0;y<t.height;++y)for(uint32_t x=0;x<t.width;++x){
@@ -290,9 +339,17 @@ void ReferenceTargetRenderer::archive(Entry& e){
     const auto& t=e.spec;const auto& s=e.surface;
     if(s.writes.size()!=s.color.rgba.size())throw std::logic_error("EDRAM write mask invariant");
     const PhysicalPlane color(t,false),depth(t,true);const unsigned samples=1u<<t.samples_log2;
+    // full_color alone also covers sample-zero-only CPU adoption in some
+    // paths; only archive a whole plane if every actual write mask agrees.
+    const bool solid_color=e.uniform_color&&e.full_color&&std::all_of(s.writes.begin(),s.writes.end(),[](uint16_t m){return (m&15)==15;});
+    const bool solid_depth=e.uniform_depth&&e.depth_mask_full;
+    if(solid_color)archive_uniform(*backing_,t,false,*e.uniform_color);
+    if(solid_depth)archive_uniform(*backing_,t,true,depth_word(e.uniform_depth->first,e.uniform_depth->second));
+    if(solid_color&&solid_depth)return;
     for(uint32_t y=0;y<t.height;++y)for(uint32_t x=0;x<t.width;++x){
         size_t i=size_t(y)*t.width+x;auto dirty=s.writes[i];if(!dirty)continue;
-        uint32_t cm=expand_color_mask(dirty),dm=depth_mask(dirty);
+        uint32_t cm=solid_color?0:expand_color_mask(dirty),dm=solid_depth?0:depth_mask(dirty);
+        if(!cm&&!dm)continue;
         uint32_t c=s.color.rgba[i],z=dm?depth_word(s.depth[i],s.stencil[i]):0;
         for(unsigned sample=0;sample<samples;++sample){
             if(cm)backing_->write(color.address(x,y,sample),c,cm,initial_color);
@@ -302,6 +359,10 @@ void ReferenceTargetRenderer::archive(Entry& e){
 }
 void ReferenceTargetRenderer::raster(const Frame& f,Entry& e,bool preserve){
     e.uniform_color.reset();
+    if(!preserve){
+        e.uniform_depth={{1.f,0}};e.depth_known=true;e.depth_all_samples=true;e.depth_mask_full=true;
+    }
+    if(std::any_of(f.draws.begin(),f.draws.end(),native_writes_depth))invalidate_depth(e);
     // Preserve draw ordering; only programmable small-mesh passes attempt
     // replay. Native-lowered runs stay on the ordinary fast path.
     if(!preserve||std::none_of(f.draws.begin(),f.draws.end(),[](const Draw& d){return bool(d.programmable);})){
@@ -319,7 +380,7 @@ bool ReferenceTargetRenderer::replay_full_color(const TargetSpec& spec,const Fra
     for(auto& e:targets_)if(e.spec==spec){
         if(native_needs_depth(d))flush_metadata(e);
         if(replay_cache_.replay_full_color(frame,d,e.surface,bool(backing_))){
-            e.full_color=true;e.uniform_color.reset();++submissions_;return true;
+            e.full_color=true;e.uniform_color.reset();if(native_writes_depth(d))invalidate_depth(e);++submissions_;return true;
         }
         return false;
     }
@@ -359,7 +420,7 @@ void ReferenceTargetRenderer::prepare_native(const TargetSpec& t,bool preserve){
         auto& s=it->surface;
         if(it->uniform_color!=initial_color)std::fill(s.color.rgba.begin(),s.color.rgba.end(),initial_color);
         it->uniform_color=initial_color;
-        std::fill(s.depth.begin(),s.depth.end(),1.f);std::fill(s.stencil.begin(),s.stencil.end(),0);
+        uniform_depth_write(*it,{1.f,0},0xff10u);
         if(backing_)std::fill(s.writes.begin(),s.writes.end(),0xff1fu);
     }
 }
@@ -376,14 +437,31 @@ void ReferenceTargetRenderer::adopt_native_color(const TargetSpec& t,Texture ima
     }
     throw std::invalid_argument("unknown native color target");
 }
+void ReferenceTargetRenderer::invalidate_depth(Entry& e){
+    e.uniform_depth.reset();e.depth_known=false;
+}
+void ReferenceTargetRenderer::uniform_depth_write(Entry& e,std::pair<float,uint8_t> value,uint16_t mask){
+    auto& s=e.surface;
+    if(mask&16u){
+        if(!e.uniform_depth||e.uniform_depth->first!=value.first)std::fill(s.depth.begin(),s.depth.end(),value.first);
+    }
+    if(mask&0xff00u){
+        // Proof supplies the post-mask value for the entire plane.
+        if(!e.uniform_depth||e.uniform_depth->second!=value.second)std::fill(s.stencil.begin(),s.stencil.end(),value.second);
+    }
+    if(backing_&&!e.depth_mask_full)for(auto& dirty:s.writes)dirty|=mask;
+    if(mask==0xff10u){e.depth_mask_full=true;e.depth_all_samples=true;}
+    e.uniform_depth=value;e.depth_known=true;
+}
 std::optional<std::pair<float,uint8_t>> ReferenceTargetRenderer::uniform_depth(const TargetSpec& t){
     for(auto& e:targets_)if(e.spec==t){
         flush_metadata(e);
+        if(e.depth_known)return e.uniform_depth;
         const auto& s=e.surface;
         const auto z=s.depth.front();const auto st=s.stencil.front();
         if(std::all_of(s.depth.begin(),s.depth.end(),[&](float v){return v==z;})&&
-           std::all_of(s.stencil.begin(),s.stencil.end(),[&](uint8_t v){return v==st;}))return std::make_pair(z,st);
-        return {};
+           std::all_of(s.stencil.begin(),s.stencil.end(),[&](uint8_t v){return v==st;}))e.uniform_depth=std::make_pair(z,st);
+        e.depth_known=true;return e.uniform_depth;
     }
     throw std::invalid_argument("unknown native depth target");
 }
@@ -407,6 +485,7 @@ void ReferenceTargetRenderer::drop_metadata(Entry& e){
 }
 void ReferenceTargetRenderer::flush_metadata(Entry& e){
     for(const auto& f:e.pending){
+        if(std::any_of(f.draws.begin(),f.draws.end(),native_writes_depth))invalidate_depth(e);
         reference_submit(f,e.surface,e.spec.width,e.spec.height,true,bool(backing_),true,e.spec.samples_log2&&!e.full_color);
         ++metadata_replayed_;
     }
@@ -419,6 +498,7 @@ void ReferenceTargetRenderer::update_metadata(const TargetSpec& t,const Frame& f
     for(auto& e:targets_)if(e.spec==t){
         if(std::any_of(f.draws.begin(),f.draws.end(),[](const Draw& d){return d.color_mask!=0;}))e.uniform_color.reset();
         flush_metadata(e);
+        if(std::any_of(f.draws.begin(),f.draws.end(),native_writes_depth))invalidate_depth(e);
         reference_submit(f,e.surface,t.width,t.height,true,bool(backing_),true,t.samples_log2&&!e.full_color);
         if(t.samples_log2&&fully_overwrites_target(f,t.width,t.height))e.full_color=true;
         return;
@@ -436,6 +516,15 @@ void ReferenceTargetRenderer::defer_metadata(const TargetSpec& t,const Frame& f)
         }
         if((!t.samples_log2||e.full_color)&&fully_overwrites_depth_stencil(f))drop_metadata(e);
         const bool color=t.samples_log2&&!e.full_color;
+        // Skip the coverage journal entirely for proven uniform depth
+        // rectangles, without marking any untouched physical lanes.
+        if(!color&&e.pending.empty()){
+            if(auto whole=uniform_metadata_depth(f,t.width,t.height,e.uniform_depth);
+               whole&&(e.depth_all_samples||whole->mask==0xff10u)){
+                uniform_depth_write(e,whole->value,whole->mask);
+                ++uniform_depth_fast_;return;
+            }
+        }
         Frame pending;
         for(auto d:f.draws){
             if(!native_writes_depth(d)&&!(color&&d.color_mask))continue;
@@ -465,6 +554,7 @@ void ReferenceTargetRenderer::defer_metadata(const TargetSpec& t,const Frame& f)
         constexpr size_t budget=2*1024*1024;
         if(e.pending_bytes+bytes>budget||e.pending.size()>=32)flush_metadata(e);
         if(bytes>budget){
+            if(std::any_of(pending.draws.begin(),pending.draws.end(),native_writes_depth))invalidate_depth(e);
             reference_submit(pending,e.surface,t.width,t.height,true,bool(backing_),true,color);
             ++metadata_replayed_;
         }else{e.pending_bytes+=bytes;e.pending.push_back(std::move(pending));}
@@ -486,15 +576,17 @@ void ReferenceTargetRenderer::clear_region(const TargetSpec& t,Scissor r,std::op
             if(full&&(!t.samples_log2||entry.full_color))drop_metadata(entry);
             else flush_metadata(entry);
         }
+        if(depth&&full)uniform_depth_write(entry,*depth,0xff10u);
+        else if(depth)invalidate_depth(entry);
         // Color-only clears need no depth replay. Pending writes only OR
         // coverage masks and never overwrite the actual shadow colors.
         for(uint32_t y=r.top;y<r.bottom;++y){
             size_t i=size_t(y)*t.width+r.left,n=r.right-r.left;
             if(color&&!same_color)std::fill_n(s.color.rgba.begin()+i,n,*color);
-            if(depth){std::fill_n(s.depth.begin()+i,n,depth->first);std::fill_n(s.stencil.begin()+i,n,depth->second);}
+            if(depth&&!full){std::fill_n(s.depth.begin()+i,n,depth->first);std::fill_n(s.stencil.begin()+i,n,depth->second);}
             if(backing_){
-                uint16_t mask=(color?15u:0u)|(depth?0xff10u:0u);
-                for(size_t j=0;j<n;++j)s.writes[i+j]|=mask;
+                uint16_t mask=(color?15u:0u)|(depth&&!full?0xff10u:0u);
+                if(mask)for(size_t j=0;j<n;++j)s.writes[i+j]|=mask;
             }
         }
         ++submissions_;return;
@@ -541,6 +633,18 @@ std::shared_ptr<const Texture> ReferenceTargetRenderer::resolve_samples(const Ta
     if(!is_depth&&((first==0&&count==1)||it->full_color))return capture(t);
     if(is_depth||!it->full_color)flush_metadata(*it);
     const auto& s=it->surface;
+    if(is_depth&&it->depth_all_samples){
+        if(auto value=uniform_depth(t)){
+            const auto word=depth_word(value->first,value->second);
+            if(!it->depth_image||it->depth_image->rgba.front()!=word){
+                // Only one strong packed-depth image per renderer. The
+                // caller can retain older immutable resolves independently.
+                for(auto& e:targets_)e.depth_image.reset();
+                it->depth_image=std::make_shared<const Texture>(t.width,t.height,RenderPixels(size_t(t.width)*t.height,word));
+            }
+            ++uniform_depth_resolves_;return it->depth_image;
+        }
+    }
     auto out=std::make_shared<Texture>(Texture{t.width,t.height,RenderPixels(size_t(t.width)*t.height)});
     const PhysicalPlane plane(t,is_depth);
     for(uint32_t y=0;y<t.height;++y)for(uint32_t x=0;x<t.width;++x){

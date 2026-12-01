@@ -596,6 +596,20 @@ int main(int argc,char** argv){
             pack_exact&=want==got;
         }
         check(pack_exact,"M35 macro-tiled RGBA resolve preserves all byte orders, R/B swap and untouched padding");
+        std::fill(resolve_image.rgba.begin(),resolve_image.rgba.end(),0x12a4cd7bu);
+        bool solid_pack=true;
+        for(unsigned endian=0;endian<4;++endian)for(bool swap:{false,true}){
+            std::vector<uint8_t> want(128*96*4,0xa5),got=want;
+            for(unsigned y=resolve_rect.top;y<resolve_rect.bottom;++y)for(unsigned x=resolve_rect.left;x<resolve_rect.right;++x){
+                uint32_t p=0x12a4cd7bu;auto offset=xenos_tiled_offset(x,y,128,4);
+                if(swap)p=(p&0xff00ff00u)|((p&255)<<16)|((p>>16)&255);
+                constexpr unsigned lanes[]={0,1,3,2};
+                for(unsigned c=0;c<4;++c)want[offset+(c^lanes[endian])]=uint8_t(p>>(8*c));
+            }
+            pack_resolve_rgba8(got.data(),got.size(),resolve_image,128,resolve_rect,endian,swap);
+            solid_pack&=want==got;
+        }
+        check(solid_pack,"M48 bulk uniform resolve exactly preserves edge tiles, padding, swap and every endian");
         Texture large_resolve{640,480,std::vector<uint32_t>(640*480)};
         for(size_t i=0;i<large_resolve.rgba.size();++i)large_resolve.rgba[i]=uint32_t(i*2654435761u);
         std::vector<uint8_t> packed(640*480*4),oracle(packed.size());
@@ -1124,7 +1138,7 @@ int main(int argc,char** argv){
         rd.stencil_front.reference=rd.stencil_back.reference=19;
         for(auto& v:replacement.vertices)v.z=.625f;
         deferred.defer_metadata(deferred_spec,replacement);eager.update_metadata(deferred_spec,replacement);
-        check(deferred.deferred_metadata_count()==1&&deferred.metadata_dropped()==9&&
+        check(deferred.deferred_metadata_count()==0&&deferred.metadata_dropped()==9&&deferred.uniform_depth_fast()==1&&
             deferred.resolve_samples(deferred_spec,0,true)->rgba==eager.resolve_samples(deferred_spec,0,true)->rgba,
             "M35 full native depth/stencil overwrite drops previous journal without requiring color writes");
 
@@ -1152,6 +1166,41 @@ int main(int argc,char** argv){
               "M37 CPU color-only draw preserves pending native depth journal");
         check(deferred.resolve_samples(deferred_spec,0,true)->rgba==eager.resolve_samples(deferred_spec,0,true)->rgba,
               "M37 deferred depth still exact after CPU color-only overlay");
+
+        // M48: full uniform metadata is a packet certificate, not a
+        // heuristic. Compare retained D24S8 generations against eager replay.
+        {
+            const TargetSpec t{0,128,96,96,40,2};
+            ReferenceTargetRenderer fast(true),slow(true);
+            fast.prepare_native(t,false);slow.prepare_native(t,false);
+            auto full=clear_frame(0xff000000);auto& d=full.draws.front();
+            d.color_mask=0;d.depth_write=true;
+            for(auto& v:full.vertices)v.z=.25f;
+            fast.mark_full_native_color(t);slow.mark_full_native_color(t);
+            fast.defer_metadata(t,full);slow.update_metadata(t,full);
+            auto first=fast.resolve_samples(t,0,true);
+            check(fast.uniform_depth_fast()==1&&fast.deferred_metadata_count()==0&&first->rgba==slow.resolve_samples(t,0,true)->rgba,
+                "M48 depth rectangle bypasses coverage replay with exact D24S8");
+            check(fast.resolve_samples(t,3,true)==first,"M48 all physical sample lanes reuse immutable uniform depth");
+            full.draws.front().stencil_front.pass=StencilOp::replace;
+            full.draws.front().stencil_front.reference=0x5a;
+            full.draws.front().stencil_front.write_mask=0x0f;
+            full.draws.front().stencil_back=full.draws.front().stencil_front;
+            fast.defer_metadata(t,full);slow.update_metadata(t,full);
+            check(fast.resolve_samples(t,2,true)->rgba==slow.resolve_samples(t,2,true)->rgba&&first->rgba.front()==0x40000000u,
+                "M48 masked stencil replacement preserves prior immutable resolve");
+            full.draws.front().scissor=Scissor{5,7,85,35};
+            for(auto& v:full.vertices)v.z=.75f;
+            fast.defer_metadata(t,full);slow.update_metadata(t,full);
+            check(fast.deferred_metadata_count()==1&&fast.resolve_samples(t,1,true)->rgba==slow.resolve_samples(t,1,true)->rgba,
+                "M48 partial depth invalidates certificate; exact raster fallback");
+            fast.clear_depth(t,.125f,0xab);slow.clear_depth(t,.125f,0xab);
+            auto a=fast.resolve_samples(t,3,true);
+            fast.discard(t);slow.discard(t);
+            fast.restore_edram_target(t);slow.restore_edram_target(t);
+            check(fast.resolve_samples(t,3,true)->rgba==a->rgba&&fast.resolve_samples(t,0,true)->rgba==slow.resolve_samples(t,0,true)->rgba,
+                "M48 bulk uniform EDRAM archive survives 4x depth half-swizzle and partial tile boundaries");
+        }
 
         auto roundtrip=b.snapshot(flat);
         exact=true;

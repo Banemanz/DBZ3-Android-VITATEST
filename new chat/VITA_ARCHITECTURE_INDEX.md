@@ -1,6 +1,9 @@
-# Vita native architecture: source-of-truth index (M47)
+# Vita native architecture: source-of-truth index (M48)
 
-Read this before rediscovering the stack. This document maps decisions to
+Read this before rediscovering the stack.
+
+**Latest revision:** [M48_READBACK_AND_EDRAM_PLANES.md](M48_READBACK_AND_EDRAM_PLANES.md) records the M47 trace, pinned emulator synchronization mechanism, two-generation readback certification, uniform depth/stencil proofs and bulk physical EDRAM archive; read it before revisiting native graph parity or black scanout.
+ This document maps decisions to
 specific implementation files and pinned external references. Read the
 chronological `VITA_HANDOFF.md` only for milestone history. Private title
 inputs, generated code, object files, VPKs and shader words must never be

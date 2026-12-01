@@ -113,7 +113,7 @@ struct NativeTarget {
     std::array<std::shared_ptr<Block>,3> storage;
     std::array<SceGxmColorSurface,3> color{};
     std::array<SceGxmTexture,3> image{};
-    std::array<bool,3> gpu_written{};
+    std::array<bool,3> gpu_written{},readback_primed{};
     std::array<SceGxmSyncObject*,3> color_sync{};
     std::unique_ptr<Block> d,s;
     SceGxmDepthStencilSurface depth{};
@@ -134,7 +134,7 @@ struct NativeTarget {
         check(sceGxmTextureSetUAddrMode(&texture,SCE_GXM_TEXTURE_ADDR_CLAMP),"offscreen U");
         check(sceGxmTextureSetVAddrMode(&texture,SCE_GXM_TEXTURE_ADDR_CLAMP),"offscreen V");
         if(!color_sync[i])check(sceGxmSyncObjectCreate(&color_sync[i]),"native color sync object");
-        storage[i]=std::move(block);color[i]=output;image[i]=texture;gpu_written[i]=false;
+        storage[i]=std::move(block);color[i]=output;image[i]=texture;gpu_written[i]=false;readback_primed[i]=false;
     }
     void init(){
         validate_target(spec);
@@ -610,6 +610,7 @@ public:
         }
         vertices=&block((max_vertices+4)*sizeof(Vertex));indices=&block((max_indices+6)*sizeof(uint16_t));
         texels=&block(1024*1024*4);
+        certify_readback();
         // A profile accepted by the patcher may still have an incompatible
         // interpolator or output layout. Exercise real GXM on a tiny
         // independently authored texture before enabling title draws.
@@ -665,17 +666,22 @@ public:
             for(unsigned phase=0;phase<2;++phase){
                 Texture tex{128,128,RenderPixels(128*128)};
                 for(unsigned y=0;y<128;++y)for(unsigned x=0;x<128;++x)
-                    tex.rgba[y*128+x]=0xff000000u|((x*5+y*7+phase*47)&255)|
-                        (((x*11+y*3+phase*53)&255)<<8)|(((x*3+y*17+phase*31)&255)<<16);
+                    tex.rgba[y*128+x]=0xff000000u|(((x/16)*37+(y/16)*19+phase*47)&255)|
+                        ((((x/16)*11+(y/16)*43+phase*53)&255)<<8)|((((x/16)*29+(y/16)*17+phase*31)&255)<<16);
                 auto f=texture_frame(std::make_shared<const Texture>(std::move(tex)));
-                for(auto& v:f.vertices){v.u=v.u*.83f+.071f;v.v=v.v*.81f+.097f;}
+                // Low-frequency cells keep interior parity meaningful at reduced
+                // emulator rendering resolution. Samples below avoid cell edges.
                 const auto binds=pool_direct_bindings;
                 submit(spec,f,false);
                 const auto got=snapshot(spec).rgba,want=reference_draw(f,32,32);
                 passed&=pool_direct_bindings>binds;
                 unsigned mismatches=0;
-                for(unsigned y=3;y<29;y+=4)for(unsigned x=3;x<29;x+=4)
-                    mismatches+=got[y*32+x]!=want[y*32+x];
+                for(unsigned y=2;y<30;y+=4)for(unsigned x=2;x<30;x+=4){
+                    if(got[y*32+x]!=want[y*32+x]){
+                        if(probe_log&&mismatches<3)std::fprintf(probe_log,"GPU POOL PIXEL xy=%u,%u actual=%08x expected=%08x\n",x,y,got[y*32+x],want[y*32+x]);
+                        ++mismatches;
+                    }
+                }
                 passed&=mismatches==0;
                 if(probe_log)std::fprintf(probe_log,"GPU POOL PARITY generation=%u mismatches=%u direct=%u\n",
                     phase,mismatches,unsigned(pool_direct_bindings>binds));
@@ -931,8 +937,59 @@ public:
     std::array<std::unique_ptr<Block>,2> direct_buffers{};
     std::weak_ptr<const Texture> last_presented;
     std::unique_ptr<Block> readback_buffer;
-    bool explicit_readback=true;
-    uint64_t readback_us=0;unsigned transfer_reads=0,transfer_recoveries=0;
+    bool explicit_readback=true,prime_readback=false,readback_certified=false;
+    uint64_t readback_us=0;unsigned transfer_reads=0,transfer_recoveries=0,primed_slots=0;
+    // A CPU consumer must register interest before the producer scene, not
+    // discover a first-use framebuffer after EndScene. On mapped-memory
+    // emulators this permits the ordinary scene fence to copy the surface.
+    // On hardware the warm-up simply fences a disposable generation.
+    void prime_color_slot(NativeTarget& t,unsigned slot){
+        if(!prime_readback||t.readback_primed[slot])return;
+        scene(nullptr,t.rt,&t.color[slot],nullptr,t.color_sync[slot],
+            t.spec.width,t.spec.height,true,nullptr,false,0x7f19e3a5);
+        // A volatile CPU read is intentional. Never make the warm-up
+        // marker authoritative or infer synchronization from its value.
+        [[maybe_unused]] auto marker=*static_cast<volatile const uint32_t*>(t.storage[slot]->data);
+        t.readback_primed[slot]=true;++primed_slots;
+    }
+    void certify_readback(){
+        const TargetSpec spec{0,8,32,32,32,0};
+        bool direct=true,transfer=true;
+        prime_readback=true;
+        try{
+            auto& t=ensure(spec,false);
+            for(unsigned phase=0;phase<2;++phase){
+                // Two distinct generations of the SAME allocation;
+                // nonuniform interior cells catch stale/zero readback.
+                const unsigned slot=0;
+                prime_color_slot(t,slot);
+                auto f=clear_frame(phase?0xff4268a9u:0xffcf213bu);
+                auto inset=clear_frame(phase?0xffc28d13u:0xff325ad6u);
+                for(auto& v:inset.vertices){v.x*=.5f;v.y*=.5f;}
+                auto d=inset.draws.front();d.first=uint32_t(f.indices.size());
+                for(auto i:inset.indices)f.indices.push_back(uint16_t(i+f.vertices.size()));
+                f.vertices.insert(f.vertices.end(),inset.vertices.begin(),inset.vertices.end());f.draws.push_back(d);
+                scene(&f,t.rt,&t.color[slot],nullptr,t.color_sync[slot],spec.width,spec.height,false,nullptr);
+                const auto want=reference_draw(f,spec.width,spec.height);
+                auto compare=[&](const uint32_t* pixels,const char* mode){
+                    unsigned errors=0;
+                    for(unsigned y:{3u,12u,20u,28u})for(unsigned x:{3u,12u,20u,28u})errors+=pixels[y*t.pitch+x]!=want[y*32+x];
+                    if(probe_log)std::fprintf(probe_log,"GPU READBACK CERT generation=%u mode=%s errors=%u actual=%08x expected=%08x\n",phase,mode,errors,pixels[12*t.pitch+12],want[12*32+12]);
+                    return errors==0;
+                };
+                direct &= compare(static_cast<const uint32_t*>(t.storage[slot]->data),"direct");
+                transfer &= compare(transfer_readback(t,slot),"transfer");
+            }
+        }catch(const std::exception& e){
+            if(in_scene)throw;
+            direct=transfer=false;
+            if(probe_log)std::fprintf(probe_log,"GPU READBACK CERT REJECT %s\n",e.what());
+        }
+        if(find(spec))discard(spec);
+        readback_certified=direct||transfer;
+        prime_readback=readback_certified;explicit_readback=!direct;
+        if(probe_log){std::fprintf(probe_log,"GPU READBACK CONTRACT certified=%u primed=%u direct=%u transfer=%u\n",unsigned(readback_certified),unsigned(prime_readback),unsigned(direct),unsigned(transfer));std::fflush(probe_log);}
+    }
     unsigned direct_front=0;bool direct_active=false;
     void flip(){
         ++scanout_count;
@@ -1040,6 +1097,7 @@ public:
             slots[i]=!t.storage[i]?ColorSlot::vacant:t.storage[i].use_count()==1?ColorSlot::reusable:ColorSlot::pinned;
         unsigned next=choose_color_slot(slots,t.current,restore);
         if(slots[next]!=ColorSlot::reusable)t.allocate_color(next);
+        prime_color_slot(t,next);
         if(reset_depth||!preserve){const auto seed=reset_depth.value_or(std::make_pair(1.f,uint8_t(0)));
             sceGxmDepthStencilSurfaceSetBackgroundDepth(&t.depth,seed.first);
             sceGxmDepthStencilSurfaceSetBackgroundStencil(&t.depth,seed.second);}
@@ -1070,7 +1128,6 @@ public:
             if(f==resources.textures.end()){resources.textures.push_back(tex);slots[i]=unsigned(resources.textures.size());}
             else slots[i]=unsigned(f-resources.textures.begin()+1);
         }
-        std::vector<SceGxmTexture> descriptors;prepare_textures(resources,descriptors);
         bool had_target=find(spec)!=nullptr;auto& t=ensure(spec,false);
         std::array<ColorSlot,3> color_slots{};
         for(unsigned i=0;i<3;++i)color_slots[i]=!t.storage[i]?ColorSlot::vacant:t.storage[i].use_count()==1?ColorSlot::reusable:ColorSlot::pinned;
@@ -1078,12 +1135,14 @@ public:
         // a numerical failure cannot destroy the previous authoritative one.
         unsigned next=choose_color_slot(color_slots,t.current,t.valid&&validate);
         if(color_slots[next]!=ColorSlot::reusable)t.allocate_color(next);
+        prime_color_slot(t,next);
+        std::vector<SceGxmTexture> descriptors;prepare_textures(resources,descriptors);
         sceGxmDepthStencilSurfaceSetForceLoadMode(&t.depth,depth_valid?SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED:SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
         constexpr uint32_t sentinel=0x7f19e3a5,gpu_sentinel=0xb16a29c4;
         // Never CPU-write into a previously GPU-authored candidate solely
         // for diagnostics: on mapped-memory emulators this sets dirty and
         // need_surface_sync before rendering even begins.
-        if(validate&&!t.gpu_written[next]&&(!t.valid||next!=t.current)){
+        if(validate&&!t.readback_primed[next]&&!t.gpu_written[next]&&(!t.valid||next!=t.current)){
             auto* pixels=static_cast<uint32_t*>(t.storage[next]->data);
             for(const auto& sample:oracle)pixels[size_t(sample.y)*t.pitch+sample.x]=sentinel;
         }
@@ -1137,7 +1196,6 @@ public:
             }else{
                 pixels=static_cast<const uint32_t*>(t.storage[next]->data);
                 if(has_sentinel(pixels)){
-                    explicit_readback=true;
                     pixels=transfer_readback(t,next);
                     const bool recovered=!has_sentinel(pixels);
                     transfer_recoveries+=recovered;
@@ -1278,6 +1336,7 @@ public:
             slots[i]=!t.storage[i]?ColorSlot::vacant:t.storage[i].use_count()==1?ColorSlot::reusable:ColorSlot::pinned;
         auto next=choose_color_slot(slots,t.current,true);
         if(slots[next]!=ColorSlot::reusable)t.allocate_color(next);
+        prime_color_slot(t,next);
         sceGxmDepthStencilSurfaceSetBackgroundDepth(&t.depth,depth_value);
         sceGxmDepthStencilSurfaceSetBackgroundStencil(&t.depth,stencil);
         sceGxmDepthStencilSurfaceSetForceLoadMode(&t.depth,SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
@@ -1335,7 +1394,7 @@ public:
             if(t.source.expired())expired+=t.storage->bytes;
         }
         std::fprintf(log,"GPU POOL DIRECT bindings=%u saved_upload_bytes=%llu\n",unsigned(pool_direct_bindings),(unsigned long long)pool_saved_bytes);
-        std::fprintf(log,"GPU READBACK transfer_mode=%u transfers=%u recovered=%u time_us=%llu\n",unsigned(explicit_readback),transfer_reads,transfer_recoveries,(unsigned long long)readback_us);
+        std::fprintf(log,"GPU READBACK transfer_mode=%u transfers=%u recovered=%u time_us=%llu certified=%u primed_slots=%u\n",unsigned(explicit_readback),transfer_reads,transfer_recoveries,(unsigned long long)readback_us,unsigned(readback_certified),primed_slots);
         std::fprintf(log,"GPU NATIVE CACHE user=%u cdram=%u expired=%u logical=%u uploads=%u reused=%u\n",
             unsigned(user),unsigned(cdram),unsigned(expired),unsigned(cache_charge),unsigned(cache_uploads),unsigned(cache_reuses));
     }
@@ -1416,7 +1475,7 @@ struct GxmBackend::Impl {
     bool active(const TargetSpec& spec){auto it=find(spec);return it!=native_targets.end()&&it->native_color_valid;}
     void sync_color(const TargetSpec& spec){
         auto it=find(spec);if(it==native_targets.end()||!it->native_color_valid||it->shadow_color_valid)return;
-        shadow.adopt_native_color(spec,renderer.snapshot(spec));++transfers;it->shadow_color_valid=true;
+        shadow.adopt_native_color(spec,*renderer.capture(spec));++transfers;it->shadow_color_valid=true;
     }
     void cpu_written(const TargetSpec& spec,bool color,bool depth){
         auto it=find(spec);if(it!=native_targets.end())it->cpu_written(color,depth);
@@ -1437,6 +1496,7 @@ struct GxmBackend::Impl {
                 (unsigned long long)lower_us,(unsigned long long)cpu_us,(unsigned long long)native_us,
                 unsigned(shadow.replay_hits()),unsigned(shadow.replay_misses()),unsigned(shadow.replay_bytes()),unsigned(lattice_draws),unsigned(depth_write_only),preview_factor,unsigned(preview_draws),(unsigned long long)preview_us);
             std::fprintf(log,"GPU GRAPH attempts=%u compiled=%u draws=%u dependent_compiled=%u dependent_draws=%u us=%llu\n",unsigned(graph_attempts),unsigned(graph_compiled),unsigned(graph_draws),unsigned(graph_dep_compiled),unsigned(graph_dep_draws),(unsigned long long)graph_us);
+            std::fprintf(log,"GPU UNIFORM DEPTH fast=%u resolves=%u\n",unsigned(shadow.uniform_depth_fast()),unsigned(shadow.uniform_depth_resolves()));
             renderer.report_texture_cache(log);std::fflush(log);
         }
     }

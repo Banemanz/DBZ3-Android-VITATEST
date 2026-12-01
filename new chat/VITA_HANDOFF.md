@@ -2281,3 +2281,8 @@ An owner-private checksummed object cache now exists separately; when
 the pinned executable, CLI/SDK, TOMLs, AOT transformation/compile and
 ABI fingerprints match, reuse the 45 object files in a fresh local build
 rather than regenerating. Never add this cache to git.
+
+
+## M48 native readback and EDRAM plane architecture
+
+See [M48_READBACK_AND_EDRAM_PLANES.md](M48_READBACK_AND_EDRAM_PLANES.md) for trace interpretation, device gate, exact uniform-plane metadata and resolve policy, pinned reference paths, and next emulator checks. Private exact and Preview4 AOT packages remain outside the repository.

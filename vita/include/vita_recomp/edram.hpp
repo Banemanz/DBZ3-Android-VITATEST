@@ -13,6 +13,7 @@ public:
     uint32_t read(size_t address,uint32_t initial)const noexcept;
     bool has_tiles(size_t first,size_t count)const noexcept;
     void write(size_t address,uint32_t value,uint32_t mask,uint32_t initial);
+    void fill_run(size_t address,size_t count,uint32_t value);
     size_t bytes()const noexcept{return allocated_*sizeof(Tile);}
 private:
     struct Tile {std::array<uint32_t,tile_words> words{};std::bitset<tile_words> valid;};
@@ -25,7 +26,7 @@ class ReferenceTargetRenderer final:public TargetRenderer {
 public:
     explicit ReferenceTargetRenderer(bool tile_backing=false):backing_(tile_backing?std::make_unique<EdramBacking>():nullptr){}
     bool edram_transfers()const noexcept override{return bool(backing_);}
-    void trim_optional_caches() noexcept override{replay_cache_.trim();}
+    void trim_optional_caches() noexcept override{replay_cache_.trim();for(auto& e:targets_)e.depth_image.reset();}
     void restore_edram_target(const TargetSpec&) override;
     void clear_region(const TargetSpec&,Scissor,std::optional<uint32_t>,std::optional<std::pair<float,uint8_t>>) override;
     std::shared_ptr<const Texture> resolve_samples(const TargetSpec&,uint8_t,bool) override;
@@ -43,6 +44,8 @@ public:
     // depth or unwritten MSAA lanes. Full-plane clears can retire it for free.
     void defer_metadata(const TargetSpec&,const Frame&);
     size_t deferred_metadata_count() const noexcept;
+    size_t uniform_depth_fast() const noexcept{return uniform_depth_fast_;}
+    size_t uniform_depth_resolves() const noexcept{return uniform_depth_resolves_;}
     size_t metadata_replayed() const noexcept{return metadata_replayed_;}
     size_t metadata_dropped() const noexcept{return metadata_dropped_;}
     size_t replay_hits() const noexcept{return replay_cache_.hits();}
@@ -73,6 +76,9 @@ private:
         bool full_color=false;
         std::optional<uint32_t> uniform_color{};
         std::weak_ptr<const Texture> uniform_image{};
+        std::optional<std::pair<float,uint8_t>> uniform_depth{{1.f,0}};
+        bool depth_known=true,depth_all_samples=true,depth_mask_full=false;
+        std::shared_ptr<const Texture> depth_image{};
     };
     std::vector<Entry> targets_;
     ReferenceDrawCache replay_cache_;
@@ -82,6 +88,9 @@ private:
     void archive(Entry&);
     void flush_metadata(Entry&);
     void drop_metadata(Entry&);
+    void invalidate_depth(Entry&);
+    void uniform_depth_write(Entry&,std::pair<float,uint8_t>,uint16_t);
+    size_t uniform_depth_fast_=0,uniform_depth_resolves_=0;
     size_t metadata_replayed_=0,metadata_dropped_=0;
     size_t submissions_=0,presents_=0;
     std::shared_ptr<const Texture> last_presented_;

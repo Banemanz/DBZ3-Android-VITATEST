@@ -798,6 +798,39 @@ std::optional<PlaneClear> uniform_plane_clear(const Frame& f,std::optional<Plane
     if(known!=7u)return {};
     return value;
 }
+std::optional<UniformDepthWrite> uniform_metadata_depth(const Frame& f,uint32_t w,uint32_t h,
+    std::optional<std::pair<float,uint8_t>> prior) noexcept{
+    auto value=prior.value_or(std::pair<float,uint8_t>{});
+    bool have_z=bool(prior),have_stencil=bool(prior);
+    uint16_t mask=0;
+    auto writes=[](const StencilFace& st){return st.write_mask&&
+        (st.fail!=StencilOp::keep||st.pass!=StencilOp::keep||st.depth_fail!=StencilOp::keep);};
+    for(const auto& d:f.draws){
+        const bool stencil=writes(d.stencil_front)||writes(d.stencil_back);
+        if(!d.depth_write&&!stencil)continue;
+        auto rect=raster_rectangle(f,d,w,h);
+        if(!rect||rect->left||rect->top||rect->right!=w||rect->bottom!=h)return {};
+        if(d.depth_write){
+            const auto p=transform(f.vertices[f.indices[d.first]],d.transform);
+            float z=p.z/p.w;
+            for(unsigned j=1;j<6;++j){const auto q=transform(f.vertices[f.indices[d.first+j]],d.transform);
+                if(q.z/q.w!=z)return {};}
+            if(d.viewport)z=z*d.viewport->zs+d.viewport->zo;
+            if(!std::isfinite(z))return {};
+            value.first=z;have_z=true;mask|=16;
+        }
+        if(stencil){
+            const auto& front=d.stencil_front;const auto& back=d.stencil_back;
+            if(front!=back||(front.pass!=StencilOp::zero&&front.pass!=StencilOp::replace))return {};
+            if(!have_stencil&&front.write_mask!=255)return {};
+            const auto replacement=front.pass==StencilOp::zero?uint8_t(0):front.reference;
+            value.second=uint8_t((value.second&~front.write_mask)|(replacement&front.write_mask));
+            have_stencil=true;mask|=uint16_t(front.write_mask)<<8;
+        }
+    }
+    if(!mask||!have_z||!have_stencil)return {};
+    return UniformDepthWrite{value,mask};
+}
 void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32_t h,bool preserve,bool track_writes,bool metadata_only,bool track_color,bool compile_fragments,unsigned raster_workers){
     validate(f);if(!bounded_surface(w,h))throw std::invalid_argument("invalid reference target");
     auto& pixels=surface.color.rgba;auto& depth=surface.depth;auto& stencil=surface.stencil;

@@ -75,7 +75,7 @@ Texture decode_texture_linear(const uint8_t* raw,size_t bytes,uint32_t w,uint32_
     if(!raw||bytes<layout.span)throw std::invalid_argument("short texture data");
     auto rows=layout.rows,unit=layout.unit;pitch=layout.pitch;
     bool compressed=layout.compressed;
-    Texture out{w,h,std::vector<uint32_t>(size_t(w)*h)};
+    Texture out{w,h,RenderPixels(size_t(w)*h)};
     for(uint32_t y=0;y<rows;++y){
         auto p=raw+size_t(y)*pitch;
         if(compressed){

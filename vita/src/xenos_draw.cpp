@@ -166,15 +166,33 @@ std::shared_ptr<const Texture> XenosDrawBridge::cached_texture(const GpuRing& r,
             return textures_.back().texture;
         }
     }
-    auto tex=std::make_shared<const Texture>(read_texture(r,desc));++decodes_;
+    // Retire old cache-only generations before allocating the replacement.
+    // This is especially important when the CDRAM arena is nearly full:
+    // decode-first otherwise momentarily duplicates the working set.
+    const auto pool=render_storage_stats();
+    const size_t charge=extent+size_t(texture_pitch(desc.width))*desc.height*4u;
+    const size_t budget=pool.capacity>=24*1024*1024?20*1024*1024:12*1024*1024;
+    if(charge<=budget)while(!textures_.empty()&&(texture_bytes_+charge>budget||textures_.size()>=32)){
+        ++texture_evictions_;texture_bytes_-=textures_.front().bytes.size()+texture_storage(*textures_.front().texture);
+        textures_.erase(textures_.begin());
+    }
+    std::shared_ptr<const Texture> tex;
+    try{tex=std::make_shared<const Texture>(read_texture(r,desc));}
+    catch(const std::bad_alloc&){
+        // No draw has yet consumed this new image. Release optional
+        // owners and retry, never discard an already queued snapshot.
+        texture_evictions_+=textures_.size();textures_.clear();texture_bytes_=0;
+        tex=std::make_shared<const Texture>(read_texture(r,desc));
+    }
+    ++decodes_;
     try{cache_texture(desc,bytes,extent,tex,false);}
-    catch(const std::bad_alloc&){textures_.clear();texture_bytes_=0;} // cache is optional
+    catch(const std::bad_alloc&){texture_evictions_+=textures_.size();textures_.clear();texture_bytes_=0;} // cache is optional
     return tex;
 }
 void XenosDrawBridge::cache_texture(const TextureFetch& desc,const uint8_t* bytes,uint32_t extent,
                                   std::shared_ptr<const Texture> tex,bool resolved){
     size_t add=extent+texture_storage(*tex);
-    constexpr size_t cache_budget=12*1024*1024;
+    const size_t cache_budget=render_storage_stats().capacity>=24*1024*1024?20*1024*1024:12*1024*1024;
     if(add>cache_budget)return; // do not reject a valid texture solely for an optional cache
     // Superseded resolve captures should stop pinning native surfaces.
     // Preserve the ordinary multi-version CPU texture cache for workloads
@@ -185,11 +203,26 @@ void XenosDrawBridge::cache_texture(const TextureFetch& desc,const uint8_t* byte
             texture_bytes_-=it->bytes.size()+texture_storage(*it->texture);it=textures_.erase(it);
         }else ++it;
     }
-    while(!textures_.empty()&&(texture_bytes_+add>cache_budget||textures_.size()>=16)){
-        texture_bytes_-=textures_.front().bytes.size()+texture_storage(*textures_.front().texture);
+    while(!textures_.empty()&&(texture_bytes_+add>cache_budget||textures_.size()>=32)){
+        ++texture_evictions_;texture_bytes_-=textures_.front().bytes.size()+texture_storage(*textures_.front().texture);
         textures_.erase(textures_.begin());
     }
-    textures_.push_back({desc,std::vector<uint8_t>(bytes,bytes+extent),std::move(tex),resolved});texture_bytes_+=add;
+    textures_.push_back({desc,RenderBuffer<uint8_t>(bytes,bytes+extent),std::move(tex),resolved});texture_bytes_+=add;
+}
+void XenosDrawBridge::trim_optional_caches() noexcept{
+    // Both exact raw bytes and decoded pixels can live outside the
+    // C++ heap; evict only entries consuming significant heap memory.
+    // Shader programs remain bounded by their independent LRU limits.
+    for(auto it=textures_.begin();it!=textures_.end();){
+        void* base=nullptr;size_t cap=0;
+        const bool raw_pool=render_storage_range(it->bytes.data(),it->bytes.capacity(),base,cap);
+        const bool image_pool=render_storage_range(it->texture->rgba.data(),it->texture->rgba.capacity()*4,base,cap);
+        const size_t heap_bytes=(raw_pool?0:it->bytes.capacity())+(image_pool?0:it->texture->rgba.capacity()*4);
+        if(heap_bytes>=64*1024){
+            texture_bytes_-=it->bytes.size()+texture_storage(*it->texture);
+            it=textures_.erase(it);++texture_evictions_;
+        }else ++it;
+    }
 }
 bool XenosDrawBridge::unchanged_resolve(const TextureFetch& desc,const uint8_t* bytes,uint32_t extent,const Texture& image) const{
     for(const auto& entry:textures_)if(entry.resolved&&same_texture(entry.desc,desc)&&
@@ -212,7 +245,7 @@ void XenosDrawBridge::remember_resolve(const TextureFetch& desc,const uint8_t* b
         }
     }
     try{cache_texture(desc,bytes,extent,std::move(tex),true);}
-    catch(const std::bad_alloc&){textures_.clear();texture_bytes_=0;}
+    catch(const std::bad_alloc&){texture_evictions_+=textures_.size();textures_.clear();texture_bytes_=0;}
 }
 const std::optional<NativeShaderPlan>& XenosDrawBridge::cached_plan(const GpuRing::Shader& vs,const GpuRing::Shader& ps,bool depth_only){
     auto same=[](const auto& a,const auto& b){return a==b||(a&&b&&*a==*b);};

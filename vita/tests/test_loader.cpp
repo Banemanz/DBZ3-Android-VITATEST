@@ -3050,6 +3050,72 @@ int main(int argc,char** argv){
             check(bool(ppm),"host reference frame saved");
         }
     }
+    {
+        using namespace render;
+        // The title trace repeatedly cleared a 12 MiB texture cache.
+        // Eight 512x512 RGBA images plus their exact guest bytes consume
+        // 16 MiB. Exercise 535 pressure notifications, with real byte
+        // checks rather than content hashes or generation assumptions.
+        auto mem=std::make_unique<GuestMemory>(16*1024*1024);
+        PhysicalArena physical(*mem);GpuRing ring(*mem,physical);
+        constexpr uint32_t count=8,extent=512*512*4;
+        auto v=physical.allocate(count*extent,4,0,0xffffffff,4096);
+        auto p=physical.physical_address(v);
+        const auto before=render_storage_stats();
+        {
+            XenosDrawBridge bridge;
+            std::array<TextureFetch,count> fetch{};
+            std::array<std::shared_ptr<const Texture>,count> originals{};
+            std::vector<uint32_t> raw(extent/4);
+            bool exact=true;
+            for(unsigned i=0;i<count;++i){
+                std::fill(raw.begin(),raw.end(),0xff000000u|i*0x010203u);
+                mem->write(v+i*extent,raw.data(),extent);
+                fetch[i].physical=p+i*extent;fetch[i].width=fetch[i].height=fetch[i].pitch=512;
+                fetch[i].swizzle=0x688;fetch[i].format=TextureFormat::rgba8;
+                originals[i]=bridge.scanout(ring,fetch[i]);
+                void* base=nullptr;size_t capacity=0;
+                exact&=render_storage_range(originals[i]->rgba.data(),extent,base,capacity)&&
+                    reinterpret_cast<uintptr_t>(originals[i]->rgba.data())%64==0;
+            }
+            const auto loaded=render_storage_stats();
+            auto start=std::chrono::steady_clock::now();
+            for(unsigned frame=0;frame<535;++frame){
+                bridge.trim_optional_caches();
+                for(unsigned i=0;i<count;++i)exact&=bridge.scanout(ring,fetch[i])==originals[i];
+            }
+            const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count();
+            check(exact&&bridge.texture_decodes()==count&&bridge.texture_evictions()==0&&
+                loaded.used>=before.used+2*count*extent,"M47 pooled cache survives 535 pressure events with exact guest bytes");
+            std::cout<<"M47 CACHE PRESSURE: "<<535*count<<" lookups, "<<bridge.texture_decodes()
+                <<" decodes, "<<bridge.texture_evictions()<<" evictions, "<<elapsed<<" ms\n";
+            // Direct aliases must remain immutable when guest memory
+            // changes, even when the old allocation remains externally held.
+            uint32_t changed=0xffcafeba;
+            mem->write(v,&changed,4);
+            auto fresh=bridge.scanout(ring,fetch[0]);
+            check(fresh!=originals[0]&&fresh->rgba[0]==changed&&originals[0]->rgba[0]==0xff000000u&&
+                bridge.texture_decodes()==count+1,"M47 exact invalidation preserves old GPU texture lease");
+        }
+        const auto after=render_storage_stats();
+        check(after.used==before.used&&after.largest_free==before.largest_free&&after.fallback==before.fallback,
+              "M47 arena coalesces released cache generations without heap fallback");
+        {
+            // Saturate the arena to exercise bounded fallback, then
+            // release out of order and prove adjacent spans coalesce.
+            std::array<RenderBuffer<uint8_t>,16> slots;
+            for(auto& slot:slots)slot.resize(2*1024*1024);
+            const auto saturated=render_storage_stats();
+            RenderBuffer<uint8_t> overflow(2*1024*1024);
+            const auto full=render_storage_stats();
+            check(full.fallback>saturated.fallback&&overflow.size()==2*1024*1024,
+                  "M47 pool exhaustion falls back rather than corrupting live storage");
+            for(unsigned i=0;i<16;i+=2)RenderBuffer<uint8_t>().swap(slots[i]);
+            for(unsigned i=1;i<16;i+=2)RenderBuffer<uint8_t>().swap(slots[i]);
+        }
+        check(render_storage_stats().used==before.used&&render_storage_stats().largest_free==before.largest_free,
+              "M47 fragmented pool restores contiguous free span");
+    }
     // Optional native host preview uses the exact framebuffer renderer.
     if(argc==2){
         std::vector<uint32_t> frame(960*544);

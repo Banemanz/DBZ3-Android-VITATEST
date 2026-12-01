@@ -15,9 +15,105 @@
 #ifdef __vita__
 #include <psp2/kernel/cpu.h>
 #include <psp2/kernel/threadmgr.h>
+#include <psp2/kernel/sysmem.h>
 #endif
 
 namespace vita_recomp::render {
+namespace {
+constexpr size_t render_pool_alignment=4096,render_pool_min=64*1024,render_pool_max=32*1024*1024;
+struct BulkRenderPool {
+    struct Span {size_t offset,size;};
+    std::mutex mutex;
+    // No allocator recursion; <=512 simultaneous >=64 KiB allocations.
+    std::array<Span,1024> free{};
+    size_t count=0,capacity=0,used=0,peak=0,allocations=0,fallback=0;
+    uint8_t* base=nullptr;
+    bool attempted=false;
+    void init() noexcept{
+        if(attempted)return;
+        attempted=true;
+#ifdef __vita__
+        SceKernelFreeMemorySizeInfo info{};info.size=sizeof(info);
+        if(sceKernelGetFreeMemorySize(&info)<0)return;
+        // Dedicated graphics RAM, not guest USER backing. Preserve at
+        // least 24 MiB for render targets, mapped driver buffers and display.
+        for(size_t request=render_pool_max;request>=8*1024*1024;request-=8*1024*1024){
+            if(info.size_cdram<0||size_t(info.size_cdram)<request+24*1024*1024)continue;
+            auto uid=sceKernelAllocMemBlock("VitaRecompRenderPool",SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW,request,nullptr);
+            if(uid<0)continue;
+            void* address=nullptr;
+            if(sceKernelGetMemBlockBase(uid,&address)<0){sceKernelFreeMemBlock(uid);continue;}
+            // Process-lifetime storage: vectors may survive a GXM context.
+            base=static_cast<uint8_t*>(address);capacity=request;break;
+        }
+#else
+        alignas(render_pool_alignment) static uint8_t host_memory[render_pool_max];
+        base=host_memory;capacity=sizeof(host_memory);
+#endif
+        if(base){free[0]={0,capacity};count=1;}
+    }
+    bool contains(const void* ptr,size_t bytes) const noexcept{
+        const auto p=reinterpret_cast<uintptr_t>(ptr),b=reinterpret_cast<uintptr_t>(base);
+        return base&&p>=b&&p-b<capacity&&bytes<=capacity-(p-b);
+    }
+    static size_t rounded(size_t bytes) noexcept{return (bytes+render_pool_alignment-1)&~(render_pool_alignment-1);}
+    void* alloc(size_t bytes) noexcept{
+        init();
+        if(bytes<=capacity){
+            const auto n=rounded(bytes);
+            for(size_t i=0;i<count;++i)if(free[i].size>=n){
+                auto offset=free[i].offset;free[i].offset+=n;free[i].size-=n;
+                if(!free[i].size){std::move(free.begin()+i+1,free.begin()+count,free.begin()+i);--count;}
+                used+=n;peak=std::max(used,peak);++allocations;return base+offset;
+            }
+        }
+        ++fallback;return nullptr;
+    }
+    void release(void* ptr,size_t bytes) noexcept{
+        const size_t offset=static_cast<uint8_t*>(ptr)-base,n=rounded(bytes);
+        size_t i=0;while(i<count&&free[i].offset<offset)++i;
+        const bool left=i&&free[i-1].offset+free[i-1].size==offset;
+        const bool right=i<count&&offset+n==free[i].offset;
+        if(left&&right){
+            free[i-1].size+=n+free[i].size;
+            std::move(free.begin()+i+1,free.begin()+count,free.begin()+i);--count;
+        }else if(left)free[i-1].size+=n;
+        else if(right){free[i].offset=offset;free[i].size+=n;}
+        else{
+            // Metadata bound follows from minimum allocation size.
+            if(count==free.size())std::terminate();
+            std::move_backward(free.begin()+i,free.begin()+count,free.begin()+count+1);
+            free[i]={offset,n};++count;
+        }
+        used-=n;
+    }
+};
+BulkRenderPool& bulk_pool(){static BulkRenderPool pool;return pool;}
+}
+void* render_storage_alloc(size_t bytes){
+    if(bytes>=render_pool_min&&bytes<=render_pool_max){
+        auto& p=bulk_pool();std::lock_guard lock(p.mutex);
+        if(auto* ptr=p.alloc(bytes))return ptr;
+    }
+    return ::operator new(bytes);
+}
+void render_storage_free(void* ptr,size_t bytes) noexcept{
+    if(bytes>=render_pool_min&&bytes<=render_pool_max){
+        auto& p=bulk_pool();std::lock_guard lock(p.mutex);
+        if(p.contains(ptr,bytes)){p.release(ptr,bytes);return;}
+    }
+    ::operator delete(ptr);
+}
+RenderStorageStats render_storage_stats() noexcept{
+    auto& p=bulk_pool();std::lock_guard lock(p.mutex);
+    size_t largest=0;for(size_t i=0;i<p.count;++i)largest=std::max(largest,p.free[i].size);
+    return {p.capacity,p.used,p.peak,largest,p.allocations,p.fallback};
+}
+bool render_storage_range(const void* ptr,size_t bytes,void*& base,size_t& capacity) noexcept{
+    auto& p=bulk_pool();std::lock_guard lock(p.mutex);
+    if(!p.contains(ptr,bytes)||!bytes)return false;
+    base=p.base;capacity=p.capacity;return true;
+}
 namespace {
 // Persistent, bounded row workers for expensive reference fragments.
 // The jobs never touch GXM, guest memory, kernel state or mutable shader
@@ -318,7 +414,7 @@ Frame test_scene(float phase){
     // Muted gradient background, procedural tiled texture, layered geometry.
     quad(f,-1,1,2,2,1,rgba(21,30,47),Material::color,Blend::opaque,false);
     f.vertices[2].rgba=rgba(7,10,18);f.vertices[3].rgba=rgba(7,10,18);
-    f.texture={64,64,std::vector<uint32_t>(64*64)};
+    f.texture={64,64,RenderPixels(64*64)};
     for(unsigned y=0;y<64;++y)for(unsigned x=0;x<64;++x){
         bool a=((x/8)^(y/8))&1;
         f.texture.rgba[y*64+x]=a?rgba(56,111,134):rgba(26,53,75);
@@ -348,7 +444,7 @@ Frame status_frame(const uint32_t* pixels,uint32_t pitch){
     if(!pixels||pitch<width||pitch>2048)throw std::invalid_argument("invalid status surface");
     Frame f;
     quad(f,-1,1,2,2,.5f,0xffffffff,Material::texture,Blend::opaque,false);
-    f.texture={width,height,std::vector<uint32_t>(size_t(width)*height)};
+    f.texture={width,height,RenderPixels(size_t(width)*height)};
     for(uint32_t y=0;y<height;++y)std::copy_n(pixels+size_t(y)*pitch,width,f.texture.rgba.data()+size_t(y)*width);
     return f;
 }
@@ -709,7 +805,7 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
         if(surface.color.width!=w||surface.color.height!=h||pixels.size()!=size_t(w)*h||depth.size()!=pixels.size()||stencil.size()!=pixels.size())
             throw std::invalid_argument("reference target preservation");
     }else{
-        surface.color={w,h,std::vector<uint32_t>(size_t(w)*h,0xff000000)};
+        surface.color={w,h,RenderPixels(size_t(w)*h,0xff000000)};
         depth.assign(pixels.size(),1.f);
         stencil.assign(pixels.size(),0);
     }
@@ -1161,7 +1257,7 @@ struct ReplayKey {
 struct ReplayEntry {
     ReplayKey key;
     // Only destination-dependent fixed-function state is captured.
-    std::vector<uint32_t> input_color;
+    RenderPixels input_color;
     std::vector<float> input_depth;
     std::vector<uint8_t> input_stencil;
     ReferenceSurface output;
@@ -1263,7 +1359,7 @@ bool ReferenceDrawCache::submit(const Frame& f,const Draw& d,ReferenceSurface& d
         if(read_depth)e->input_depth=dst.depth;
         if(read_stencil)e->input_stencil=dst.stencil;
         auto& out=e->output;
-        out.color={dst.color.width,dst.color.height,read_color?e->input_color:std::vector<uint32_t>(n)};
+        out.color={dst.color.width,dst.color.height,read_color?e->input_color:RenderPixels(n)};
         out.depth=read_depth?e->input_depth:std::vector<float>(n,1.f);
         out.stencil=read_stencil?e->input_stencil:std::vector<uint8_t>(n,0);
         out.writes.assign(n,0);
@@ -1275,7 +1371,7 @@ bool ReferenceDrawCache::submit(const Frame& f,const Draw& d,ReferenceSurface& d
         reference_submit(isolated,out,dst.color.width,dst.color.height,true,true);
         e->all_color=d.color_mask==15&&std::all_of(out.writes.begin(),out.writes.end(),[](uint16_t v){return (v&15)==15;});
         e->all_depth=d.depth_write&&std::all_of(out.writes.begin(),out.writes.end(),[](uint16_t v){return v&16;});
-        if(!d.color_mask)std::vector<uint32_t>().swap(out.color.rgba);
+        if(!d.color_mask)RenderPixels().swap(out.color.rgba);
         if(!d.depth_write)std::vector<float>().swap(out.depth);
         if(!write_stencil)std::vector<uint8_t>().swap(out.stencil);
         // Commit only after successful evaluation; cache allocation failure
@@ -1350,7 +1446,7 @@ Frame clip_scissors(const Frame& frame,uint32_t w,uint32_t h){
     if(!out.draws.empty())validate(out);
     return out;
 }
-std::vector<uint32_t> reference_draw(const Frame& f,uint32_t w,uint32_t h){
+RenderPixels reference_draw(const Frame& f,uint32_t w,uint32_t h){
     ReferenceSurface surface;
     reference_submit(f,surface,w,h,false);
     return std::move(surface.color.rgba);

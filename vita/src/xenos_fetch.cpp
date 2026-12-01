@@ -258,7 +258,7 @@ Texture read_texture(const GpuRing& ring,const TextureFetch& f){
                 }
             }
         }
-        tex={f.width,f.height,std::vector<uint32_t>(size_t(cols)*rows)};
+        tex={f.width,f.height,RenderPixels(size_t(cols)*rows)};
         const unsigned group=8;
         const unsigned xor_lane=endian_xor[f.endian];
         for(uint32_t y=0;y<rows;++y){
@@ -279,7 +279,7 @@ Texture read_texture(const GpuRing& ring,const TextureFetch& f){
     if(f.format==TextureFormat::rgba8||f.format==TextureFormat::d24s8){
         // RGBA8 has four adjacent pixels per 16-byte microtile segment.
         // Bypass the intermediate linear byte image and its second copy.
-        tex={f.width,f.height,std::vector<uint32_t>(size_t(cols)*rows)};
+        tex={f.width,f.height,RenderPixels(size_t(cols)*rows)};
         for(uint32_t y=0;y<rows;++y)for(uint32_t x=0;x<cols;){
             unsigned count=std::min(4u,cols-x);
             uint32_t at=f.tiled?xenos_tiled_offset(x+ox,y+oy,pitch_blocks,4):(y+oy)*row_bytes+(x+ox)*4;

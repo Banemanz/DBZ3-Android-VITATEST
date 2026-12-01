@@ -257,7 +257,7 @@ ReferenceTargetRenderer::Entry& ReferenceTargetRenderer::open_target(const Targe
     for(const auto& e:targets_)if(targets_overlap(t,e.spec))throw std::invalid_argument("reference target alias");
     Entry e{t,{},{},0,false,initial_color,{}};
     auto& s=e.surface;const size_t n=size_t(t.width)*t.height;
-    s.color={t.width,t.height,std::vector<uint32_t>(n,initial_color)};
+    s.color={t.width,t.height,RenderPixels(n,initial_color)};
     s.depth.assign(n,1.f);s.stencil.assign(n,0);
     if(backing_){
         s.writes.assign(n,0);
@@ -541,7 +541,7 @@ std::shared_ptr<const Texture> ReferenceTargetRenderer::resolve_samples(const Ta
     if(!is_depth&&((first==0&&count==1)||it->full_color))return capture(t);
     if(is_depth||!it->full_color)flush_metadata(*it);
     const auto& s=it->surface;
-    auto out=std::make_shared<Texture>(Texture{t.width,t.height,std::vector<uint32_t>(size_t(t.width)*t.height)});
+    auto out=std::make_shared<Texture>(Texture{t.width,t.height,RenderPixels(size_t(t.width)*t.height)});
     const PhysicalPlane plane(t,is_depth);
     for(uint32_t y=0;y<t.height;++y)for(uint32_t x=0;x<t.width;++x){
         size_t i=size_t(y)*t.width+x;
@@ -640,6 +640,9 @@ void EdramBridge::allocation_log(const char* stage) const noexcept{
     std::fprintf(log_,"GPU HEAP %s frame=%u bridge_cache=%u targets=%u\n",stage,unsigned(presents_),
         unsigned(pending_.cached_texture_bytes()),unsigned(targets_.size()));
 #endif
+    const auto pool=render_storage_stats();
+    std::fprintf(log_,"GPU RENDER POOL capacity=%u used=%u peak=%u largest_free=%u allocations=%u fallback=%u cache_evictions=%u\n",
+        unsigned(pool.capacity),unsigned(pool.used),unsigned(pool.peak),unsigned(pool.largest_free),unsigned(pool.allocations),unsigned(pool.fallback),unsigned(pending_.texture_evictions()));
     std::fflush(log_);
 }
 bool EdramBridge::present(const GpuRing& r,uint32_t physical,uint32_t w,uint32_t h){
@@ -648,7 +651,11 @@ bool EdramBridge::present(const GpuRing& r,uint32_t physical,uint32_t w,uint32_t
 #ifdef __vita__
     // The C++ heap is fixed at 80 MiB. Keep transient decode/raster
     // headroom rather than waiting for larger title-screen resources to fail.
-    if(mallinfo().uordblks>56u*1024u*1024u){allocation_log("pressure");trim_optional_caches();allocation_log("trimmed");}
+    if(mallinfo().uordblks>56u*1024u*1024u){
+        const auto before=pending_.cached_texture_bytes();
+        trim_optional_caches();
+        if(before!=pending_.cached_texture_bytes()||presents_%120==0)allocation_log("pressure selective");
+    }
 #endif
     if(log_&&(presents_<5||presents_%120==0))allocation_log("present");
     try{
@@ -669,8 +676,20 @@ bool EdramBridge::present(const GpuRing& r,uint32_t physical,uint32_t w,uint32_t
     // Sparse scanout samples distinguish a uniform guest frontbuffer
     // from a bad native upload without a costly full-frame GPU readback.
     uint32_t center=image->rgba[size_t(h/2)*w+w/2],different=0;
-    if(log_)for(unsigned y=0;y<8;++y)for(unsigned x=0;x<8;++x)
-        different+=image->rgba[size_t((uint64_t(y)*h)/8)*w+(uint64_t(x)*w)/8]!=center;
+    if(log_){
+        bool black=(center&0xffffffu)==0;
+        for(unsigned y=0;y<8;++y)for(unsigned x=0;x<8;++x){
+            const auto sample=image->rgba[size_t((uint64_t(y)*h)/8)*w+(uint64_t(x)*w)/8];
+            different+=sample!=center;black&=(sample&0xffffffu)==0;
+        }
+        const unsigned parity=unsigned(presents_&1u);
+        ++scanout_count_[parity];black_scanout_[parity]+=black;
+        if(presents_<8||presents_%30==29){
+            std::fprintf(log_,"GPU SCANOUT SOURCE frame=%u center=%08x sparse_black=%u even_black=%u/%u odd_black=%u/%u\n",
+                unsigned(presents_+1),center,unsigned(black),black_scanout_[0],scanout_count_[0],black_scanout_[1],scanout_count_[1]);
+            black_scanout_={};scanout_count_={};
+        }
+    }
     const auto& scale=r.scaler();
     try{
     if(scale.active()){
@@ -869,7 +888,7 @@ bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
             // The initial contents of EDRAM are undefined on hardware.
             // Model never-written, non-aliased tiles as initial opaque black, without
             // wasting a Vita GPU surface or pretending to present a frame.
-            fallback={spec.width,spec.height,std::vector<uint32_t>(size_t(spec.width)*spec.height,
+            fallback={spec.width,spec.height,RenderPixels(size_t(spec.width)*spec.height,
                 depth_resolve?initial_depth:initial_color)};
             if(identity)captured=std::make_shared<const Texture>(std::move(fallback));
         }else if(backend_.edram_transfers())captured=backend_.resolve_samples(spec,(control>>4)&7,depth_resolve);

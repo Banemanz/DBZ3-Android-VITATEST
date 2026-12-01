@@ -29,7 +29,10 @@ public:
     bool can_replace_target() const noexcept{return fully_overwrites_planes(frame_);}
     void cancel() noexcept{frame_={};frame_bytes_=program_bytes_=0;recording_=false;}
     void retire() noexcept {in_flight_=false;}
-    void trim_optional_caches() noexcept{textures_.clear();texture_bytes_=0;plans_.clear();programs_.clear();}
+    // Retain shader translations and hot pooled texture data under ordinary
+    // pressure. Fail-safe full eviction remains available before decode.
+    void trim_optional_caches() noexcept;
+    size_t texture_evictions() const noexcept{return texture_evictions_;}
     size_t cached_texture_bytes() const noexcept{return texture_bytes_;}
     bool complete()const noexcept override{return !in_flight_&&frame_.draws.empty();}
     const char* failure_detail()const noexcept override{return error_.c_str();}
@@ -45,7 +48,7 @@ public:
     bool unchanged_resolve(const TextureFetch&,const uint8_t*,uint32_t,const Texture&) const;
     void remember_resolve(const TextureFetch&,const uint8_t*,uint32_t,std::shared_ptr<const Texture>);
 private:
-    struct TextureCache {TextureFetch desc;std::vector<uint8_t> bytes;std::shared_ptr<const Texture> texture;bool resolved=false;};
+    struct TextureCache {TextureFetch desc;RenderBuffer<uint8_t> bytes;std::shared_ptr<const Texture> texture;bool resolved=false;};
     struct ProgramCache {GpuRing::Shader code;bool vertex;std::shared_ptr<const ShaderProgram> program;std::string error;};
     std::vector<ProgramCache> programs_;
     std::shared_ptr<const ShaderProgram> cached_program(const GpuRing::Shader&,bool vertex);
@@ -60,7 +63,7 @@ private:
     std::vector<PlanCache> plans_;
     const std::optional<NativeShaderPlan>& cached_plan(const GpuRing::Shader&,const GpuRing::Shader&,bool depth_only);
     std::vector<TextureCache> textures_;
-    size_t texture_bytes_=0,frame_bytes_=0,translations_=0,decodes_=0,resolve_hits_=0,null_bindings_=0;
+    size_t texture_bytes_=0,texture_evictions_=0,frame_bytes_=0,translations_=0,decodes_=0,resolve_hits_=0,null_bindings_=0;
     FILE* texture_log_=nullptr;
     uint32_t reported_null_=0;
     void cache_texture(const TextureFetch&,const uint8_t*,uint32_t,std::shared_ptr<const Texture>,bool resolved);

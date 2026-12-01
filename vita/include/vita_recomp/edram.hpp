@@ -120,6 +120,7 @@ private:
     FILE* log_=nullptr;
     uint64_t draw_us_=0,submit_us_=0,resolve_us_=0,present_us_=0;
     unsigned timed_frames_=0,sync_calls_=0;
+    std::array<unsigned,2> black_scanout_{},scanout_count_{};
     uint64_t wait_us_=0,last_present_us_=0,wall_us_=0;
     Entry* bind_transfer(const TargetSpec&,bool restore);
     bool tiles_used(const TargetSpec&) const;

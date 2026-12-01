@@ -1,4 +1,4 @@
-# Vita native architecture: source-of-truth index (M46)
+# Vita native architecture: source-of-truth index (M47)
 
 Read this before rediscovering the stack. This document maps decisions to
 specific implementation files and pinned external references. Read the
@@ -7,6 +7,8 @@ inputs, generated code, object files, VPKs and shader words must never be
 committed, attached to the public PR or made part of CI.
 
 ## Latest continuation
+
+Read [M47_POOLED_RENDER_STORAGE.md](M47_POOLED_RENDER_STORAGE.md) for the frame-2272 allocation failure and M46 frame-510 telemetry, dedicated CDRAM allocator, direct mapped immutable texture sampling, selective pressure reclamation, fragment sync and odd/even scanout source diagnostics.
 
 Read [M46_NATIVE_RESIDENCY.md](M46_NATIVE_RESIDENCY.md) for latest M45 owner traces, explicit GXM staging readback, uniform-plane ownership and fused texture decode.
 

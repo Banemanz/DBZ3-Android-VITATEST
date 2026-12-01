@@ -9,6 +9,7 @@
 #include <utility>
 #include <cstdio>
 #include "xenos_program.hpp"
+#include "render_storage.hpp"
 namespace vita_recomp::render {
 constexpr uint32_t width=960,height=544,display_pitch=1024;
 constexpr uint32_t max_vertices=65535,max_indices=196608,max_draws=1024;
@@ -115,10 +116,16 @@ struct Draw {
 uint32_t effective_blend_word(const Draw&) noexcept;
 bool valid_blend_word(uint32_t) noexcept;
 struct Texture {
-    uint32_t width=0,height=0;std::vector<uint32_t> rgba;
+    uint32_t width=0,height=0;RenderPixels rgba;
     // D24 sampling retains original 24-bit words and applies descriptor
     // swizzle in the programmable sampler, not via an 8-bit conversion.
     bool depth24=false;uint16_t depth_swizzle=0x688;
+    Texture()=default;
+    Texture(uint32_t w,uint32_t h,RenderPixels pixels,bool depth=false,uint16_t swizzle=0x688)
+        :width(w),height(h),rgba(std::move(pixels)),depth24(depth),depth_swizzle(swizzle){}
+    template<class Alloc> Texture(uint32_t w,uint32_t h,const std::vector<uint32_t,Alloc>& pixels,bool depth=false,uint16_t swizzle=0x688)
+        :width(w),height(h),rgba(pixels.begin(),pixels.end()),depth24(depth),depth_swizzle(swizzle){}
+
 };
 struct Frame {
     std::vector<Vertex> vertices;
@@ -233,7 +240,7 @@ void validate(const Frame&);
 // A deterministic independently drawn reference; not an Xenos shader emulator.
 Frame test_scene(float phase=0);
 Frame status_frame(const uint32_t* pixels,uint32_t pitch);
-std::vector<uint32_t> reference_draw(const Frame&,uint32_t w=width,uint32_t h=height);
+RenderPixels reference_draw(const Frame&,uint32_t w=width,uint32_t h=height);
 #ifdef __vita__
 class GxmBackend final:public TargetRenderer {
 public:

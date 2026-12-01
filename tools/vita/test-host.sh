@@ -66,6 +66,8 @@ drain
 "$OUT/host-loader" "$OUT/host-import-screen.ppm"
 "$CXX" "${FLAGS[@]}" "${OBJECTS[@]}" vita/tests/test_native_graph_machine.cpp "${CODEC_LIBS[@]}" -o "$OUT/test-native-graph-machine"
 "$OUT/test-native-graph-machine"
+"$CXX" "${FLAGS[@]}" "${OBJECTS[@]}" vita/tests/test_native_replay.cpp "${CODEC_LIBS[@]}" -o "$OUT/test-native-replay"
+"$OUT/test-native-replay" "$OUT/native-replay.ppm"
 # Optional exact resolve-fixture replay through the ARM NEON code using
 # the pinned ReXGlue SIMDe headers on an ordinary x86 Linux host.
 if [[ "${VITA_TEST_SIMDE_NEON:-0}" == 1 ]]; then

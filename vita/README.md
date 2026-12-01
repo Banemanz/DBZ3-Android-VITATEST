@@ -2220,3 +2220,15 @@ exact/Preview4 tests remain required. See
 `new chat/M50_D3D_AUDIO_AND_RETIREMENT.md` for tests, design and safe
 incremental AOT overlay build. No locally generated objects/game data
 belong in the repository.
+
+## M51 — event-driven D3D blocker and exact native pass replay
+
+M50's owner trace reached over 503k SDK blocker calls (frame 982) and
+773 repeated direct scanouts (frame 960). M51 uses the verified native
+SDK common case and bounded, cooperative ring/completion waits while
+retaining original timeout recovery. The exact native pass descriptors
+allow two immutable GXM color generations to be reused only when
+all relevant inputs match, with no unsafe depth/stencil shortcuts.
+New focused host fixture tests timeout and exact replay invalidation.
+See `new chat/M51_EVENT_DRIVEN_D3D_AND_NATIVE_REPLAY.md` for details
+and next device test gates. No device FPS or visual correctness claim.

@@ -7,6 +7,8 @@
 #include "vita_recomp/owned_image.hpp"
 #include "vita_recomp/edram.hpp"
 #include "vita_recomp/d3d_fence.hpp"
+#include "vita_recomp/d3d_blocker.hpp"
+#include "vita_recomp/host_services.hpp"
 #include <memory>
 #include <atomic>
 #include <thread>
@@ -24,10 +26,56 @@ using HookExec=Execution<PPCContext>;
 std::atomic<HookExec*> hook_owner{nullptr};
 std::array<std::atomic<uint32_t>,12> d3d_calls{};
 std::array<std::atomic<uint32_t>,2> d3d_fast{};
+std::atomic<uint32_t> blocker_fast{0},blocker_waits{0},blocker_wakes{0},blocker_fallback{0};
+std::array<std::atomic<uint32_t>,7> blocker_sites{};
+constexpr std::array<uint32_t,6> blocker_lrs{0x82230B60,0x82230C04,0x822311A8,0x82239A8C,0x82243774,0x822430B8};
+struct BlockerTracker {
+    HookExec* owner=nullptr;uint32_t address=0,lr=0;D3dBlockerSnapshot snapshot{};unsigned repeats=0;
+};
+thread_local BlockerTracker poll_tracker;
+bool fast_blocker(HookExec& exec,PPCContext& ctx){
+    const uint32_t address=ctx.r3.u32,lr=uint32_t(ctx.lr);
+    auto index=std::find(blocker_lrs.begin(),blocker_lrs.end(),lr)-blocker_lrs.begin();
+    blocker_sites[index].fetch_add(1,std::memory_order_relaxed);
+    auto& mem=exec.memory;
+    // SDK timeout threshold lives in verified image data, not host time.
+    const auto timeout=mem.load<uint32_t>(0x82379744u);
+    auto result=fast_d3d_blocker(mem,address,ctx.r13.u32,timeout);
+    if(!result){++blocker_fallback;return false;}
+    if(*result==1&&index<6&&!guest_global_lock_held()&&exec.kernel->scheduler().current()&&
+           mem.load<uint8_t>(exec.kernel->thread().pcr+0x18)<2){
+        auto snapshot=read_d3d_blocker(mem,address);
+        auto& p=poll_tracker;
+        if(p.owner==&exec&&p.address==address&&p.lr==lr&&p.snapshot==snapshot)++p.repeats;
+        else {p={&exec,address,lr,snapshot,0};}
+        // Do not spin hundreds of times after the same hardware state.
+        // Wake immediately when the real command ring/SDK completion
+        // changes; otherwise bound the wait at one millisecond. The SDK
+        // caller still tests its original condition after this hook.
+        if(p.repeats>=3){
+            auto& gpu=exec.kernel->gpu();
+            const auto rptr=gpu.read_pointer(),wptr=gpu.write_pointer();
+            const auto frames=gpu.presented_frames();
+            ++blocker_waits;
+            auto wake=exec.kernel->scheduler().wait([&]()->std::optional<uint32_t>{
+                if(gpu.read_pointer()!=rptr||gpu.write_pointer()!=wptr||gpu.presented_frames()!=frames)return 0u;
+                try{if(!(read_d3d_blocker(mem,address)==snapshot))return 0u;}
+                catch(const Fault&){return 0u;}
+                return {};
+            },GuestScheduler::after_ticks(10000));
+            if(wake==0)++blocker_wakes;
+            result=fast_d3d_blocker(mem,address,ctx.r13.u32,timeout);
+            if(!result){++blocker_fallback;return false;}
+        }
+    }
+    ctx.r3.u64=*result;++blocker_fast;return true;
+}
 struct HookScope {
     explicit HookScope(HookExec& e){
         for(auto& v:d3d_calls)v.store(0);
         for(auto& v:d3d_fast)v.store(0);
+        blocker_fast=blocker_waits=blocker_wakes=blocker_fallback=0;
+        for(auto& v:blocker_sites)v.store(0);
         hook_owner.store(&e,std::memory_order_release);
     }
     ~HookScope(){hook_owner.store(nullptr,std::memory_order_release);}
@@ -70,6 +118,10 @@ public:
                     d3d_fast[0].load(),d3d_calls[0].load(),d3d_fast[1].load(),d3d_calls[1].load(),
                     d3d_calls[2].load(),d3d_calls[3].load(),d3d_calls[4].load(),d3d_calls[5].load(),
                     d3d_calls[6].load(),d3d_calls[7].load(),d3d_calls[8].load(),d3d_calls[9].load(),d3d_calls[10].load(),d3d_calls[11].load());
+                std::fprintf(log_,"D3D BLOCKER native=%u waits=%u wakes=%u fallback=%u sites=%u,%u,%u,%u,%u,%u,other:%u\n",
+                    blocker_fast.load(),blocker_waits.load(),blocker_wakes.load(),blocker_fallback.load(),
+                    blocker_sites[0].load(),blocker_sites[1].load(),blocker_sites[2].load(),blocker_sites[3].load(),
+                    blocker_sites[4].load(),blocker_sites[5].load(),blocker_sites[6].load());
                 if(s.gpu_wait.state!=GpuRing::State::idle)
                     std::fprintf(log_,"GPU WAIT state=%u header=%08x address=%08x value=%08x ref=%08x mask=%08x info=%08x\n",
                         unsigned(s.gpu_wait.state),s.gpu_wait.header,s.gpu_wait.address,s.gpu_wait.value,
@@ -153,16 +205,16 @@ void run_local_aot(const std::string& root,const std::string& destination,render
 }
 }
 
-// Entry hook is deliberately limited to two ABI-proven fence cases.
-// A pending fence, current issue tag (which may trigger KickOff), wrong
-// image, bad mapping or any other API always executes the original body.
+// Verified SDK fence and blocker fast paths. Pending fences, device
+// timeout/recovery, wrong image and unknown APIs retain original bodies.
 bool vita_d3d_entry(unsigned role,PPCContext& ctx,uint8_t* base){
     using namespace vita_recomp;
     auto& exec=HookExec::from(base);
     if(role>=d3d_calls.size()||hook_owner.load(std::memory_order_acquire)!=&exec)return false;
     d3d_calls[role].fetch_add(1,std::memory_order_relaxed);
-    if(role>1)return false;
+    if(role>1&&role!=10)return false;
     try{
+        if(role==10)return fast_blocker(exec,ctx);
         if(role==0){
             const auto tag=ctx.r4.u32;
             if(tag){

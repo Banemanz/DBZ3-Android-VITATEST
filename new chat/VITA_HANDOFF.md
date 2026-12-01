@@ -2298,3 +2298,7 @@ See [M50_D3D_AUDIO_AND_RETIREMENT.md](M50_D3D_AUDIO_AND_RETIREMENT.md) for
 M49 stage timings, prioritized work, verified D3D interception, safe fence
 shortcuts, batched PCM/XMA assembly, state-only GPU barriers, exact
 fallbacks, incremental rebuild commands and next owner log checks.
+
+## M51 event-driven SDK blocker and exact native replay
+
+See [M51_EVENT_DRIVEN_D3D_AND_NATIVE_REPLAY.md](M51_EVENT_DRIVEN_D3D_AND_NATIVE_REPLAY.md) for the M50 trace, guards, immutable cache rules, validation, rebuild and next emulator gates. No private AOT or assets in git.

@@ -1,6 +1,10 @@
-# Vita native architecture: source-of-truth index (M49)
+# Vita native architecture: source-of-truth index (M51)
 
 Read this before rediscovering the stack.
+
+**M51:** [M51_EVENT_DRIVEN_D3D_AND_NATIVE_REPLAY.md](M51_EVENT_DRIVEN_D3D_AND_NATIVE_REPLAY.md) — latest M50 trace, SDK blocker event-driven waits, immutable native pass replay, and next gates.
+
+**M50:** [M50_D3D_AUDIO_AND_RETIREMENT.md](M50_D3D_AUDIO_AND_RETIREMENT.md) — D3D interception, audio batching, state-only retirement.
 
 **M49:** [M49_RESIDENT_TARGETS_AND_COMPRESSED_EDRAM.md](M49_RESIDENT_TARGETS_AND_COMPRESSED_EDRAM.md) records successful M48 device gates, target churn, physical target residency, depth-only scene elision, compressed EDRAM and black-source probes. Read this first.
 

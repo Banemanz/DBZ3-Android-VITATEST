@@ -4,6 +4,7 @@
 #include "vita_recomp/edram.hpp"
 #include "vita_recomp/native_lower.hpp"
 #include "vita_recomp/native_graph.hpp"
+#include "vita_recomp/native_replay.hpp"
 #include "vita_recomp/native_shaders_generated.hpp"
 #include <algorithm>
 #include <cmath>
@@ -250,6 +251,30 @@ class Renderer {
     // Alias lifetime stays entirely inside this renderer/context. A CPU
     // Texture can outlive it and always remains usable by the upload path.
     std::vector<NativeAlias> aliases;
+    // At most two immutable pass results, one per pipeline family.
+    // Storage pins keep the old color generation safe even while EDRAM
+    // changes logical ownership; the cache never retains input textures.
+    struct PassReplay {
+        NativePassKey key;
+        std::shared_ptr<Block> storage;
+        std::shared_ptr<const Texture> captured;
+    };
+    std::optional<PassReplay> graph_replay,fixed_replay;
+    size_t graph_replays=0,fixed_replays=0,pass_captures=0;
+    static constexpr size_t pass_limit=2*1024*1024;
+    bool replay_color(NativeTarget& t,const std::optional<PassReplay>& pass){
+        if(!pass)return false;
+        for(unsigned i=0;i<t.storage.size();++i)if(t.storage[i]==pass->storage&&t.gpu_written[i]&&t.readback_primed[i]){
+            t.current=i;t.valid=true;return true;
+        }
+        return false;
+    }
+    void store_pass(std::optional<PassReplay>& pass,NativePassKey key,NativeTarget& t){
+        auto storage=t.storage[t.current];
+        if(storage&&storage->bytes<=pass_limit)pass.emplace(PassReplay{std::move(key),std::move(storage),{}});
+        else pass.reset();
+    }
+    void clear_passes()noexcept{graph_replay.reset();fixed_replay.reset();}
     size_t alias_bytes=0,alias_samples=0;
     static constexpr size_t alias_budget=8*1024*1024;
     void forget_alias(size_t i){
@@ -499,7 +524,7 @@ public:
             sceGxmShaderPatcherDestroy(patcher);
         }
         for(auto s:sync)if(s)sceGxmSyncObjectDestroy(s);
-        aliases.clear();targets.clear();idle_targets.clear();
+        clear_passes();aliases.clear();targets.clear();idle_targets.clear();
         if(target)sceGxmDestroyRenderTarget(target);
         if(ctx)sceGxmDestroyContext(ctx);
         cache.clear();blocks.clear();
@@ -1101,15 +1126,18 @@ public:
         return nullptr;
     }
     size_t idle_bytes()const noexcept{size_t n=0;for(auto& t:idle_targets)n+=t->bytes();return n;}
-    void trim_idle()noexcept{idle_targets.clear();}
-    NativeTarget& ensure(const TargetSpec& spec,bool preserve){
+    void trim_idle()noexcept{clear_passes();idle_targets.clear();}
+    NativeTarget& ensure(const TargetSpec& spec,bool preserve,const Block* preferred=nullptr){
         validate_target(spec);
         if(auto t=find(spec))return *t;
         if(preserve||targets.size()>=max_targets)throw std::invalid_argument("native target budget/preservation");
         for(const auto& old:targets)if(targets_overlap(spec,old->spec))throw std::invalid_argument("native target alias");
-        auto idle=std::find_if(idle_targets.begin(),idle_targets.end(),[&](const auto& t){
-            return t->spec.width==spec.width&&t->spec.height==spec.height;
+        auto fits=[&](const auto& t){return t->spec.width==spec.width&&t->spec.height==spec.height;};
+        auto idle=idle_targets.end();
+        if(preferred)idle=std::find_if(idle_targets.begin(),idle_targets.end(),[&](const auto& t){
+            return fits(t)&&std::any_of(t->storage.begin(),t->storage.end(),[&](const auto& p){return p.get()==preferred;});
         });
+        if(idle==idle_targets.end())idle=std::find_if(idle_targets.begin(),idle_targets.end(),fits);
         if(idle!=idle_targets.end()){
             auto t=std::move(*idle);idle_targets.erase(idle);
             t->spec=spec;t->valid=false;
@@ -1138,8 +1166,21 @@ public:
     void submit(const TargetSpec& spec,const Frame& f,bool preserve,
                 std::optional<std::pair<float,uint8_t>> reset_depth={},bool defer=false,std::optional<uint32_t> uniform_seed={},std::shared_ptr<const Texture> cpu_seed={}){
         finish_pending();prune_aliases();
-        auto& t=ensure(spec,preserve);
+        // Only hybrid deferred draws can reuse a native color result.
+        // Reset of a real, valid depth plane is never elided. Cold
+        // depth-free draws leave depth logically invalid as before.
+        std::optional<NativePassKey> key;
+        if(defer&&(!reset_depth||!preserve)&&!cpu_seed&&spec.width>=64&&spec.height>=64){
+            try{key=fixed_replay_key(f,spec.width,spec.height,uniform_seed?uniform_seed:
+                (!preserve?std::optional<uint32_t>(0xff000000u):std::nullopt));}
+            catch(const std::bad_alloc&){}
+        }
+        bool match=key&&fixed_replay&&fixed_replay->key==*key;
+        if(key&&!match)fixed_replay.reset();
+        auto& t=ensure(spec,preserve,match?fixed_replay->storage.get():nullptr);
         if(preserve&&!t.valid&&!uniform_seed&&!cpu_seed)throw std::logic_error("native target has no prior contents");
+        if(match&&replay_color(t,fixed_replay)){++fixed_replays;return;}
+        if(match)fixed_replay.reset();
         // If the first draw is proven full coverage and opaque, no color
         // reload or ping-pong is necessary. Depth preservation is independent.
         bool seed=!fully_overwrites_target(f,spec.width,spec.height);
@@ -1158,6 +1199,7 @@ public:
         sceGxmDepthStencilSurfaceSetForceLoadMode(&t.depth,preserve&&!reset_depth?SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED:SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
         scene(&f,t.rt,&t.color[next],&t.depth,t.color_sync[next],spec.width,spec.height,seed,restore&&!cpu_seed?&t.image[t.current]:nullptr,defer,uniform_seed.value_or(0xff000000),restore?cpu_seed:nullptr);
         t.current=next;t.valid=true;t.gpu_written[next]=true;
+        if(key)store_pass(fixed_replay,std::move(*key),t);
     }
     bool submit_graph(const TargetSpec& spec,const NativeGraphPacket& packet,bool depth_valid,
                       const Frame& source,const Draw& draw,const std::vector<NativeGraphOracle>* probe_oracle=nullptr){
@@ -1168,11 +1210,27 @@ public:
         // An isolated failed sample must not permanently blacklist a
         // program across all subsequent texture/constant generations.
         if(p.uses<p.retry_at)return false;
+        std::optional<NativePassKey> key;
+        if(!probe_oracle&&spec.width>=64&&spec.height>=64){
+            try{key=graph_replay_key(packet);}
+            catch(const std::bad_alloc&){}
+        }
+        const bool match=key&&graph_replay&&graph_replay->key==*key;
+        if(key&&!match)graph_replay.reset();
+        const bool had_target=find(spec)!=nullptr;
+        // Existing successful exact-input result is eligible even when
+        // the graph oracle was flat. New inputs still need parity; every
+        // 120th use forces a real GPU submission and numerical check.
+        if(match&&!p.failures&&p.uses%120!=0){
+            auto& t=ensure(spec,false,graph_replay->storage.get());
+            if(replay_color(t,graph_replay)){++graph_replays;return true;}
+        }
+        if(match)graph_replay.reset();
         const bool validate=!p.verified||p.uses%120==0;
         const bool linear=std::any_of(packet.reads.begin(),packet.reads.end(),[](const NativeGraphRead& r){return r.filter==Filter::linear;});
         const unsigned rgb_tolerance=linear?5:2,alpha_tolerance=2;
         auto oracle=validate?(probe_oracle?*probe_oracle:native_graph_oracle(source,draw,spec.width,spec.height)):std::vector<NativeGraphOracle>{};
-        if(validate&&oracle.size()<16)return false;
+        if(validate&&oracle.size()<16){if(!had_target&&find(spec))discard(spec);return false;}
         if(!graph_vertices){graph_vertices=&block(sizeof(packet.vertices));graph_indices=&block(6*sizeof(uint16_t));
             constexpr uint16_t order[]={0,1,2,3,4,5};std::memcpy(graph_indices->data,order,sizeof(order));}
         std::memcpy(graph_vertices->data,packet.vertices.data(),sizeof(packet.vertices));
@@ -1182,7 +1240,7 @@ public:
             if(f==resources.textures.end()){resources.textures.push_back(tex);slots[i]=unsigned(resources.textures.size());}
             else slots[i]=unsigned(f-resources.textures.begin()+1);
         }
-        bool had_target=find(spec)!=nullptr;auto& t=ensure(spec,false);
+        auto& t=ensure(spec,false);
         std::array<ColorSlot,3> color_slots{};
         for(unsigned i=0;i<3;++i)color_slots[i]=!t.storage[i]?ColorSlot::vacant:t.storage[i].use_count()==1?ColorSlot::reusable:ColorSlot::pinned;
         // An unverified program renders into a different color generation;
@@ -1273,7 +1331,7 @@ public:
             if(probe_log){std::fprintf(probe_log,"GPU GRAPH PARITY reads=%u uniform=%u samples=%u error=%u diverse=%u gpu_diverse=%u mismatches=%u rgba_error=%u,%u,%u,%u cpu_sentinel=%u gpu_sentinel=%u rgb_tol=%u retry=%u\n",
                 unsigned(packet.reads.size()),packet.uniform_reads,unsigned(oracle.size()),max_error,unsigned(diverse),unsigned(gpu_diverse),mismatches,lane_error[0],lane_error[1],lane_error[2],lane_error[3],sentinels,gpu_sentinels,rgb_tolerance,p.failures);std::fflush(probe_log);}
             if(mismatches||sentinels||gpu_sentinels||(diverse&&!gpu_diverse)){
-                p.verified=false;++p.failures;
+                graph_replay.reset();p.verified=false;++p.failures;
                 // Back off but continue testing later immutable resource
                 // generations. Flat output never certifies a pipeline.
                 p.retry_at=p.uses+std::min(30u,1u<<std::min(5u,p.failures-1));
@@ -1285,7 +1343,9 @@ public:
             // later diverse draw repeat the parity check before caching.
             p.verified=diverse;
         }
-        t.current=next;t.valid=true;t.gpu_written[next]=true;return true;
+        t.current=next;t.valid=true;t.gpu_written[next]=true;
+        if(key)store_pass(graph_replay,std::move(*key),t);
+        return true;
     }
     // Actual GXM device/emulator ABI probes, independent of title data.
     // The dependent case exercises a non-affine query, two raw float2
@@ -1431,8 +1491,17 @@ public:
         // A pinned color block is immutable until its aliases expire.
         // Repeated resolves of the same generation reuse the CPU image
         // and GXM descriptor, without another framebuffer copy.
-        for(auto& alias:aliases)if(alias.storage==storage)if(auto hit=alias.source.lock())return hit;
+        PassReplay* retained=nullptr;
+        for(auto* pass:{&graph_replay,&fixed_replay})if(*pass&&(*pass)->storage==storage){
+            retained=&**pass;
+            if(retained->captured){++pass_captures;return retained->captured;}
+        }
+        for(auto& alias:aliases)if(alias.storage==storage)if(auto hit=alias.source.lock()){
+            if(retained)retained->captured=hit;
+            return hit;
+        }
         auto result=std::make_shared<const Texture>(snapshot(spec));
+        if(retained)retained->captured=result;
         if(storage->bytes<=alias_budget){
             while(aliases.size()>=max_frame_textures||alias_bytes+storage->bytes>alias_budget)forget_alias(0);
             aliases.push_back({result,storage,t.image[t.current]});
@@ -1447,6 +1516,9 @@ public:
             (t.storage->in_cdram?cdram:user)+=t.storage->bytes;
             if(t.source.expired())expired+=t.storage->bytes;
         }
+        std::fprintf(log,"GPU PASS REPLAY graph=%u fixed=%u captures=%u pinned=%u\n",
+            unsigned(graph_replays),unsigned(fixed_replays),unsigned(pass_captures),
+            unsigned((graph_replay?graph_replay->storage->bytes:0)+(fixed_replay?fixed_replay->storage->bytes:0)));
         std::fprintf(log,"GPU POOL DIRECT bindings=%u saved_upload_bytes=%llu\n",unsigned(pool_direct_bindings),(unsigned long long)pool_saved_bytes);
         std::fprintf(log,"GPU READBACK transfer_mode=%u transfers=%u recovered=%u time_us=%llu certified=%u primed_slots=%u slot_failures=%u slot_transfer=%u\n",unsigned(explicit_readback),transfer_reads,transfer_recoveries,(unsigned long long)readback_us,unsigned(readback_certified),primed_slots,slot_failures,slot_transfer_fallbacks);
         std::fprintf(log,"GPU TARGET RESIDENCY alloc=%u reuse=%u idle=%u bytes=%u\n",unsigned(target_allocations),unsigned(target_reuses),unsigned(idle_targets.size()),unsigned(idle_bytes()));

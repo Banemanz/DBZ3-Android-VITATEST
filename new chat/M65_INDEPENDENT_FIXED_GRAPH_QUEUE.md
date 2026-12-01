@@ -1,0 +1,13 @@
+# M65 — independent fixed-to-graph submission
+2026-12-01. Source-only continuation of M64 (4962831). No new identified M63/M64 device timing capture. User reports continued severe slowdown.
+
+## Changes
+- Separate independent fixed-producer admission from fixed-to-graph feedback certification. The old preflight drained the context whenever the previous producer was fixed and the feedback mask was zero, even when no sampled resource was produced by it. A new per-consumer-profile mask only relaxes that redundant preflight after a real GXM startup probe. Existing prepare_textures alias/producer checks, validation barriers, queue capacity, same-render-target hazard checks and cache eviction fences remain authoritative. Mixed filtering retains the old rule. Fixed-to-fixed streams are still serial; this does not claim a general async renderer.
+- Probe two distinct input generations with serial and queued fixed/graph pairs. Exact fixed RGBA vs source, full graph output vs serial, distinct outputs, actual >=2 simultaneous flights and fixed->graph queue increment are required. Probe fails closed. No title textures. GPU INDEPENDENT FIXED GRAPH PROBE profile=... pass=... and GPU INDEPENDENT FIXED GRAPH mask=... queued=... distinguish the feature from existing failed feedback gates. Counters include startup probes; compare deltas.
+- RGBA texture upload: one source pixel accessor; one contiguous memcpy for matching pitch, otherwise preserve row padding zeroes.
+
+## Verification and limits
+- Source commits ce9aef4, 8cea398. Exhaustive independent Boolean policy model: 256 cases, exactly one newly admitted combination (pending, queue enabled, fixed producer, unmixed, feedback uncertified, independent certified, no validation, room in queue). Actual dependency checks still run.
+- Linux standalone C++ reproduction of the old/new texture copy loops: 6144 dimensions/padding/canary parity cases passed (width 1..2048, height 1/3/17, 8-pixel pitch). This is not a full repository or GXM execution test.
+- Current environment has no prior private source/build tree or VitaSDK compiler. GXM source was edited through GitHub connector; full build and actual startup probe remain unverified. Do not assert measured device gains or issue a purported M65 VPK.
+- Next: bounded per-flight fixed vertex/index/restore storage, shader variant retention, precise retirement and actual feedback certification; avoid all unnecessary CPU observations. Then movie decode/upload/pacing and remaining UI layer/mesh issues. Keep source-only PR #1 and verify branch head before writes. Hourly automation already exists, updated to require this.

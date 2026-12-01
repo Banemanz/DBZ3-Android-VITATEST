@@ -168,6 +168,12 @@ class Renderer {
     // Physical GXM allocations survive logical EDRAM ownership changes.
     // Only retired targets are eligible; immutable aliases pin their slots.
     std::vector<std::unique_ptr<NativeTarget>> idle_targets;
+    // At most one submitted scene. Retain its target until the actual
+    // context fence, even after the logical EDRAM binding goes away.
+    std::array<std::unique_ptr<NativeTarget>,max_targets> pending_discards{};
+    SceGxmRenderTarget* pending_rt=nullptr;
+    void* pending_color=nullptr;
+    size_t parked_targets=0,unrelated_discards=0,scoped_reads=0,full_waits=0;
     size_t target_allocations=0,target_reuses=0;
     static constexpr size_t idle_target_budget=12*1024*1024;
     SceGxmContext* ctx=nullptr;SceGxmRenderTarget* target=nullptr;SceGxmShaderPatcher* patcher=nullptr;
@@ -555,8 +561,25 @@ public:
         if(initialized)sceGxmTerminate();
     }
     bool idle()const noexcept{return !pending_scene;}
-    void finish_pending(){if(pending_scene){sceGxmFinish(ctx);pending_scene=false;retire_generation();clear_scene_leases();}}
-    void finish_display(){if(ctx){sceGxmFinish(ctx);pending_scene=false;retire_generation();clear_scene_leases();}}
+    void retire_scene()noexcept{
+        pending_scene=false;pending_rt=nullptr;pending_color=nullptr;
+        retire_generation();clear_scene_leases();
+        for(auto& retired:pending_discards)if(retired){
+            try{cache_retired(std::move(retired));}
+            catch(...){retired.reset();} // optional cache only
+        }
+    }
+    void finish_pending(){if(pending_scene){++full_waits;sceGxmFinish(ctx);retire_scene();}}
+    void finish_display(){if(ctx){++full_waits;sceGxmFinish(ctx);retire_scene();}}
+    void finish_for_color(const Block& b){
+        // Native CPU observation only depends on its producer. If the
+        // current scene writes another color backing, it cannot mutate b.
+        if(pending_scene&&pending_color==b.data)finish_pending();
+        else if(pending_scene)++scoped_reads;
+    }
+    void mark_pending(SceGxmRenderTarget* rt,SceGxmColorSurface* output){
+        pending_scene=true;pending_rt=rt;pending_color=output?sceGxmColorSurfaceGetData(output):nullptr;
+    }
     void init(FILE* log=nullptr){
         probe_log=log;
         SceGxmInitializeParams ip{};ip.displayQueueMaxPendingCount=1;ip.displayQueueCallback=display_callback;
@@ -1005,7 +1028,7 @@ public:
                 static_cast<uint16_t*>(indices->data)+call.first,call.count),"indexed draw");
         }
         check(sceGxmEndScene(ctx,nullptr,nullptr),"end scene");in_scene=false;
-        pending_scene=true;
+        mark_pending(rt,output);
         if(!defer)finish_pending();
     }
     unsigned scanout_count=0,scanout_timed=0;
@@ -1192,19 +1215,38 @@ public:
         catch(...){if(idle_targets.empty())throw;trim_idle();t=std::make_unique<NativeTarget>(spec);t->init();}
         auto ptr=t.get();targets.push_back(std::move(t));++target_allocations;return *ptr;
     }
-    void discard(const TargetSpec& spec){
-        finish_pending();
-        auto it=std::find_if(targets.begin(),targets.end(),[&](const auto& p){return p->spec==spec;});
-        if(it==targets.end())throw std::invalid_argument("unknown native discard");
-        if(in_scene)throw std::logic_error("discard during GXM scene");
-        auto retired=std::move(*it);targets.erase(it);prune_aliases();
-        retired->valid=false;
+    void cache_retired(std::unique_ptr<NativeTarget> retired){
+        const auto spec=retired->spec;
         // Keep at most two actual target shapes inside a bounded CDRAM
         // budget. Small boot probes remain independent allocations.
         if(spec.width>=64&&spec.height>=64&&retired->bytes()<=idle_target_budget){
             while(!idle_targets.empty()&&(idle_targets.size()>=2||idle_bytes()+retired->bytes()>idle_target_budget))
                 idle_targets.erase(idle_targets.begin());
             idle_targets.push_back(std::move(retired));
+        }
+    }
+    void discard(const TargetSpec& spec){
+        auto it=std::find_if(targets.begin(),targets.end(),[&](const auto& p){return p->spec==spec;});
+        if(it==targets.end())throw std::invalid_argument("unknown native discard");
+        if(in_scene)throw std::logic_error("discard during GXM scene");
+        auto retired=std::move(*it);targets.erase(it);prune_aliases();
+        retired->valid=false;
+        if(pending_scene){
+            // Park both the producer and any unrelated target until the
+            // only outstanding scene retires. Native alias texture reads
+            // may still refer to their storage; never destroy driver
+            // render-target state or recycle sync objects mid-scene.
+            auto slot=std::find_if(pending_discards.begin(),pending_discards.end(),[](const auto& p){return !p;});
+            if(slot==pending_discards.end()){
+                // Native allocation requires finish_pending(), so this is
+                // unreachable with max_targets live bindings. Fail safe.
+                finish_pending();cache_retired(std::move(retired));return;
+            }
+            unrelated_discards+=pending_rt!=retired->rt;
+            *slot=std::move(retired);++parked_targets;
+        }else{
+            try{cache_retired(std::move(retired));}
+            catch(const std::bad_alloc&){} // optional cache
         }
     }
     unsigned target_color_slot(const NativeTarget& t,bool restore)const{
@@ -1345,7 +1387,7 @@ public:
             check(sceGxmSetFragmentTexture(ctx,i,&desc),"graph bind query");
         }
         check(sceGxmDraw(ctx,SCE_GXM_PRIMITIVE_TRIANGLES,SCE_GXM_INDEX_FORMAT_U16,static_cast<const uint16_t*>(graph_indices->data),6),"graph draw");
-        check(sceGxmEndScene(ctx,nullptr,nullptr),"graph end scene");in_scene=false;pending_scene=true;t.gpu_written[next]=true;
+        check(sceGxmEndScene(ctx,nullptr,nullptr),"graph end scene");in_scene=false;mark_pending(t.rt,&t.color[next]);t.gpu_written[next]=true;
         bool flat_match=false;
         if(validate){
             ++graph_validation_draws;
@@ -1546,9 +1588,10 @@ public:
         return static_cast<const uint32_t*>(readback_buffer->data);
     }
     Texture snapshot(const TargetSpec& spec){
-        finish_pending();
         auto t=find(spec);
         if(!t||!t->valid)throw std::invalid_argument("unknown native target");
+        if(!readback_certified||explicit_readback||t->readback_transfer[t->current])finish_pending();
+        else finish_for_color(*t->storage[t->current]);
         Texture result{spec.width,spec.height,RenderPixels(size_t(spec.width)*spec.height)};
         auto src=(explicit_readback||t->readback_transfer[t->current])&&t->gpu_written[t->current]?transfer_readback(*t,t->current):
             static_cast<const uint32_t*>(t->storage[t->current]->data);
@@ -1557,10 +1600,13 @@ public:
         return result;
     }
     std::shared_ptr<const Texture> capture(const TargetSpec& spec,bool defer_cpu=false){
-        if(!defer_cpu)finish_pending();
         auto* target=find(spec);
         if(!target||!target->valid)throw std::invalid_argument("unknown native capture");
         auto& t=*target;auto& storage=t.storage[t.current];
+        if(!defer_cpu){
+            if(!readback_certified||explicit_readback||t.readback_transfer[t.current])finish_pending();
+            else finish_for_color(*storage);
+        }
         prune_aliases();
         // A pinned color block is immutable until its aliases expire.
         // Repeated resolves of the same generation reuse the CPU image
@@ -1584,8 +1630,9 @@ public:
         std::shared_ptr<const Texture> result;
         if(lazy){
             auto image=std::make_shared<Texture>();image->width=spec.width;image->height=spec.height;
-            if(pending_scene&&!pending_generation)pending_generation=std::make_shared<GenerationFence>();
-            auto fence=pending_generation;
+            const bool producing=pending_scene&&pending_color==storage->data;
+            if(producing&&!pending_generation)pending_generation=std::make_shared<GenerationFence>();
+            auto fence=producing?pending_generation:std::shared_ptr<GenerationFence>{};
             auto pixels=size_t(spec.width)*spec.height;
             image->deferred=std::make_shared<DeferredTexturePixels>(pixels,
                 [this,storage,fence,stats=generation_copy_stats,w=spec.width,h=spec.height,pitch=t.pitch,pixels]{
@@ -1613,6 +1660,8 @@ public:
             (t.storage->in_cdram?cdram:user)+=t.storage->bytes;
             if(t.source.expired())expired+=t.storage->bytes;
         }
+        std::fprintf(log,"GPU SCENE OWNERSHIP waits=%u parked=%u unrelated_discards=%u scoped_reads=%u pending=%u\n",
+            unsigned(full_waits),unsigned(parked_targets),unsigned(unrelated_discards),unsigned(scoped_reads),unsigned(pending_scene));
         std::fprintf(log,"GPU GRAPH CERTIFICATION validations=%u flat=%u challenges=%u challenge_passes=%u\n",
             unsigned(graph_validation_draws),unsigned(graph_flat_validations),unsigned(graph_challenges),unsigned(graph_challenge_passes));
         std::fprintf(log,"GPU NATIVE GENERATIONS exported=%u pending_exports=%u bytes=%llu cpu_copies=%u cpu_bytes=%llu direct_scanout=%u aliases=%u\n",
@@ -1708,9 +1757,16 @@ struct GxmBackend::Impl {
     void cpu_written(const TargetSpec& spec,bool color,bool depth){
         auto it=find(spec);if(it!=native_targets.end())it->cpu_written(color,depth);
     }
-    void retire(const TargetSpec& spec,bool preserve=true){
-        auto it=find(spec);if(it==native_targets.end())return;
-        if(preserve)sync_color(spec);
+    void retire(const TargetSpec& spec){
+        auto it=find(spec);
+        if(it==native_targets.end()){shadow.discard(spec);return;}
+        // Preserve a full physical color plane as the same immutable
+        // GXM generation that resolves/fetches already use. No readback
+        // or physical tile expansion unless the sample layout requires it.
+        bool projected=false;
+        if(it->native_color_valid&&!it->shadow_color_valid&&shadow.can_archive_native_color(spec))
+            projected=shadow.discard_native_color(spec,renderer.capture(spec,true));
+        if(!projected){sync_color(spec);shadow.discard(spec);}
         renderer.discard(spec);native_targets.erase(it);
     }
     void report(FILE* log){
@@ -1725,6 +1781,9 @@ struct GxmBackend::Impl {
                 unsigned(shadow.replay_hits()),unsigned(shadow.replay_misses()),unsigned(shadow.replay_bytes()),unsigned(lattice_draws),unsigned(depth_write_only),preview_factor,unsigned(preview_draws),(unsigned long long)preview_us);
             std::fprintf(log,"GPU GRAPH attempts=%u compiled=%u draws=%u dependent_compiled=%u dependent_draws=%u us=%llu\n",unsigned(graph_attempts),unsigned(graph_compiled),unsigned(graph_draws),unsigned(graph_dep_compiled),unsigned(graph_dep_draws),(unsigned long long)graph_us);
             std::fprintf(log,"GPU UNIFORM DEPTH fast=%u resolves=%u elided_scenes=%u solid_tiles=%u dense_tiles=%u archive_bytes=%u\n",unsigned(shadow.uniform_depth_fast()),unsigned(shadow.uniform_depth_resolves()),unsigned(depth_only_elided),unsigned(shadow.backing_solid_tiles()),unsigned(shadow.backing_dense_tiles()),unsigned(shadow.backing_bytes()));
+            std::fprintf(log,"GPU EDRAM PROJECTIONS count=%u bytes=%u hits=%u materialized=%u replaced=%u\n",
+                unsigned(shadow.backing_projections()),unsigned(shadow.backing_projected_bytes()),unsigned(shadow.backing_projection_hits()),
+                unsigned(shadow.backing_projection_materializations()),unsigned(shadow.backing_projection_replacements()));
             std::fprintf(log,"GPU DEPTH JOURNAL elided=%u\n",unsigned(depth_only_journaled));
             renderer.report_texture_cache(log);std::fflush(log);
         }
@@ -2039,7 +2098,7 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
 }
 void GxmBackend::discard(const TargetSpec& spec){
     auto& b=ensure();
-    if(programmable_){b.retire(spec);b.shadow.discard(spec);}
+    if(programmable_)b.retire(spec);
     else b.renderer.discard(spec);
 }
 void GxmBackend::clear_depth(const TargetSpec& spec,float value,uint8_t stencil){

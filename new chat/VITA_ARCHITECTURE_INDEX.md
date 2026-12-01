@@ -1,6 +1,8 @@
-# Vita native architecture: source-of-truth index (M53)
+# Vita native architecture: source-of-truth index (M54)
 
 Read this before rediscovering the stack.
+
+**M54:** [M54_PHYSICAL_NATIVE_COLOR_ARCHIVE.md](M54_PHYSICAL_NATIVE_COLOR_ARCHIVE.md) — immutable EDRAM physical color archives, exact rebind, alias and padding contracts, logical/native scene lifetime separation, synthetic benchmark and next synchronization work.
 
 **M53:** [M53_NATIVE_GENERATION_OWNERSHIP.md](M53_NATIVE_GENERATION_OWNERSHIP.md) — accidental swap materialization, native generation ownership, diverse parity certification, bounded color slots and remaining synchronization gates.
 

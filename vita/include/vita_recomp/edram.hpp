@@ -10,22 +10,43 @@ size_t edram_sample_address(const TargetSpec&,bool depth,uint32_t x,uint32_t y,u
 class EdramBacking {
 public:
     static constexpr size_t tile_words=80*16,tile_count=2048;
-    uint32_t read(size_t address,uint32_t initial)const noexcept;
+    uint32_t read(size_t address,uint32_t initial)const;
     bool has_tiles(size_t first,size_t count)const noexcept;
     void write(size_t address,uint32_t value,uint32_t mask,uint32_t initial);
     void fill_run(size_t address,size_t count,uint32_t value,uint32_t mask=0xffffffffu,uint32_t initial=0);
     // Conservative proof over every physical word, including pitch
     // padding. A dense/mixed tile falls back to ordinary lane reads.
     std::optional<uint32_t> uniform_tiles(size_t first,size_t count,uint32_t initial)const noexcept;
-    size_t bytes()const noexcept{return sizeof(tiles_)+dense_count_*sizeof(Dense);}
+    // A complete color plane can remain an immutable resource rather than
+    // expand into 1280-word physical tiles. Padding is never overwritten.
+    static constexpr size_t projection_budget=8*1024*1024;
+    bool publish_color(const TargetSpec&,std::shared_ptr<const Texture>);
+    std::shared_ptr<const Texture> prepare_color(const TargetSpec&);
+    void materialize_range(size_t first,size_t count);
+    size_t projected_count()const noexcept{return projections_.size();}
+    size_t projected_bytes()const noexcept{return projected_bytes_;}
+    size_t projection_hits()const noexcept{return projection_hits_;}
+    size_t projection_materializations()const noexcept{return projection_materializations_;}
+    size_t projection_replacements()const noexcept{return projection_replacements_;}
+    size_t bytes()const noexcept{return sizeof(tiles_)+dense_count_*sizeof(Dense)+projected_bytes_;}
     size_t solid_tiles()const noexcept{return solid_count_;}
     size_t dense_tiles()const noexcept{return dense_count_;}
 private:
+    friend class ReferenceTargetRenderer;
+    uint32_t read_unprojected(size_t,uint32_t)const noexcept;
+    void write_unprojected(size_t,uint32_t,uint32_t,uint32_t);
     struct Dense {std::array<uint32_t,tile_words> words{};std::bitset<tile_words> valid;};
     struct Tile {std::unique_ptr<Dense> dense;uint32_t word=0;bool solid=false;};
     std::array<Tile,tile_count> tiles_{};
     size_t dense_count_=0,solid_count_=0;
     Dense& materialize(Tile&);
+    struct Projection {TargetSpec spec;std::shared_ptr<const Texture> image;size_t charge;};
+    std::vector<Projection> projections_;
+    size_t projected_bytes_=0,projection_hits_=0,projection_materializations_=0,projection_replacements_=0;
+    void materialize_projection(size_t);
+    void write_run(size_t,const uint32_t*,size_t);
+    void drop_covered_tiles(const TargetSpec&) noexcept;
+
 };
 
 // CPU reference renderer and optional programmable compatibility backend.
@@ -40,6 +61,13 @@ public:
     // Hybrid renderer: native color is authoritative until a CPU transition.
     void prepare_native(const TargetSpec&,bool preserve);
     void adopt_native_color(const TargetSpec&,Texture);
+    bool can_archive_native_color(const TargetSpec&);
+    bool discard_native_color(const TargetSpec&,std::shared_ptr<const Texture>);
+    size_t backing_projections()const noexcept{return backing_?backing_->projected_count():0;}
+    size_t backing_projected_bytes()const noexcept{return backing_?backing_->projected_bytes():0;}
+    size_t backing_projection_hits()const noexcept{return backing_?backing_->projection_hits():0;}
+    size_t backing_projection_materializations()const noexcept{return backing_?backing_->projection_materializations():0;}
+    size_t backing_projection_replacements()const noexcept{return backing_?backing_->projection_replacements():0;}
     // Full-coverage native shader wrote every sample lane; color readback
     // remains deferred until an actual CPU consumer requests it.
     void mark_full_native_color(const TargetSpec&);
@@ -93,6 +121,9 @@ private:
         bool depth_known=true,depth_all_samples=true,depth_mask_full=false;
         uint16_t depth_uniform_mask=0;
         std::shared_ptr<const Texture> depth_image{};
+        // Restored exact-layout physical color may be sampled directly.
+        // The dense reference color array is only a placeholder until CPU observation.
+        std::shared_ptr<const Texture> color_seed{};
     };
     std::vector<Entry> targets_;
     std::optional<ReferenceSurface> spare_surface_;
@@ -100,7 +131,8 @@ private:
     void raster(const Frame&,Entry&,bool preserve);
     std::unique_ptr<EdramBacking> backing_;
     Entry& open_target(const TargetSpec&);
-    void archive(Entry&);
+    void archive(Entry&,bool color_projected=false);
+    void materialize_color(Entry&);
     void flush_metadata(Entry&);
     void drop_metadata(Entry&);
     void invalidate_depth(Entry&);

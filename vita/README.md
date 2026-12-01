@@ -2253,3 +2253,14 @@ through scene retirement, and bounded diverse-input parity challenges can
 certify the identical flat-input graph pipeline. Fallbacks and real guest
 fences remain intact. See [M53 architecture notes](../new%20chat/M53_NATIVE_GENERATION_OWNERSHIP.md)
 for the owner trace, constraints and emulator verification gates.
+
+### M54 — immutable physical color archive
+
+Complete eligible native color planes can remain shared EDRAM projections
+across logical target rebinds. Exact-layout color recovery preserves the
+native texture identity, depth-only updates do not need color readback,
+and incompatible or partial physical aliases retain exact tile semantics.
+A logical target discarded during an outstanding scene stays alive until
+the existing context fence retires it. See
+[M54 architecture notes](../new%20chat/M54_PHYSICAL_NATIVE_COLOR_ARCHIVE.md)
+for the bounded ownership contract and host differential tests.

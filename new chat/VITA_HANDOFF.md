@@ -2320,3 +2320,14 @@ native color allocations. See
 [M53_NATIVE_GENERATION_OWNERSHIP.md](M53_NATIVE_GENERATION_OWNERSHIP.md)
 for native generation leases, validation, diagnostic counters and remaining
 fences. Existing private AOT objects are reused; source-only PR.
+
+## M54 continuation
+
+M53's immutable GPU image ownership now extends into the physical EDRAM
+backing and exact-layout rebind. The archive avoids otherwise eager CPU
+color handoffs and defers native driver target destruction until the actual
+in-flight scene retires. Read
+[M54_PHYSICAL_NATIVE_COLOR_ARCHIVE.md](M54_PHYSICAL_NATIVE_COLOR_ARCHIVE.md)
+for exact sample and padding contracts, Linux benchmarks, synchronization
+references, remaining gates and new diagnostics. Owner testing paused;
+continue architectural work without assuming a measured Vita speedup.

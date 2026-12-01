@@ -184,8 +184,9 @@ void pack_resolve_rgba8(uint8_t* out,size_t span,const Texture& image,uint32_t p
     // Macro tiles are a permutation of all 1024 words. For a proved
     // uniform image use a contiguous 4 KiB tile instead of 256 swizzles.
     // Edge tiles still touch only the requested rectangle.
-    const auto first=image.pixels().front();
-    const bool uniform=std::all_of(image.pixels().begin(),image.pixels().end(),[&](uint32_t v){return v==first;});
+    const auto& pixels=image.pixels();
+    const auto first=pixels.front();
+    const bool uniform=std::all_of(pixels.begin(),pixels.end(),[&](uint32_t v){return v==first;});
     std::array<uint32_t,1024> solid_tile;
     if(uniform){
         uint32_t word=first;
@@ -204,7 +205,7 @@ void pack_resolve_rgba8(uint8_t* out,size_t span,const Texture& image,uint32_t p
             std::memcpy(tile,solid_tile.data(),4096);continue;
         }
         for(unsigned y=y0;y<y1;++y){
-            const uint32_t* src=image.pixels().data()+size_t(y)*image.width+x0;
+            const uint32_t* src=pixels.data()+size_t(y)*image.width+x0;
             const auto* lane=offsets.data()+(y%32)*8+(x0%32)/4;
             for(unsigned x=x0;x<x1;x+=4,src+=4,++lane){
                 uint8_t* dst=tile+*lane;
@@ -258,25 +259,126 @@ size_t edram_sample_address(const TargetSpec& t,bool depth,uint32_t x,uint32_t y
     if(x>=t.width||y>=t.height||sample>=(1u<<t.samples_log2))throw std::invalid_argument("EDRAM sample coordinate");
     return PhysicalPlane(t,depth).address(x,y,sample);
 }
-uint32_t EdramBacking::read(size_t address,uint32_t initial)const noexcept{
+namespace {
+bool overlap_tiles(size_t a,size_t n,size_t b,size_t m) noexcept{
+    return n&&m&&a<b+m&&b<a+n;
+}
+bool same_color_projection(const TargetSpec& a,const TargetSpec& b) noexcept{
+    return a.color_base==b.color_base&&a.pitch==b.pitch&&a.width==b.width&&a.height==b.height&&a.samples_log2==b.samples_log2;
+}
+}
+uint32_t EdramBacking::read(size_t address,uint32_t initial)const{
     if(address>=tile_count*tile_words)return initial;
-    const auto& tile=tiles_[address/tile_words];auto word=address%tile_words;
+    const auto index=address/tile_words,word=address%tile_words;
+    for(const auto& p:projections_){
+        const PhysicalPlane plane(p.spec,false);
+        if(index<plane.base||index-plane.base>=target_tiles(p.spec))continue;
+        auto tile=index-plane.base;
+        const auto x=(tile%plane.pitch_tiles*80+word%80)>>plane.x_log;
+        const auto y=(tile/plane.pitch_tiles*16+word/80)>>plane.y_log;
+        if(x<p.spec.width&&y<p.spec.height)return p.image->pixels()[y*p.spec.width+x];
+    }
+    return read_unprojected(address,initial);
+}
+uint32_t EdramBacking::read_unprojected(size_t address,uint32_t initial)const noexcept{
+    if(address>=tile_count*tile_words)return initial;
+    const auto& tile=tiles_[address/tile_words];const auto word=address%tile_words;
     if(tile.solid)return tile.word;
     return tile.dense&&tile.dense->valid[word]?tile.dense->words[word]:initial;
 }
 bool EdramBacking::has_tiles(size_t first,size_t count)const noexcept{
     if(first>=tile_count||count>tile_count-first)return false;
+    for(const auto& p:projections_)if(overlap_tiles(first,count,p.spec.color_base,target_tiles(p.spec)))return true;
     for(size_t i=first;i<first+count;++i)if(tiles_[i].solid||tiles_[i].dense)return true;
     return false;
 }
 std::optional<uint32_t> EdramBacking::uniform_tiles(size_t first,size_t count,uint32_t initial)const noexcept{
     if(!count||first>=tile_count||count>tile_count-first)return {};
+    for(const auto& p:projections_)if(overlap_tiles(first,count,p.spec.color_base,target_tiles(p.spec)))return {};
     auto value=tiles_[first].solid?tiles_[first].word:initial;
     for(size_t i=first;i<first+count;++i){
         const auto& t=tiles_[i];
         if(t.dense||(t.solid?t.word:initial)!=value)return {};
     }
     return value;
+}
+bool EdramBacking::publish_color(const TargetSpec& t,std::shared_ptr<const Texture> image){
+    validate_target(t);
+    if(!image||image->depth24||image->width!=t.width||image->height!=t.height||
+       image->pixel_count()!=size_t(t.width)*t.height)throw std::invalid_argument("EDRAM projection shape");
+    const size_t charge=image->pixel_count()*sizeof(uint32_t);
+    if(charge>projection_budget)return false;
+    // Materialize incompatible overlaps first, never overwrite a prior
+    // plane's padding or reinterpret its sample layout.
+    for(size_t i=0;i<projections_.size();){
+        const auto& p=projections_[i];
+        if(overlap_tiles(t.color_base,target_tiles(t),p.spec.color_base,target_tiles(p.spec))&&!same_color_projection(t,p.spec))
+            materialize_projection(i);
+        else ++i;
+    }
+    for(auto& p:projections_)if(same_color_projection(t,p.spec)){
+        p.image=std::move(image);drop_covered_tiles(t);++projection_replacements_;return true;
+    }
+    while(!projections_.empty()&&(projections_.size()>=max_targets||projected_bytes_+charge>projection_budget))
+        materialize_projection(0);
+    projections_.push_back({t,std::move(image),charge});projected_bytes_+=charge;drop_covered_tiles(t);
+    return true;
+}
+std::shared_ptr<const Texture> EdramBacking::prepare_color(const TargetSpec& t){
+    validate_target(t);const auto tiles=target_tiles(t);
+    std::shared_ptr<const Texture> image;
+    for(size_t i=0;i<projections_.size();){
+        const auto& p=projections_[i];
+        const bool depth=overlap_tiles(t.depth_base,tiles,p.spec.color_base,target_tiles(p.spec));
+        const bool color=overlap_tiles(t.color_base,tiles,p.spec.color_base,target_tiles(p.spec));
+        if(!depth&&color&&same_color_projection(t,p.spec)){image=p.image;++projection_hits_;++i;}
+        else if(depth||color)materialize_projection(i);
+        else ++i;
+    }
+    return image;
+}
+void EdramBacking::materialize_range(size_t first,size_t count){
+    for(size_t i=0;i<projections_.size();)
+        if(overlap_tiles(first,count,projections_[i].spec.color_base,target_tiles(projections_[i].spec)))materialize_projection(i);
+        else ++i;
+}
+void EdramBacking::drop_covered_tiles(const TargetSpec& t) noexcept{
+    const PhysicalPlane plane(t,false);
+    // Old physical words under completely covered tiles are superseded.
+    // Keep partially covered edge tiles for untouched pitch padding.
+    const unsigned w=t.width<<plane.x_log,h=t.height<<plane.y_log;
+    for(unsigned ty=0;ty<h/16;++ty)for(unsigned tx=0;tx<w/80;++tx){
+        auto& tile=tiles_[plane.base+ty*plane.pitch_tiles+tx];
+        if(tile.dense){tile.dense.reset();--dense_count_;}
+        if(tile.solid){tile.solid=false;--solid_count_;}
+    }
+}
+void EdramBacking::write_run(size_t address,const uint32_t* source,size_t count){
+    auto& tile=tiles_[address/tile_words];const auto offset=address%tile_words;
+    auto& dense=materialize(tile);
+    std::copy_n(source,count,dense.words.begin()+offset);
+    for(size_t i=offset;i<offset+count;++i)dense.valid.set(i);
+}
+void EdramBacking::materialize_projection(size_t i){
+    const auto& p=projections_[i];const auto& t=p.spec;
+    const auto& pixels=p.image->pixels(); // only actual observation/fallback waits
+    const PhysicalPlane plane(t,false);
+    const unsigned w=t.width<<plane.x_log,h=t.height<<plane.y_log;
+    std::array<uint32_t,80> expanded{};
+    for(unsigned ty=0;ty<(h+15)/16;++ty)for(unsigned tx=0;tx<(w+79)/80;++tx){
+        const size_t tile=(size_t(plane.base)+ty*plane.pitch_tiles+tx)*tile_words;
+        const unsigned cols=std::min(80u,w-tx*80),rows=std::min(16u,h-ty*16);
+        for(unsigned y=0;y<rows;++y){
+            const auto* row=pixels.data()+size_t((ty*16+y)>>plane.y_log)*t.width+((tx*80)>>plane.x_log);
+            if(plane.x_log){
+                for(unsigned x=0;x<cols;++x)expanded[x]=row[x>>1];
+                write_run(tile+y*80,expanded.data(),cols);
+            }else write_run(tile+y*80,row,cols);
+        }
+    }
+    // If allocating a dense tile throws, keep the projection authoritative;
+    // all already written words are identical and a safe retry can finish.
+    projected_bytes_-=p.charge;projections_.erase(projections_.begin()+i);++projection_materializations_;
 }
 EdramBacking::Dense& EdramBacking::materialize(Tile& tile){
     if(!tile.dense){
@@ -289,6 +391,10 @@ EdramBacking::Dense& EdramBacking::materialize(Tile& tile){
 void EdramBacking::write(size_t address,uint32_t value,uint32_t mask,uint32_t initial){
     if(!mask)return;
     if(address>=tile_count*tile_words)throw std::invalid_argument("EDRAM backing write extent");
+    materialize_range(address/tile_words,1);
+    write_unprojected(address,value,mask,initial);
+}
+void EdramBacking::write_unprojected(size_t address,uint32_t value,uint32_t mask,uint32_t initial){
     auto& tile=tiles_[address/tile_words];auto word=address%tile_words;
     if(tile.solid&&((tile.word^value)&mask)==0)return;
     auto& dense=materialize(tile);
@@ -300,6 +406,7 @@ void EdramBacking::fill_run(size_t address,size_t count,uint32_t value,uint32_t 
     if(address>=tile_count*tile_words||count>tile_words-address%tile_words)
         throw std::invalid_argument("EDRAM fill run extent");
     if(!count||!mask)return;
+    materialize_range(address/tile_words,1);
     auto& tile=tiles_[address/tile_words];const auto offset=address%tile_words;
     if(count==tile_words&&(mask==0xffffffffu||!tile.dense)){
         value=mask==0xffffffffu?value:((tile.solid?tile.word:initial)&~mask)|(value&mask);
@@ -342,17 +449,19 @@ ReferenceTargetRenderer::Entry& ReferenceTargetRenderer::open_target(const Targe
     for(const auto& e:targets_)if(targets_overlap(t,e.spec))throw std::invalid_argument("reference target alias");
     Entry e{t,{},{},0,false,initial_color,{}};
     auto& s=e.surface;const size_t n=size_t(t.width)*t.height;
+    if(backing_)e.color_seed=backing_->prepare_color(t);
     if(spare_surface_&&spare_surface_->color.rgba.size()==n)s=std::move(*spare_surface_);
     spare_surface_.reset();
     s.color.width=t.width;s.color.height=t.height;s.color.depth24=false;s.color.depth_swizzle=0x688;
-    s.color.rgba.assign(n,initial_color);
+    if(e.color_seed)s.color.rgba.resize(n); // do not clear a reused placeholder
+    else s.color.rgba.assign(n,initial_color);
     s.depth.assign(n,1.f);s.stencil.assign(n,0);
     if(backing_){
         s.writes.assign(n,0);
         // Avoid a full tiled read for freshly bound planes just because
         // an unrelated EDRAM range was archived earlier.
         const auto tile_count=target_tiles(t);
-        const auto color_value=backing_->uniform_tiles(t.color_base,tile_count,initial_color);
+        const auto color_value=e.color_seed?std::optional<uint32_t>{}:backing_->uniform_tiles(t.color_base,tile_count,initial_color);
         const auto depth_value=backing_->uniform_tiles(t.depth_base,tile_count,initial_depth);
         e.uniform_color=color_value;
         if(color_value&&*color_value!=initial_color)std::fill(s.color.rgba.begin(),s.color.rgba.end(),*color_value);
@@ -360,13 +469,13 @@ ReferenceTargetRenderer::Entry& ReferenceTargetRenderer::open_target(const Targe
             e.uniform_depth=std::make_pair(unpack_depth(*depth_value),uint8_t(*depth_value));
             if(*depth_value!=initial_depth){std::fill(s.depth.begin(),s.depth.end(),e.uniform_depth->first);std::fill(s.stencil.begin(),s.stencil.end(),e.uniform_depth->second);}
         }else{e.uniform_depth.reset();e.depth_known=false;e.depth_all_samples=false;}
-        if(!color_value||!depth_value){
+        if((!color_value&&!e.color_seed)||!depth_value){
             const PhysicalPlane color(t,false),depth(t,true);
             for(uint32_t y=0;y<t.height;++y)for(uint32_t x=0;x<t.width;++x){
                 size_t i=size_t(y)*t.width+x;
-                if(!color_value)s.color.rgba[i]=backing_->read(color.address(x,y,0),initial_color);
+                if(!color_value&&!e.color_seed)s.color.rgba[i]=backing_->read_unprojected(color.address(x,y,0),initial_color);
                 if(!depth_value){
-                    auto z=backing_->read(depth.address(x,y,0),initial_depth);
+                    auto z=backing_->read_unprojected(depth.address(x,y,0),initial_depth);
                     s.stencil[i]=uint8_t(z);s.depth[i]=unpack_depth(z);
                 }
             }
@@ -378,7 +487,32 @@ void ReferenceTargetRenderer::restore_edram_target(const TargetSpec& t){
     if(!backing_)throw std::invalid_argument("EDRAM transfer disabled");
     (void)open_target(t);
 }
-void ReferenceTargetRenderer::archive(Entry& e){
+void ReferenceTargetRenderer::materialize_color(Entry& e){
+    if(!e.color_seed)return;
+    const auto& pixels=e.color_seed->pixels();
+    std::copy(pixels.begin(),pixels.end(),e.surface.color.rgba.begin());
+    e.color_seed.reset();
+}
+bool ReferenceTargetRenderer::can_archive_native_color(const TargetSpec& t){
+    if(!backing_||size_t(t.width)*t.height*4>EdramBacking::projection_budget)return false;
+    for(auto& e:targets_)if(e.spec==t){
+        if(!t.samples_log2)return true;
+        flush_metadata(e);
+        return std::all_of(e.surface.writes.begin(),e.surface.writes.end(),[](uint16_t m){return (m&15)==15;});
+    }
+    throw std::invalid_argument("unknown native archive target");
+}
+bool ReferenceTargetRenderer::discard_native_color(const TargetSpec& t,std::shared_ptr<const Texture> image){
+    if(!can_archive_native_color(t))return false;
+    auto it=std::find_if(targets_.begin(),targets_.end(),[&](const auto& e){return e.spec==t;});
+    if(it==targets_.end())throw std::invalid_argument("unknown native archive target");
+    flush_metadata(*it);
+    if(!backing_->publish_color(t,std::move(image)))return false;
+    archive(*it,true);
+    spare_surface_=std::move(it->surface);targets_.erase(it);
+    return true;
+}
+void ReferenceTargetRenderer::archive(Entry& e,bool color_projected){
     flush_metadata(e);
     if(!backing_)return;
     const auto& t=e.spec;const auto& s=e.surface;
@@ -386,23 +520,29 @@ void ReferenceTargetRenderer::archive(Entry& e){
     const PhysicalPlane color(t,false),depth(t,true);const unsigned samples=1u<<t.samples_log2;
     // full_color alone also covers sample-zero-only CPU adoption in some
     // paths; only archive a whole plane if every actual write mask agrees.
-    const bool solid_color=e.uniform_color&&e.full_color&&std::all_of(s.writes.begin(),s.writes.end(),[](uint16_t m){return (m&15)==15;});
+    const bool skip_color=color_projected||bool(e.color_seed);
+    const bool solid_color=!skip_color&&e.uniform_color&&e.full_color&&std::all_of(s.writes.begin(),s.writes.end(),[](uint16_t m){return (m&15)==15;});
     const uint32_t solid_depth=e.uniform_depth?depth_mask(e.depth_uniform_mask):0;
+    if(skip_color&&!solid_depth&&std::none_of(s.writes.begin(),s.writes.end(),[](uint16_t m){return depth_mask(m)!=0;}))return;
     if(solid_color)archive_uniform(*backing_,t,false,*e.uniform_color);
     if(solid_depth)archive_uniform(*backing_,t,true,depth_word(e.uniform_depth->first,e.uniform_depth->second),solid_depth);
-    if(solid_color&&solid_depth==0xffffffffu)return;
+    if((skip_color||solid_color)&&solid_depth==0xffffffffu)return;
+    if(!skip_color&&!solid_color)backing_->materialize_range(t.color_base,target_tiles(t));
+    backing_->materialize_range(t.depth_base,target_tiles(t)); // before raw depth writes
     for(uint32_t y=0;y<t.height;++y)for(uint32_t x=0;x<t.width;++x){
         size_t i=size_t(y)*t.width+x;auto dirty=s.writes[i];if(!dirty)continue;
-        uint32_t cm=solid_color?0:expand_color_mask(dirty),dm=depth_mask(dirty)&~solid_depth;
+        uint32_t cm=(skip_color||solid_color)?0:expand_color_mask(dirty),dm=depth_mask(dirty)&~solid_depth;
         if(!cm&&!dm)continue;
         uint32_t c=s.color.rgba[i],z=dm?depth_word(s.depth[i],s.stencil[i]):0;
         for(unsigned sample=0;sample<samples;++sample){
-            if(cm)backing_->write(color.address(x,y,sample),c,cm,initial_color);
-            if(dm)backing_->write(depth.address(x,y,sample),z,dm,initial_depth);
+            if(cm)backing_->write_unprojected(color.address(x,y,sample),c,cm,initial_color);
+            if(dm)backing_->write_unprojected(depth.address(x,y,sample),z,dm,initial_depth);
         }
     }
 }
 void ReferenceTargetRenderer::raster(const Frame& f,Entry& e,bool preserve){
+    if(!preserve||fully_overwrites_target(f,e.spec.width,e.spec.height))e.color_seed.reset();
+    else if(std::any_of(f.draws.begin(),f.draws.end(),[](const Draw& d){return d.color_mask!=0;}))materialize_color(e);
     e.uniform_color.reset();
     if(!preserve){
         e.uniform_depth={{1.f,0}};e.depth_known=true;e.depth_all_samples=true;e.depth_mask_full=true;e.depth_uniform_mask=0xff10u;
@@ -425,7 +565,7 @@ bool ReferenceTargetRenderer::replay_full_color(const TargetSpec& spec,const Fra
     for(auto& e:targets_)if(e.spec==spec){
         if(native_needs_depth(d))flush_metadata(e);
         if(replay_cache_.replay_full_color(frame,d,e.surface,bool(backing_))){
-            e.full_color=true;e.uniform_color.reset();if(native_writes_depth(d))invalidate_depth(e);++submissions_;return true;
+            e.color_seed.reset();e.full_color=true;e.uniform_color.reset();if(native_writes_depth(d))invalidate_depth(e);++submissions_;return true;
         }
         return false;
     }
@@ -461,7 +601,7 @@ void ReferenceTargetRenderer::prepare_native(const TargetSpec& t,bool preserve){
         (void)open_target(t);return;
     }
     if(!preserve){
-        drop_metadata(*it);it->full_color=true;
+        drop_metadata(*it);it->full_color=true;it->color_seed.reset();
         auto& s=it->surface;
         if(it->uniform_color!=initial_color)std::fill(s.color.rgba.begin(),s.color.rgba.end(),initial_color);
         it->uniform_color=initial_color;
@@ -475,7 +615,7 @@ void ReferenceTargetRenderer::adopt_native_color(const TargetSpec& t,Texture ima
        image.rgba.size()!=size_t(t.width)*t.height||image.depth24)
         throw std::invalid_argument("invalid native color handoff");
     for(auto& e:targets_)if(e.spec==t){
-        e.surface.color=std::move(image);e.uniform_color.reset();
+        e.color_seed.reset();e.surface.color=std::move(image);e.uniform_color.reset();
         const auto first=e.surface.color.rgba.front();
         if(std::all_of(e.surface.color.rgba.begin(),e.surface.color.rgba.end(),[&](uint32_t v){return v==first;}))e.uniform_color=first;
         // For one physical sample per pixel, every lane equals the
@@ -645,6 +785,7 @@ void ReferenceTargetRenderer::clear_region(const TargetSpec& t,Scissor r,std::op
     for(auto& entry:targets_)if(entry.spec==t){
         auto& s=entry.surface;
         const bool full=!r.left&&!r.top&&r.right==t.width&&r.bottom==t.height;
+        if(color){if(full)entry.color_seed.reset();else materialize_color(entry);}
         const bool same_color=color&&entry.uniform_color==color;
         const bool color_mask_needed=color&&!entry.full_color;
         if(full&&color){entry.full_color=true;entry.uniform_color=color;}
@@ -685,6 +826,7 @@ std::optional<uint32_t> ReferenceTargetRenderer::uniform_color(const TargetSpec&
 }
 std::shared_ptr<const Texture> ReferenceTargetRenderer::capture(const TargetSpec& t){
     for(auto& e:targets_)if(e.spec==t){
+        if(e.color_seed)return e.color_seed;
         if(e.uniform_color){
             if(auto hit=e.uniform_image.lock();hit&&hit->rgba.front()==*e.uniform_color)return hit;
             auto image=std::make_shared<const Texture>(e.surface.color);e.uniform_image=image;return image;
@@ -696,7 +838,7 @@ std::shared_ptr<const Texture> ReferenceTargetRenderer::capture(const TargetSpec
 std::shared_ptr<const Texture> ReferenceTargetRenderer::resolve_samples(const TargetSpec& t,uint8_t select,bool is_depth){
     auto it=std::find_if(targets_.begin(),targets_.end(),[&](const auto& e){return e.spec==t;});
     if(it==targets_.end())throw std::invalid_argument("unknown reference resolve source");
-    if(!is_depth&&(!backing_||!t.samples_log2))return capture(t);
+    if(!is_depth&&(!backing_||!t.samples_log2||it->color_seed))return capture(t);
     // Xenos sample selection is sanitized to the actual sample count.
     unsigned first=0,count=1;
     if(t.samples_log2==1){
@@ -723,6 +865,7 @@ std::shared_ptr<const Texture> ReferenceTargetRenderer::resolve_samples(const Ta
             ++uniform_depth_resolves_;return it->depth_image;
         }
     }
+    if(backing_)backing_->materialize_range(is_depth?t.depth_base:t.color_base,target_tiles(t));
     auto out=std::make_shared<Texture>(Texture{t.width,t.height,RenderPixels(size_t(t.width)*t.height)});
     const PhysicalPlane plane(t,is_depth);
     for(uint32_t y=0;y<t.height;++y)for(uint32_t x=0;x<t.width;++x){
@@ -733,7 +876,7 @@ std::shared_ptr<const Texture> ReferenceTargetRenderer::resolve_samples(const Ta
         if(!backing_||mask==0xffffffffu){out->rgba[i]=value;continue;}
         unsigned channels[4]{};
         for(unsigned n=0;n<count;++n){
-            uint32_t raw=backing_?backing_->read(plane.address(x,y,first+n),is_depth?initial_depth:initial_color):value;
+            uint32_t raw=backing_?backing_->read_unprojected(plane.address(x,y,first+n),is_depth?initial_depth:initial_color):value;
             raw=(raw&~mask)|(value&mask);
             if(count==1){out->rgba[i]=raw;break;}
             for(unsigned c=0;c<4;++c)channels[c]+=(raw>>(8*c))&255;
@@ -754,7 +897,7 @@ void EdramBridge::mark_tiles(const TargetSpec& spec){
         for(uint32_t i=0;i<count;++i)used_tiles_.set(base+i);
 }
 Texture ReferenceTargetRenderer::snapshot(const TargetSpec& t){
-    for(const auto& entry:targets_)if(entry.spec==t)return entry.surface.color;
+    for(const auto& entry:targets_)if(entry.spec==t)return entry.color_seed?entry.color_seed->cpu_copy():entry.surface.color;
     throw std::invalid_argument("unknown reference target");
 }
 EdramBridge::Entry* EdramBridge::find(const TargetSpec& spec){

@@ -167,6 +167,158 @@ void depth_journal(){
     f.draws[0].alpha_test.reset();f.draws[0].depth=Depth::less;
     check(!defer.try_defer_depth_only(spec,f),"depth-tested geometry stays native");
 }
+std::shared_ptr<const Texture> lazy_pattern(unsigned w,unsigned h,unsigned phase,const std::shared_ptr<unsigned>& copies){
+    auto source=pattern(w,h,phase);
+    auto image=std::make_shared<Texture>();image->width=w;image->height=h;
+    image->deferred=std::make_shared<DeferredTexturePixels>(size_t(w)*h,[source,copies]{
+        ++*copies;return RenderPixels(source->rgba);
+    });
+    return image;
+}
+void physical_color_generations(){
+    // Same layout across different depth bindings must retain the exact
+    // immutable resource. Replacing an unobserved generation copies zero bytes.
+    for(unsigned aa=0;aa<3;++aa){
+        const TargetSpec spec{0,512,120,96,24,uint8_t(aa)};
+        const size_t n=target_tiles(spec);
+        EdramBacking backing;
+        const uint32_t padding=0x12345678u;
+        // Seed a physical padding word that the image does not cover.
+        const auto pad=(n-1)*EdramBacking::tile_words+EdramBacking::tile_words-1;
+        backing.write(pad,padding,0xffffffffu,0);
+        auto copies=std::make_shared<unsigned>(0);
+        auto gen=lazy_pattern(spec.width,spec.height,1,copies);
+        check(backing.publish_color(spec,gen)&&*copies==0,"physical color publish does not observe GPU");
+        auto same=spec;same.depth_base=768;
+        check(backing.prepare_color(same)==gen&&*copies==0,"physical rebind retains immutable resource");
+        auto second=lazy_pattern(spec.width,spec.height,2,copies);
+        check(backing.publish_color(same,second)&&backing.projected_count()==1&&*copies==0,"same layout supersedes unobserved generation");
+        check(backing.read(pad,0)==padding&&*copies==0,"projection leaves pitch padding untouched");
+        check(!backing.uniform_tiles(0,n,0)&&backing.has_tiles(0,n),"projected tiles are not falsely uniform or virgin");
+        auto expected=pattern(spec.width,spec.height,2);
+        for(unsigned y:{0u,7u,23u})for(unsigned x:{0u,39u,79u,95u})for(unsigned sample=0;sample<(1u<<aa);++sample)
+            check(backing.read(edram_sample_address(spec,false,x,y,sample),0)==expected->rgba[y*spec.width+x],"physical projected sample identity");
+        check(*copies==1,"actual CPU physical read copies once");
+        backing.materialize_range(0,n);
+        check(backing.projected_count()==0&&backing.projection_materializations()==1&&*copies==1,"bulk tile materialization reuses CPU copy");
+        for(unsigned y=0;y<spec.height;++y)for(unsigned x=0;x<spec.width;++x)for(unsigned sample=0;sample<(1u<<aa);++sample)
+            if(backing.read(edram_sample_address(spec,false,x,y,sample),0)!=expected->rgba[y*spec.width+x])
+                throw std::runtime_error("bulk projection physical differential");
+        check(backing.read(pad,0)==padding,"materialization preserves padding");
+    }
+    const TargetSpec t{0,256,80,80,32,0};
+    auto copies=std::make_shared<unsigned>(0);
+    EdramBacking backing;
+    auto old=lazy_pattern(t.width,t.height,3,copies);
+    check(backing.publish_color(t,old),"native journal starts");
+    auto other=t;other.color_base=512;other.depth_base=0;
+    check(!backing.prepare_color(other)&&*copies==1&&backing.projected_count()==0,"color-to-depth alias forces physical archive");
+    auto expected=pattern(t.width,t.height,3);
+    check(backing.read(0,0)==expected->rgba[0],"aliased depth can observe exact raw color word");
+    auto fresh=lazy_pattern(t.width,t.height,4,copies);
+    check(backing.publish_color(t,fresh),"reinstall color");
+    const auto address=edram_sample_address(t,false,4,5);
+    backing.write(address,0xab000000u,0xff000000u,0);
+    auto fresh_expected=pattern(t.width,t.height,4);
+    check(backing.read(address,0)==((fresh_expected->rgba[5*t.width+4]&0xffffffu)|0xab000000u)&&*copies==2,"masked physical overwrite materializes old channels");
+    // Budget pressure evicts only the oldest generation.
+    auto budget_copies=std::make_shared<unsigned>(0);
+    EdramBacking bounded;
+    for(unsigned i=0;i<5;++i){
+        TargetSpec spec{16*i,1024,80,80,32,0};
+        check(bounded.publish_color(spec,lazy_pattern(80,32,i,budget_copies)),"bounded color generation insert");
+    }
+    check(bounded.projected_count()==4&&*budget_copies==1,"bounded physical-color archive");
+    EdramBacking retry;
+    auto fail=std::make_shared<Texture>();fail->width=t.width;fail->height=t.height;
+    fail->deferred=std::make_shared<DeferredTexturePixels>(size_t(t.width)*t.height,[attempt=0u,t]() mutable ->RenderPixels{
+        if(!attempt++)throw std::bad_alloc();
+        return RenderPixels(size_t(t.width)*t.height,0xff654321u);
+    });
+    check(retry.publish_color(t,fail),"retry fixture");
+    bool threw=false;try{retry.materialize_range(0,target_tiles(t));}catch(const std::bad_alloc&){threw=true;}
+    check(threw&&retry.projected_count()==1&&!fail->cpu_resident(),"failed archive retains generation");
+    retry.materialize_range(0,target_tiles(t));check(retry.read(0,0)==0xff654321&&retry.projected_count()==0,"archive retry exact");
+}
+void native_archive_roundtrip(){
+    const TargetSpec spec{0,128,96,96,32,0},changed_depth{0,256,96,96,32,0};
+    ReferenceTargetRenderer eager(true),native(true);
+    auto clear=clear_frame(0xff02468a);
+    eager.submit(spec,clear,false);native.submit(spec,clear,false);
+    auto copies=std::make_shared<unsigned>(0);auto image=lazy_pattern(spec.width,spec.height,8,copies);
+    auto original=pattern(spec.width,spec.height,8);
+    eager.adopt_native_color(spec,*original);
+    eager.discard(spec);
+    check(native.discard_native_color(spec,image)&&*copies==0,"hybrid archive avoids handoff");
+    // Rebind unchanged color but different depth tiles, then perform a
+    // depth-only clear. Neither operation should transfer color.
+    eager.restore_edram_target(changed_depth);native.restore_edram_target(changed_depth);
+    check(native.capture(changed_depth)==image&&*copies==0,"native restore returns same immutable source");
+    eager.clear_depth(changed_depth,.25f,7);native.clear_depth(changed_depth,.25f,7);
+    check(native.capture(changed_depth)==image&&*copies==0,"depth-only clear retains lazy color");
+    eager.discard(changed_depth);native.discard(changed_depth);
+    check(native.backing_projections()==1&&*copies==0,"depth-only discard retains physical generation");
+    eager.restore_edram_target(spec);native.restore_edram_target(spec);
+    check(native.capture(spec)==image&&*copies==0,"second rebind still retains native source");
+    // Partial CPU clear is a real observation and must preserve every
+    // untouched pixel and old MSAA padding. Full color reset avoids it.
+    eager.clear_region(spec,{2,3,18,19},0xffcc7722,{});
+    native.clear_region(spec,{2,3,18,19},0xffcc7722,{});
+    check(native.snapshot(spec).rgba==eager.snapshot(spec).rgba&&*copies==1,"partial CPU write restores prior pixels exactly");
+    eager.discard(spec);native.discard(spec);
+    eager.restore_edram_target(spec);native.restore_edram_target(spec);
+    check(native.snapshot(spec).rgba==eager.snapshot(spec).rgba,"physical archive after partial mutation");
+    // A projected image aliased as depth must use the Xenos half swap and
+    // preserve all raw bytes. Compare the reference implementation.
+    const TargetSpec alias{512,0,96,96,32,0};
+    eager.discard(spec);native.discard(spec);
+    eager.restore_edram_target(alias);native.restore_edram_target(alias);
+    check(native.resolve_samples(alias,0,true)->rgba==eager.resolve_samples(alias,0,true)->rgba,"aliased depth resolve parity");
+    // 4x partially written targets may not publish a representative image.
+    const TargetSpec msaa{0,512,80,80,16,2};
+    ReferenceTargetRenderer samples(true);
+    samples.restore_edram_target(msaa);
+    check(!samples.can_archive_native_color(msaa),"no full coverage proof for MSAA");
+    samples.mark_full_native_color(msaa);
+    check(samples.can_archive_native_color(msaa),"full MSAA lane proof");
+    auto ms=lazy_pattern(80,16,3,copies);
+    check(samples.discard_native_color(msaa,ms),"MSAA full-plane archive");
+    samples.restore_edram_target(msaa);
+    check(samples.resolve_samples(msaa,3,false)==ms,"all physical sample lanes restored");
+}
+void bench_archive(){
+    constexpr unsigned iterations=40,w=640,h=480;
+    const TargetSpec a{0,256,w,w,h,0},b{0,1024,w,w,h,0};
+    auto original=pattern(w,h,7);
+    auto start=std::chrono::steady_clock::now();
+    ReferenceTargetRenderer eager(true);
+    for(unsigned i=0;i<iterations;++i){
+        const auto spec=i&1?b:a;
+        eager.restore_edram_target(spec);
+        eager.adopt_native_color(spec,*original);
+        eager.discard(spec);
+    }
+    auto eager_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
+    auto copies=std::make_shared<unsigned>(0);
+    ReferenceTargetRenderer native(true);
+    start=std::chrono::steady_clock::now();
+    for(unsigned i=0;i<iterations;++i){
+        const auto spec=i&1?b:a;
+        native.restore_edram_target(spec);
+        auto image=std::make_shared<Texture>();image->width=w;image->height=h;
+        image->deferred=std::make_shared<DeferredTexturePixels>(size_t(w)*h,[original,copies]{
+            ++*copies;return RenderPixels(original->rgba);
+        });
+        check(native.discard_native_color(spec,image),"benchmark native archive");
+    }
+    auto native_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
+    check(*copies==0&&native.backing_projection_replacements()==iterations-1,"archive benchmark avoided every color observation");
+    eager.restore_edram_target(a);native.restore_edram_target(a);
+    check(eager.snapshot(a).rgba==native.snapshot(a).rgba&&*copies==1,"archive benchmark final parity");
+    std::cout<<"EDRAM archive/rebind "<<iterations<<" x "<<w<<"x"<<h
+             <<": eager_us="<<eager_us<<" projected_us="<<native_us<<" bytes_not_copied="<<uint64_t(iterations)*w*h*4
+             <<" replacements="<<native.backing_projection_replacements()<<" final_decode=exact\n";
+}
 void bench(const char* screenshot){
     constexpr unsigned w=640,h=480,n=160;
     const uint32_t span=w*h*4;
@@ -200,4 +352,4 @@ void bench(const char* screenshot){
     }
 }
 }
-int main(int argc,char** argv){aliases();native_generation();bounds();depth_journal();bench(argc>1?argv[1]:nullptr);std::cout<<checks<<" deferred physical/EDRAM checks passed\n";}
+int main(int argc,char** argv){aliases();native_generation();bounds();depth_journal();physical_color_generations();native_archive_roundtrip();bench_archive();bench(argc>1?argv[1]:nullptr);std::cout<<checks<<" deferred physical/EDRAM checks passed\n";}

@@ -1,10 +1,19 @@
-# Vita native architecture: source-of-truth index (M44)
+# Vita native architecture: source-of-truth index (M45)
 
 Read this before rediscovering the stack. This document maps decisions to
 specific implementation files and pinned external references. Read the
 chronological `VITA_HANDOFF.md` only for milestone history. Private title
 inputs, generated code, object files, VPKs and shader words must never be
 committed, attached to the public PR or made part of CI.
+
+## Latest continuation
+
+Read [M45_NATIVE_EXECUTION.md](M45_NATIVE_EXECUTION.md) first for the M44
+owner trace, M45 native graph validation, direct scanout, 16-fragment
+fallback, separately labeled private preview, source references and precise
+next-test gates. M44's permanent parity blacklist is retired: numerical
+failure now backs off and retries bounded later generations. Do not mistake
+the private Preview4 reduced postprocessing for the exact native route.
 
 ## Measured baseline and priorities
 

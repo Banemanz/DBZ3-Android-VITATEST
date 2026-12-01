@@ -78,11 +78,15 @@ struct FragmentPlan {
     bool may_discard=false;
     // Scratch is allocated once per draw, and only live slots are written.
     ShaderVec evaluate(const ShaderBindings&,const ShaderVaryings&,std::vector<float>& scratch,bool* discarded=nullptr,uint8_t* exported=nullptr)const;
-    // Four independent opaque fragments share one DAG dispatch. Each
+    // Independent opaque fragments share one node-major DAG dispatch. Each
     // resource callback retains its order within a lane. No kills allowed.
     void evaluate4(const ShaderBindings&,const std::array<ShaderVaryings,4>&,
                    std::vector<ShaderVec>& scratch,std::array<ShaderVec,4>& colors,
                    std::array<uint8_t,4>& exported)const;
+    static constexpr unsigned wide_lanes=16;
+    void evaluate16(const ShaderBindings&,const std::array<ShaderVaryings,wide_lanes>&,
+                    std::vector<ShaderVec>& scratch,std::array<ShaderVec,wide_lanes>& colors,
+                    std::array<uint8_t,wide_lanes>& exported)const;
 };
 // Exact scalar semantics shared by the native compiler constant folder.
 float evaluate_fragment_scalar(FragmentPlan::Op,float,float=0,float=0);

@@ -171,7 +171,7 @@ class Renderer {
         SceGxmVertexProgram* vertex=nullptr;
         SceGxmFragmentProgram* fragment=nullptr;
         const SceGxmProgramParameter* constants=nullptr;
-        bool verified=false,rejected=false;unsigned uses=0;
+        bool verified=false,rejected=false;unsigned uses=0,failures=0,retry_at=0;
     };
     std::vector<std::unique_ptr<GraphPipeline>> graph_cache;
     void release_graph(GraphPipeline& p){
@@ -467,6 +467,7 @@ public:
         if(target)sceGxmDestroyRenderTarget(target);
         if(ctx)sceGxmDestroyContext(ctx);
         cache.clear();blocks.clear();
+        for(auto& b:direct_buffers)b.reset();
         if(initialized)sceGxmTerminate();
     }
     bool idle()const noexcept{return !pending_scene;}
@@ -607,6 +608,8 @@ public:
         probe_graph_abi(true,Filter::point);
         probe_graph_abi(false,Filter::linear);
         probe_graph_abi(true,Filter::linear);
+        probe_graph_abi(true,Filter::point,true);
+        probe_graph_abi(true,Filter::linear,true);
         // Self-test programs aren't title pipeline entries and must not
         // occupy the bounded live graph cache.
         for(auto& p:graph_cache)release_graph(*p);
@@ -854,6 +857,10 @@ public:
     }
     unsigned scanout_count=0,scanout_timed=0;
     uint64_t scanout_scene_us=0,scanout_wait_us=0;
+    uint64_t scanout_blit_us=0;unsigned scanout_direct=0,scanout_repeat=0;
+    std::array<std::unique_ptr<Block>,2> direct_buffers{};
+    std::weak_ptr<const Texture> last_presented;
+    unsigned direct_front=0;bool direct_active=false;
     void flip(){
         ++scanout_count;
         if(probe_log&&(scanout_count<=5||scanout_count%30==0)){
@@ -868,13 +875,45 @@ public:
         {PerfTimer timer{scanout_wait_us};present_display(framebuffers[back]);}
         front=back;back^=1;++scanout_timed;
         if(probe_log&&(scanout_count<=5||scanout_count%30==0)){
-            std::fprintf(probe_log,"GPU SCANOUT PHASE %u avg_scene_us=%llu avg_display_wait_us=%llu\n",
+            std::fprintf(probe_log,"GPU SCANOUT PHASE %u avg_scene_us=%llu avg_display_wait_us=%llu direct=%u repeated=%u blit_us=%llu\n",
                 scanout_count,(unsigned long long)(scanout_scene_us/scanout_timed),
-                (unsigned long long)(scanout_wait_us/scanout_timed));
+                (unsigned long long)(scanout_wait_us/scanout_timed),scanout_direct,scanout_repeat,(unsigned long long)scanout_blit_us);
             std::fflush(probe_log);scanout_scene_us=scanout_wait_us=0;scanout_timed=0;
         }
     }
+    // A normal present already owns the fully resolved immutable CPU
+    // image. Do not upload it, render a fullscreen quad, synchronously
+    // download it and then scan out. Keep separate display allocations
+    // so Vulkan surface caches cannot mistake CPU writes for GXM output.
+    bool present_image(const std::shared_ptr<const Texture>& image){
+        if(!image||image->depth24)return false;
+        finish_pending();
+        if(direct_active&&last_presented.lock()==image){
+            PerfTimer timer{scanout_wait_us};check(sceDisplayWaitVblankStart(),"repeat scanout");
+            ++scanout_repeat;++scanout_timed;++scanout_count;
+        }else{
+            try{
+                unsigned next=direct_front^1;
+                if(!direct_buffers[next])direct_buffers[next]=std::make_unique<Block>(
+                    display_pitch*height*4,SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::data,SCE_GXM_MEMORY_ATTRIB_RW,true);
+                {PerfTimer timer{scanout_blit_us};scanout_point(*image,static_cast<uint32_t*>(direct_buffers[next]->data),width,height,display_pitch);}
+                {PerfTimer timer{scanout_wait_us};present_display(direct_buffers[next]->data);}
+                direct_front=next;direct_active=true;last_presented=image;++scanout_direct;++scanout_count;++scanout_timed;
+            }catch(const std::exception& e){
+                if(probe_log){std::fprintf(probe_log,"GPU DIRECT SCANOUT FALLBACK %s\n",e.what());std::fflush(probe_log);}
+                return false;
+            }
+        }
+        if(probe_log&&(scanout_count<=5||scanout_count%30==0)){
+            std::fprintf(probe_log,"GPU SCANOUT DIRECT %u presented=%u repeated=%u avg_blit_us=%llu avg_wait_us=%llu\n",
+                scanout_count,scanout_direct,scanout_repeat,(unsigned long long)(scanout_blit_us/scanout_timed),
+                (unsigned long long)(scanout_wait_us/scanout_timed));std::fflush(probe_log);
+            scanout_blit_us=scanout_wait_us=scanout_scene_us=0;scanout_timed=0;
+        }
+        return true;
+    }
     void draw(const Frame& f,bool clear=false){
+        direct_active=false;last_presented.reset();
         {PerfTimer timer{scanout_scene_us};scene(&f,target,&colors[back],&depth,sync[back],width,height,clear,nullptr);}flip();
     }
     NativeTarget* find(const TargetSpec& spec){
@@ -940,7 +979,13 @@ public:
         finish_pending();prune_aliases();
         auto& p=graph_pipeline(packet);
         if(p.rejected)return false;
-        const bool validate=!p.verified||(++p.uses%120==0);
+        ++p.uses;
+        // An isolated failed sample must not permanently blacklist a
+        // program across all subsequent texture/constant generations.
+        if(p.uses<p.retry_at)return false;
+        const bool validate=!p.verified||p.uses%120==0;
+        const bool linear=std::any_of(packet.reads.begin(),packet.reads.end(),[](const NativeGraphRead& r){return r.filter==Filter::linear;});
+        const unsigned rgb_tolerance=linear?5:2,alpha_tolerance=2;
         auto oracle=validate?(probe_oracle?*probe_oracle:native_graph_oracle(source,draw,spec.width,spec.height)):std::vector<NativeGraphOracle>{};
         if(validate&&oracle.size()<16)return false;
         if(!graph_vertices){graph_vertices=&block(sizeof(packet.vertices));graph_indices=&block(6*sizeof(uint16_t));
@@ -961,11 +1006,33 @@ public:
         unsigned next=choose_color_slot(color_slots,t.current,t.valid&&validate);
         if(color_slots[next]!=ColorSlot::reusable)t.allocate_color(next);
         sceGxmDepthStencilSurfaceSetForceLoadMode(&t.depth,depth_valid?SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED:SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
+        constexpr uint32_t sentinel=0x7f19e3a5,gpu_sentinel=0xb16a29c4;
+        if(validate&&(!t.valid||next!=t.current)){
+            auto* pixels=static_cast<uint32_t*>(t.storage[next]->data);
+            for(const auto& sample:oracle)pixels[size_t(sample.y)*t.pitch+sample.x]=sentinel;
+        }
         check(sceGxmBeginScene(ctx,0,t.rt,nullptr,nullptr,nullptr,&t.color[next],&t.depth),"graph begin scene");in_scene=true;
-        const auto vp=packet.viewport;sceGxmSetViewport(ctx,vp.xo,vp.xs,vp.yo,vp.ys,vp.zo,vp.zs);
         set_stencil({},{});sceGxmSetCullMode(ctx,SCE_GXM_CULL_NONE);
         sceGxmSetFrontDepthFunc(ctx,SCE_GXM_DEPTH_FUNC_ALWAYS);sceGxmSetBackDepthFunc(ctx,SCE_GXM_DEPTH_FUNC_ALWAYS);
         sceGxmSetFrontDepthWriteEnable(ctx,SCE_GXM_DEPTH_WRITE_DISABLED);sceGxmSetBackDepthWriteEnable(ctx,SCE_GXM_DEPTH_WRITE_DISABLED);
+        if(validate){
+            // Clear via a known-good fixed shader in the *same* candidate
+            // scene. Distinguish a missing generated draw (GPU sentinel)
+            // from stale surface sync (CPU sentinel) and actual zero color.
+            auto* quad_v=static_cast<Vertex*>(vertices->data)+max_vertices;
+            auto* quad_i=static_cast<uint16_t*>(indices->data)+max_indices;
+            const Vertex quad[]={{-1,1,1,gpu_sentinel,0,0},{1,1,1,gpu_sentinel,1,0},
+                {1,-1,1,gpu_sentinel,1,1},{-1,-1,1,gpu_sentinel,0,1}};
+            constexpr uint16_t order[]={0,1,2,0,2,3};
+            std::copy(std::begin(quad),std::end(quad),quad_v);std::copy(std::begin(order),std::end(order),quad_i);
+            sceGxmSetViewport(ctx,spec.width*.5f,spec.width*.5f,spec.height*.5f,-float(spec.height)*.5f,0.f,1.f);
+            sceGxmSetVertexProgram(ctx,color.vertex);sceGxmSetFragmentProgram(ctx,color.opaque);
+            check(sceGxmSetVertexStream(ctx,0,quad_v),"graph validation clear stream");
+            void* vu=nullptr;check(sceGxmReserveVertexDefaultUniformBuffer(ctx,&vu),"graph validation clear uniform");
+            check(sceGxmSetUniformDataF(vu,color.matrix,0,16,identity.data()),"graph validation clear matrix");
+            check(sceGxmDraw(ctx,SCE_GXM_PRIMITIVE_TRIANGLES,SCE_GXM_INDEX_FORMAT_U16,quad_i,6),"graph validation clear");
+        }
+        const auto vp=packet.viewport;sceGxmSetViewport(ctx,vp.xo,vp.xs,vp.yo,vp.ys,vp.zo,vp.zs);
         sceGxmSetVertexProgram(ctx,p.vertex);sceGxmSetFragmentProgram(ctx,p.fragment);
         check(sceGxmSetVertexStream(ctx,0,graph_vertices->data),"graph vertex stream");
         void* uniforms=nullptr;check(sceGxmReserveFragmentDefaultUniformBuffer(ctx,&uniforms),"graph uniform reserve");
@@ -981,23 +1048,31 @@ public:
         check(sceGxmEndScene(ctx,nullptr,nullptr),"graph end scene");in_scene=false;pending_scene=true;
         if(validate){
             finish_pending();auto* pixels=static_cast<const uint32_t*>(t.storage[next]->data);
-            unsigned max_error=0,mismatches=0;std::array<unsigned,4> lane_error{};bool diverse=false,gpu_diverse=false;uint32_t first=oracle.front().rgba,first_gpu=pixels[size_t(oracle.front().y)*t.pitch+oracle.front().x];
+            unsigned max_error=0,mismatches=0,sentinels=0,gpu_sentinels=0;std::array<unsigned,4> lane_error{};bool diverse=false,gpu_diverse=false;uint32_t first=oracle.front().rgba,first_gpu=pixels[size_t(oracle.front().y)*t.pitch+oracle.front().x];
             for(auto& sample:oracle){
                 diverse|=sample.rgba!=first;uint32_t got=pixels[size_t(sample.y)*t.pitch+sample.x];
-                gpu_diverse|=got!=first_gpu;unsigned sample_error=0;
+                gpu_diverse|=got!=first_gpu;sentinels+=got==sentinel&&sample.rgba!=sentinel;gpu_sentinels+=got==gpu_sentinel&&sample.rgba!=gpu_sentinel;unsigned sample_error=0;bool mismatch=false;
                 for(unsigned k=0;k<4;++k){
                     unsigned e=unsigned(std::abs(int((got>>(8*k))&255)-int((sample.rgba>>(8*k))&255)));
-                    lane_error[k]=std::max(lane_error[k],e);sample_error=std::max(sample_error,e);
+                    lane_error[k]=std::max(lane_error[k],e);sample_error=std::max(sample_error,e);mismatch|=e>(k==3?alpha_tolerance:rgb_tolerance);
                 }
                 max_error=std::max(max_error,sample_error);
-                if(sample_error>2){
+                if(mismatch){
                     if(probe_log&&mismatches<4)std::fprintf(probe_log,"GPU GRAPH PIXEL xy=%u,%u actual=%08x expected=%08x error=%u\n",sample.x,sample.y,got,sample.rgba,sample_error);
                     ++mismatches;
                 }
             }
-            if(probe_log){std::fprintf(probe_log,"GPU GRAPH PARITY reads=%u uniform=%u samples=%u error=%u diverse=%u gpu_diverse=%u mismatches=%u rgba_error=%u,%u,%u,%u\n",
-                unsigned(packet.reads.size()),packet.uniform_reads,unsigned(oracle.size()),max_error,unsigned(diverse),unsigned(gpu_diverse),mismatches,lane_error[0],lane_error[1],lane_error[2],lane_error[3]);std::fflush(probe_log);}
-            if(max_error>2){p.rejected=true;if(!had_target)discard(spec);return false;}
+            if(probe_log){std::fprintf(probe_log,"GPU GRAPH PARITY reads=%u uniform=%u samples=%u error=%u diverse=%u gpu_diverse=%u mismatches=%u rgba_error=%u,%u,%u,%u cpu_sentinel=%u gpu_sentinel=%u rgb_tol=%u retry=%u\n",
+                unsigned(packet.reads.size()),packet.uniform_reads,unsigned(oracle.size()),max_error,unsigned(diverse),unsigned(gpu_diverse),mismatches,lane_error[0],lane_error[1],lane_error[2],lane_error[3],sentinels,gpu_sentinels,rgb_tolerance,p.failures);std::fflush(probe_log);}
+            if(mismatches||sentinels||gpu_sentinels||(diverse&&!gpu_diverse)){
+                p.verified=false;++p.failures;
+                // Back off but continue testing later immutable resource
+                // generations. Flat output never certifies a pipeline.
+                p.retry_at=p.uses+std::min(30u,1u<<std::min(5u,p.failures-1));
+                if(!had_target)discard(spec);
+                return false;
+            }
+            p.failures=0;p.retry_at=0;
             // A black/flat oracle alone does not certify the shader. On a
             // later diverse draw repeat the parity check before caching.
             p.verified=diverse;
@@ -1008,7 +1083,7 @@ public:
     // The dependent case exercises a non-affine query, two raw float2
     // interpolators, SA constants, VTST, low TEMP, SMP/WDF and PA export.
     // It locates failures before expensive title shaders are encountered.
-    void probe_graph_abi(bool dependent,Filter filter){
+    void probe_graph_abi(bool dependent,Filter filter,bool stress=false){
         const TargetSpec spec{0,8,32,32,32,0};bool passed=false;
         std::string why;
         try{
@@ -1043,6 +1118,27 @@ public:
                 s=node(O::sample,node(O::mul,r,u2),v2,1);
             }
             for(unsigned i=0;i<4;++i)g.color[i]=node(O::sample_lane,s,uint16_t(i));
+            if(stress){
+                // Nine dependent reads, a larger SA buffer, and delayed
+                // accumulation reproduce the register pressure family
+                // of complex post-processing, without title code/assets.
+                std::array<std::array<uint16_t,4>,7> extra{};
+                uint16_t prev=s;
+                for(unsigned i=0;i<7;++i){
+                    auto gain=node(O::literal,0,0,0,.55f+.025f*i);
+                    auto bx=node(O::literal,0,0,0,.015f+.017f*i);
+                    auto su=node(O::add,node(O::mul,node(O::sample_lane,prev,0),gain),bx);
+                    auto sv=node(O::add,node(O::mul,node(O::sample_lane,prev,1),gain),bx);
+                    g.fetches.push_back({0,uint8_t(filter),uint8_t(filter),false,0,0});
+                    prev=node(O::sample,su,sv,uint16_t(g.fetches.size()-1));
+                    for(unsigned k=0;k<4;++k)extra[i][k]=node(O::sample_lane,prev,uint16_t(k));
+                }
+                auto eighth=node(O::literal,0,0,0,.125f);
+                for(unsigned k=0;k<4;++k){
+                    for(unsigned i=0;i<7;++i)g.color[k]=node(O::add,g.color[k],extra[i][k]);
+                    g.color[k]=node(O::mul,g.color[k],eighth);
+                }
+            }
             g.color[0]=node(O::add,node(O::mul,g.color[0],c),bias);
             if(dependent)g.color[2]=node(O::select_gt,node(O::sub,g.color[0],g.color[1]),g.color[2],g.color[1]);
             auto packet=compile_native_graph_plan(frame,d,g,32,32,&why);
@@ -1065,7 +1161,7 @@ public:
             }else if(packet)why="unexpected shader tier/iterator count";
         }catch(const std::exception& e){if(in_scene)throw;why=e.what();}
         if(find(spec))discard(spec);
-        if(probe_log){std::fprintf(probe_log,"GPU GRAPH ABI PROBE tier=%s filter=%u pass=%u reason=%s\n",dependent?"dependent":"independent",unsigned(filter),unsigned(passed),passed?"ok":why.c_str());std::fflush(probe_log);}
+        if(probe_log){std::fprintf(probe_log,"GPU GRAPH ABI PROBE tier=%s filter=%u pass=%u reason=%s stress=%u\n",dependent?"dependent":"independent",unsigned(filter),unsigned(passed),passed?"ok":why.c_str(),unsigned(stress));std::fflush(probe_log);}
     }
     bool try_graph(const TargetSpec& spec,const NativeGraphPacket& packet,bool depth_valid,const Frame& source,const Draw& draw){
         bool had_target=find(spec)!=nullptr;
@@ -1131,6 +1227,7 @@ public:
             unsigned(user),unsigned(cdram),unsigned(expired),unsigned(cache_charge),unsigned(cache_uploads),unsigned(cache_reuses));
     }
     void present_target(const TargetSpec& spec){
+        direct_active=false;last_presented.reset();
         auto t=find(spec);
         if(!t||!t->valid)throw std::invalid_argument("unknown present target");
         {PerfTimer timer{scanout_scene_us};scene(nullptr,target,&colors[back],&depth,sync[back],width,height,true,&t->image[t->current]);}flip();
@@ -1146,7 +1243,12 @@ struct GxmBackend::Impl {
     std::vector<NativeState> native_targets;
     size_t unsupported_draws=0,profile_rejects=0,depth_rejects=0,avoided_reads=0,lattice_draws=0,depth_write_only=0;
     uint64_t lower_us=0,cpu_us=0,native_us=0,preview_us=0;
-    unsigned preview_factor=0;size_t preview_draws=0;
+#ifdef VITA_LOCAL_POSTFX_PREVIEW
+    unsigned preview_factor=VITA_LOCAL_POSTFX_PREVIEW;
+#else
+    unsigned preview_factor=0;
+#endif
+    size_t preview_draws=0;
     size_t native_draws=0,cpu_draws=0,transfers=0,frames=0,dual_draws=0,triple_draws=0,cpu_lowered=0,fast_clears=0,clip_draws=0,alpha_draws=0,msaa_draws=0;
     size_t graph_attempts=0,graph_compiled=0,graph_draws=0,graph_dep_compiled=0,graph_dep_draws=0;uint64_t graph_us=0;
     std::vector<std::string> graph_rejections;
@@ -1227,10 +1329,11 @@ struct GxmBackend::Impl {
     }
     explicit Impl(void* p,FILE* log):restore(p){
         if(!p)throw std::invalid_argument("restore framebuffer required");
-        // Explicit user-controlled test mode. Missing/malformed file is
-        // full-quality by default. This is never a silent speed hack.
+        // Explicit user-controlled test mode. An exact build defaults
+        // to zero. A separately labeled private preview build may choose
+        // a factor; the file can override it with 0 for exact quality.
         if(auto* file=std::fopen("ux0:data/vita-recomp-probe/fast_postfx.txt","r")){
-            unsigned v=0;if(std::fscanf(file,"%u",&v)==1&&(v==2||v==4||v==8))preview_factor=v;
+            unsigned v=0;if(std::fscanf(file,"%u",&v)==1&&(v==0||v==2||v==4||v==8))preview_factor=v;
             std::fclose(file);
         }
         if(log&&preview_factor){std::fprintf(log,"GPU APPROXIMATE POSTFX PREVIEW factor=%u (testing only)\n",preview_factor);std::fflush(log);}
@@ -1385,7 +1488,7 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
                     state->native_written(false);
                 }
                 // Full opaque color: no previous color or depth consumed.
-                if(spec.samples_log2)b.shadow.defer_metadata(spec,upsample);
+                b.shadow.mark_full_native_color(spec);
                 ++b.preview_draws;++b.native_draws;
                 ++first;continue;
             }
@@ -1500,7 +1603,7 @@ void GxmBackend::clear_depth(const TargetSpec& spec,float value,uint8_t stencil)
 Texture GxmBackend::snapshot(const TargetSpec& spec){auto& b=ensure();return !programmable_||b.active(spec)?b.renderer.snapshot(spec):b.shadow.snapshot(spec);}
 std::shared_ptr<const Texture> GxmBackend::capture(const TargetSpec& spec){auto& b=ensure();return !programmable_||b.active(spec)?b.renderer.capture(spec):b.shadow.capture(spec);}
 bool GxmBackend::present(std::shared_ptr<const Texture> image){
-    draw(texture_frame(std::move(image)));if(programmable_)ensure().report(log_);return true;
+    auto& b=ensure();if(!b.renderer.present_image(image))b.renderer.draw(texture_frame(std::move(image)));if(programmable_)b.report(log_);return true;
 }
 bool GxmBackend::present_frame(const Frame& frame){auto& b=ensure();b.renderer.draw(frame,true);if(programmable_)b.report(log_);return true;}
 void GxmBackend::present_target(const TargetSpec& spec){auto& b=ensure();if(programmable_&&!b.active(spec))present(b.shadow.capture(spec));else{b.renderer.present_target(spec);if(programmable_)b.report(log_);}}

@@ -130,7 +130,10 @@ struct Compiler {
         return {{Bank::Temp,uint8_t(i)},0,int(i)};
     }
     Value allocate_sample(){
-        for(unsigned i=0;i+1<used.size();++i)if(!used[i]&&!used[i+1]){
+        // SMP writes four scalar results. Align to a vec4 so both
+        // SGX and Vita3K can perform a single native vector store;
+        // avoid split stores crossing TEMP register boundaries.
+        for(unsigned i=0;i+1<used.size();i+=2)if(!used[i]&&!used[i+1]){
             used[i]=used[i+1]=true;high=std::max(high,i+2);return {{Bank::Temp,uint8_t(i)},0,int(i)};
         }
         return {};

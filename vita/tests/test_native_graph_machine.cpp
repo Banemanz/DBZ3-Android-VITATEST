@@ -127,6 +127,7 @@ struct Machine {
                 const auto dest=(w>>21)&127,coord=2*((w>>14)&127),sa_index=2*((w>>7)&127);
                 auto slot=sampler_slot.at(sa_index);require(slot>=0,"SMP state relocation");
                 require(coord+1<declared_temp&&dest+3<declared_temp,"SMP register file bounds");
+                require(dest%4==0,"SMP vec4 TEMP alignment");
                 auto rgba=fetch(unsigned(slot),temp.at(coord),temp.at(coord+1));
                 require(i+16<=words.size,"wait after sample bounds");uint64_t wait;std::memcpy(&wait,words.data+i+8,8);
                 require(wait==0xf920000000000000ull,"SMP DRC wait");
@@ -259,6 +260,23 @@ int main(int argc,char** argv){
             const auto got=Machine{}.run(*native_dep,{},interp,sample);
             for(unsigned k=0;k<4;++k)require(std::abs(expected[k]-got[k])<=4e-6f,"dependent machine vs graph sampling mismatch");
         }
+        // Differential coverage for the wide fallback, including the nine
+        // dependent reads plus special math and predicate selection above.
+        std::vector<ShaderVec> wide_scratch;
+        std::vector<float> scalar_scratch;
+        for(unsigned repeat=0;repeat<64;++repeat){
+            std::array<ShaderVaryings,FragmentPlan::wide_lanes> inputs{};
+            std::array<ShaderVec,FragmentPlan::wide_lanes> colors{};
+            std::array<uint8_t,FragmentPlan::wide_lanes> masks{};
+            for(auto& input:inputs)input[0]={dist(random),dist(random),0,0};
+            dependent.evaluate16(db,inputs,wide_scratch,colors,masks);
+            for(unsigned lane=0;lane<inputs.size();++lane){
+                uint8_t scalar_mask=0;auto expected=dependent.evaluate(db,inputs[lane],scalar_scratch,nullptr,&scalar_mask);
+                require(masks[lane]==scalar_mask,"wide fallback color mask");
+                for(unsigned k=0;k<4;++k)require(std::abs(expected[k]-colors[lane][k])<=2e-6f,"wide fallback vs scalar");
+            }
+        }
+        std::puts("M45 WIDE FALLBACK: 1024 nine-query SIMD vs scalar pixels passed");
         // Optional reference image: both panels are produced independently
         // by the original graph and the decoder of the emitted GXP words.
         // This is a host-machine visualization, never an emulator capture.

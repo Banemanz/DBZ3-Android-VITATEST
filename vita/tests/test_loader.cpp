@@ -465,6 +465,23 @@ int main(int argc,char** argv){
               "BE ARGB vertex, U32 index rebase and strip winding");
         check(f.textures.size()==2&&f.textures[0]->rgba[0]==0xff0a14c8&&f.textures[1]->rgba[0]==0xfff01400&&
               f.draws[1].texture_slot==1&&f.draws[2].texture_slot==2,"texture replacement retains immutable draw snapshots");
+        {
+            Texture input{3,2,{0xff00ff00,0xff0000ff,0xffff0000,0xff112233,0xff445566,0xff778899}};
+            std::vector<uint32_t> out(13*7,0xdeadbeef);
+            scanout_point(input,out.data(),11,7,13);
+            auto ref=reference_draw(texture_frame(input),11,7);
+            for(unsigned y=0;y<7;++y){
+                for(unsigned x=0;x<11;++x){
+                    auto want=input.rgba[((2*y+1)*2/14)*3+(2*x+1)*3/22];
+                    check(out[y*13+x]==want,"point scanout pixel-center mapping");
+                    // Reference triangle interpolation may differ at an exact
+                    // texel boundary by a float ulp; other centers agree.
+                    if(((2*x+1)*3)%22&&((2*y+1)*2)%14)
+                        check(out[y*13+x]==ref[y*11+x],"point scanout vs reference");
+                }
+                check(out[y*13+11]==0xdeadbeef&&out[y*13+12]==0xdeadbeef,"scanout pitch padding");
+            }
+        }
         auto pixels=reference_draw(f,64,32);
         check((pixels[16*64+12]&255)==200&&(pixels[16*64+50]>>16&255)==240,"actual independent texture draws after resource destruction");
         rejects([&]{device.release(a);},"reject stale texture handle");

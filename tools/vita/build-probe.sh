@@ -61,6 +61,10 @@ if [[ -n "${VITA_LOCAL_AOT_OBJECT_DIR:-}" ]]; then
     (( ${#AOT_OBJECTS[@]} > 1 )) || { echo "No local AOT object set" >&2; exit 1; }
     python3 tools/vita/prepare-local-aot-link.py "$BIN/arm-vita-eabi-nm" "$OUT/local-import-traps.cpp" "${AOT_OBJECTS[@]}"
     FLAGS+=(-DVITA_RECOMP_LOCAL_AOT)
+    if [[ -n "${VITA_LOCAL_POSTFX_PREVIEW:-}" ]]; then
+        [[ "$VITA_LOCAL_POSTFX_PREVIEW" =~ ^(0|2|4|8)$ ]] || { echo "Invalid private preview factor" >&2; exit 1; }
+        FLAGS+=("-DVITA_LOCAL_POSTFX_PREVIEW=$VITA_LOCAL_POSTFX_PREVIEW")
+    fi
     EXTRA_SOURCES+=(vita/src/local_aot.cpp vita/src/armv7_math.cpp "$OUT/local-import-traps.cpp" "${AOT_OBJECTS[@]}")
 fi
 CXX_FLAGS=("${FLAGS[@]}" -O2 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard

@@ -727,71 +727,87 @@ ShaderVec FragmentPlan::evaluate(const ShaderBindings& bindings,const ShaderVary
     return {scratch[color[0]],scratch[color[1]],scratch[color[2]],scratch[color[3]]};
 }
 
-void FragmentPlan::evaluate4(const ShaderBindings& bindings,const std::array<ShaderVaryings,4>& in,
-                             std::vector<ShaderVec>& scratch,std::array<ShaderVec,4>& colors,
-                             std::array<uint8_t,4>& exported)const{
-    if(may_discard)throw std::invalid_argument("batch fragment may discard");
-    if(scratch.size()!=nodes.size())scratch.resize(nodes.size());
-    // GCC/Clang lower this vector shape to NEON on ARMv7 and SSE on x86.
-    // Use integer masks for Xenos comparisons, zero-product, signed zero
-    // and ordered min/max rather than relying on fast-math instructions.
+namespace {
+template<unsigned N>
+void evaluate_fragment_batch(const FragmentPlan& plan,const ShaderBindings& bindings,
+        const std::array<ShaderVaryings,N>& in,std::vector<ShaderVec>& scratch,
+        std::array<ShaderVec,N>& colors,std::array<uint8_t,N>& exported){
+    using Op=FragmentPlan::Op;
+    static_assert(N%4==0);
+    constexpr unsigned groups=N/4;
+    if(plan.may_discard)throw std::invalid_argument("batch fragment may discard");
+    if(scratch.size()!=plan.nodes.size()*groups)scratch.resize(plan.nodes.size()*groups);
     using V=float __attribute__((vector_size(16)));
     using U=uint32_t __attribute__((vector_size(16)));
     auto splat=[](float x){return V{x,x,x,x};};
     auto bits=[](V x){U r;std::memcpy(&r,&x,16);return r;};
     auto floats=[](U x){V r;std::memcpy(&r,&x,16);return r;};
-    auto load=[&](unsigned i){V r;std::memcpy(&r,scratch[i].data(),16);return r;};
-    auto save=[&](unsigned i,V r){std::memcpy(scratch[i].data(),&r,16);};
+    auto load=[&](unsigned i,unsigned g){V r;std::memcpy(&r,scratch[i*groups+g].data(),16);return r;};
+    auto save=[&](unsigned i,unsigned g,V r){std::memcpy(scratch[i*groups+g].data(),&r,16);};
+    auto scalar=[&](unsigned i,unsigned k){return scratch[i*groups+k/4][k%4];};
     auto select=[&](U m,V yes,V no){return floats((m&bits(yes))|(~m&bits(no)));};
     auto boolean=[&](U m){return floats(m&U{0x3f800000u,0x3f800000u,0x3f800000u,0x3f800000u});};
     const V zero=splat(0),one=splat(1);
     const U magnitude{0x7fffffffu,0x7fffffffu,0x7fffffffu,0x7fffffffu};
     const U exponent{0x7f800000u,0x7f800000u,0x7f800000u,0x7f800000u};
-    std::array<ShaderVec,4> sample{};
-    for(size_t j=0;j<nodes.size();++j){
-        const auto& n=nodes[j];V r{};
-        if(n.op==Op::literal){save(j,splat(n.value));continue;}
-        if(n.op==Op::input){for(unsigned k=0;k<4;++k)r[k]=in[k][n.a/4][n.a%4];save(j,r);continue;}
-        if(n.op==Op::sample){
-            const auto& f=fetches[n.c];
-            for(unsigned k=0;k<4;++k){
-                if(f.guard==UINT16_MAX||scratch[f.guard][k]!=0){
-                    if(!bindings.texture_fetch)throw std::invalid_argument("missing texture resource");
-                    sample[k]=bindings.texture_fetch(bindings.context,f.slot,scratch[n.a][k],scratch[n.b][k],f.mag,f.min,f.unnormalized,f.ox,f.oy);
-                }else sample[k]={};
-            }save(j,zero);continue;
-        }
-        if(n.op==Op::sample_lane){for(unsigned k=0;k<4;++k)r[k]=sample[k][n.b];save(j,r);continue;}
-        if(n.op==Op::kill_if)throw std::logic_error("batch unexpected kill");
-        const V a=load(n.a),b=load(n.b),c=load(n.c);
+    std::array<ShaderVec,N> sample{};
+    for(size_t j=0;j<plan.nodes.size();++j){
+        const auto& n=plan.nodes[j];
+        // Dispatch *once* per node, not once per group. Four NEON vectors
+        // share instruction decoding, fixed constants, and fetch metadata.
+        auto unary=[&](auto fn){for(unsigned g=0;g<groups;++g)save(j,g,fn(load(n.a,g)));};
+        auto binary=[&](auto fn){for(unsigned g=0;g<groups;++g)save(j,g,fn(load(n.a,g),load(n.b,g)));};
+        auto ternary=[&](auto fn){for(unsigned g=0;g<groups;++g)save(j,g,fn(load(n.a,g),load(n.b,g),load(n.c,g)));};
         switch(n.op){
-            case Op::abs:r=floats(bits(a)&magnitude);break;
-            case Op::neg:r=-a;break;
-            case Op::flush:{U raw=bits(a),sub=U((raw&exponent)==U{});r=floats(raw&~(sub&magnitude));break;}
-            case Op::add:r=a+b;break;
-            case Op::sub:r=a-b;break;
-            case Op::mul:r=select(U((a!=zero)&(b!=zero)),a*b,zero);break;
-            case Op::min:r=select(U(a<b),a,b);break;
-            case Op::max:r=select(U(a>=b),a,b);break;
-            case Op::eq:r=boolean(U(a==b));break;
-            case Op::ne:r=boolean(U(a!=b));break;
-            case Op::ge:r=boolean(U(a>=b));break;
-            case Op::gt:r=boolean(U(a>b));break;
-            case Op::select_eq:r=select(U(a==zero),b,c);break;
-            case Op::select_ge:r=select(U(a>=zero),b,c);break;
-            case Op::select_gt:r=select(U(a>zero),b,c);break;
-            case Op::sat:r=select(U(a==a),select(U(a<zero),zero,select(U(a>one),one,a)),zero);break;
-            default:for(unsigned k=0;k<4;++k)r[k]=eval_scalar(n.op,a[k],b[k],c[k]);break;
+        case Op::literal:for(unsigned g=0;g<groups;++g)save(j,g,splat(n.value));break;
+        case Op::input:for(unsigned g=0;g<groups;++g){V r{};for(unsigned k=0;k<4;++k)r[k]=in[g*4+k][n.a/4][n.a%4];save(j,g,r);}break;
+        case Op::sample:{
+            const auto& f=plan.fetches[n.c];
+            for(unsigned k=0;k<N;++k){
+                if(f.guard==UINT16_MAX||scalar(f.guard,k)!=0){
+                    if(!bindings.texture_fetch)throw std::invalid_argument("missing texture resource");
+                    sample[k]=bindings.texture_fetch(bindings.context,f.slot,scalar(n.a,k),scalar(n.b,k),f.mag,f.min,f.unnormalized,f.ox,f.oy);
+                }else sample[k]={};
+            }
+            for(unsigned g=0;g<groups;++g)save(j,g,zero);
+            break;
         }
-        save(j,r);
+        case Op::sample_lane:for(unsigned g=0;g<groups;++g){V r{};for(unsigned k=0;k<4;++k)r[k]=sample[g*4+k][n.b];save(j,g,r);}break;
+        case Op::kill_if:throw std::logic_error("batch unexpected kill");
+        case Op::abs:unary([&](V a){return floats(bits(a)&magnitude);});break;
+        case Op::neg:unary([](V a){return -a;});break;
+        case Op::flush:unary([&](V a){U raw=bits(a),sub=U((raw&exponent)==U{});return floats(raw&~(sub&magnitude));});break;
+        case Op::add:binary([](V a,V b){return a+b;});break;
+        case Op::sub:binary([](V a,V b){return a-b;});break;
+        case Op::mul:binary([&](V a,V b){return select(U((a!=zero)&(b!=zero)),a*b,zero);});break;
+        case Op::min:binary([&](V a,V b){return select(U(a<b),a,b);});break;
+        case Op::max:binary([&](V a,V b){return select(U(a>=b),a,b);});break;
+        case Op::eq:binary([&](V a,V b){return boolean(U(a==b));});break;
+        case Op::ne:binary([&](V a,V b){return boolean(U(a!=b));});break;
+        case Op::ge:binary([&](V a,V b){return boolean(U(a>=b));});break;
+        case Op::gt:binary([&](V a,V b){return boolean(U(a>b));});break;
+        case Op::select_eq:ternary([&](V a,V b,V c){return select(U(a==zero),b,c);});break;
+        case Op::select_ge:ternary([&](V a,V b,V c){return select(U(a>=zero),b,c);});break;
+        case Op::select_gt:ternary([&](V a,V b,V c){return select(U(a>zero),b,c);});break;
+        case Op::sat:unary([&](V a){return select(U(a==a),select(U(a<zero),zero,select(U(a>one),one,a)),zero);});break;
+        default:ternary([&](V a,V b,V c){V r{};for(unsigned k=0;k<4;++k)r[k]=eval_scalar(n.op,a[k],b[k],c[k]);return r;});break;
+        }
     }
-    for(unsigned k=0;k<4;++k){
-        exported[k]=color_mask;
+    for(unsigned k=0;k<N;++k){
+        exported[k]=plan.color_mask;
         for(unsigned c=0;c<4;++c){
-            colors[k][c]=scratch[color[c]][k];
-            if(possible_color_mask!=color_mask&&scratch[written[c]][k]!=0)exported[k]|=uint8_t(1u<<c);
+            colors[k][c]=scalar(plan.color[c],k);
+            if(plan.possible_color_mask!=plan.color_mask&&scalar(plan.written[c],k)!=0)exported[k]|=uint8_t(1u<<c);
         }
     }
 }
-
+}
+void FragmentPlan::evaluate4(const ShaderBindings& b,const std::array<ShaderVaryings,4>& in,
+        std::vector<ShaderVec>& scratch,std::array<ShaderVec,4>& colors,std::array<uint8_t,4>& exported)const{
+    evaluate_fragment_batch<4>(*this,b,in,scratch,colors,exported);
+}
+void FragmentPlan::evaluate16(const ShaderBindings& b,const std::array<ShaderVaryings,wide_lanes>& in,
+        std::vector<ShaderVec>& scratch,std::array<ShaderVec,wide_lanes>& colors,std::array<uint8_t,wide_lanes>& exported)const{
+    evaluate_fragment_batch<wide_lanes>(*this,b,in,scratch,colors,exported);
+}
 }

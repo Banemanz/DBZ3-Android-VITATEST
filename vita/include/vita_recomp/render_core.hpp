@@ -217,6 +217,9 @@ struct PlaneClear {uint32_t rgba;float depth;uint8_t stencil;};
 std::optional<PlaneClear> uniform_plane_clear(const Frame&,std::optional<PlaneClear> prior={}) noexcept;
 Frame texture_frame(Texture image);
 Frame texture_frame(std::shared_ptr<const Texture> image);
+// Presentation-only point blit: never evaluates a guest fragment or changes EDRAM.
+// Caller provides a retired display buffer with at least pitch*height pixels.
+void scanout_point(const Texture&,uint32_t* dst,uint32_t w,uint32_t h,uint32_t pitch);
 uint32_t texture_pitch(uint32_t width);
 size_t texture_storage(const Texture&);
 const Texture& texture_for(const Frame&,uint16_t slot);

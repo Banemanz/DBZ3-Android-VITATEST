@@ -148,6 +148,25 @@ Frame texture_frame(std::shared_ptr<const Texture> image){
     f.draws[0].texture_slot=1;f.draws[0].depth=Depth::always;
     validate(f);return f;
 }
+void scanout_point(const Texture& t,uint32_t* dst,uint32_t w,uint32_t h,uint32_t pitch){
+    if(!dst||t.depth24||!bounded_surface(t.width,t.height)||!bounded_surface(w,h)||
+       uint64_t(t.width)*t.height!=t.rgba.size()||pitch<w)
+        throw std::invalid_argument("invalid scanout extent");
+    // Pixel-center nearest neighbour. Compute each horizontal mapping
+    // once; adjacent repeated source rows become bulk copies.
+    std::vector<uint32_t> columns(w);
+    for(uint32_t x=0;x<w;++x)columns[x]=uint32_t((uint64_t(2*x+1)*t.width)/(2*w));
+    uint32_t prev=UINT32_MAX;
+    for(uint32_t y=0;y<h;++y){
+        const uint32_t row=uint32_t((uint64_t(2*y+1)*t.height)/(2*h));
+        auto* out=dst+size_t(y)*pitch;
+        const auto* src=t.rgba.data()+size_t(row)*t.width;
+        if(row==prev)std::copy_n(out-pitch,w,out);
+        else if(w==t.width)std::copy_n(src,w,out);
+        else for(uint32_t x=0;x<w;++x)out[x]=src[columns[x]];
+        prev=row;
+    }
+}
 uint32_t texture_pitch(uint32_t w){
     if(!w||w>max_surface_dimension)throw std::invalid_argument("invalid texture width");
     return (w+7u)&~7u;
@@ -513,17 +532,17 @@ FragmentValidation validate_draw_fragment(const ProgrammableDraw& p,const Fragme
     bool scalar=true,simd=!plan.may_discard;
     try{
         for(unsigned batch=0;batch<3;++batch){
-            std::array<ShaderVaryings,4> in{};
-            for(unsigned k=0;k<4;++k){
-                const size_t i=(batch*4+k)%p.vertices.size(),j=(i+1)%p.vertices.size(),l=(i+2)%p.vertices.size();
+            std::array<ShaderVaryings,FragmentPlan::wide_lanes> in{};
+            for(unsigned k=0;k<in.size();++k){
+                const size_t i=(batch*in.size()+k)%p.vertices.size(),j=(i+1)%p.vertices.size(),l=(i+2)%p.vertices.size();
                 for(unsigned r=0;r<16;++r)if(p.varying_mask&(1u<<r))for(unsigned c=0;c<4;++c){
                     const float a=p.vertices[i].varying[r][c],b=p.vertices[j].varying[r][c],d=p.vertices[l].varying[r][c];
                     in[k][r][c]=batch==0?a:a==b&&b==d?a:batch==1?(a+b)*.5f:a*.23f+b*.31f+d*.46f;
                 }
             }
-            std::array<ShaderVec,4> vec{};std::array<uint8_t,4> vec_mask{};
-            if(simd)plan.evaluate4(bindings,in,vector_scratch,vec,vec_mask);
-            for(unsigned k=0;k<4;++k){
+            std::array<ShaderVec,FragmentPlan::wide_lanes> vec{};std::array<uint8_t,FragmentPlan::wide_lanes> vec_mask{};
+            if(simd)plan.evaluate16(bindings,in,vector_scratch,vec,vec_mask);
+            for(unsigned k=0;k<in.size();++k){
                 auto want=execute_program(*p.pixel,bindings,0,&in[k]);bool discarded=false;uint8_t mask=0;
                 auto got=plan.evaluate(bindings,in[k],scalar_scratch,&discarded,&mask);
                 if(discarded!=want.discarded||(!discarded&&(mask!=want.color_mask||!equivalent_fragment(got,want.color,mask))))scalar=false;
@@ -742,9 +761,10 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
         // by the same triangle and ordinary raster writes stay in order.
         const bool batch=constant.simd&&constant.plan&&!constant.eligible&&!constant.plan->may_discard&&
             constant.plan->nodes.size()>=32&&d.depth==Depth::always&&st.test==Depth::always&&!d.alpha_test;
-        std::array<ShaderVec,4> batch_colors{};
-        std::array<uint8_t,4> batch_masks{};
-        int batch_x=-4,batch_y=-1;
+        constexpr int lanes=FragmentPlan::wide_lanes;
+        std::array<ShaderVec,lanes> batch_colors{};
+        std::array<uint8_t,lanes> batch_masks{};
+        int batch_x=-lanes,batch_y=-1,batch_count=0;
         for(int y=miny;y<=maxy;++y)for(int x=minx;x<=maxx;++x){
             float aa=edge(b,c,x+.5f,y+.5f),bb=edge(c,a,x+.5f,y+.5f),cc=edge(a,b,x+.5f,y+.5f);
             if(!inside(aa,b,c)||!inside(bb,c,a)||!inside(cc,a,b))continue;
@@ -806,14 +826,14 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                         };
                         ShaderBindings bindings{&p.uniforms,&p,nullptr,program_sample};
                         ShaderVec color;uint8_t color_mask;
-                        if(batch&&batch_y==y&&x>=batch_x&&x<batch_x+4){
+                        if(batch&&batch_y==y&&x>=batch_x&&x<batch_x+batch_count){
                             color=batch_colors[x-batch_x];color_mask=batch_masks[x-batch_x];
                         }else{
-                            bool covered=batch&&x+3<=maxx;
-                            std::array<ShaderVaryings,4> inputs{};
+                            bool covered=batch&&x+lanes-1<=maxx;
+                            std::array<ShaderVaryings,lanes> inputs{};
                             if(covered){
                                 interpolate(inputs[0],wa,wb,wc);
-                                for(unsigned k=1;k<4;++k){
+                                for(int k=1;k<lanes;++k){
                                     float ea=edge(b,c,x+k+.5f,y+.5f),eb=edge(c,a,x+k+.5f,y+.5f),ec=edge(a,b,x+k+.5f,y+.5f);
                                     if(!inside(ea,b,c)||!inside(eb,c,a)||!inside(ec,a,b)){covered=false;break;}
                                     ea/=area;eb/=area;ec/=area;
@@ -823,8 +843,8 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                                 }
                             }
                             if(covered){
-                                constant.plan->evaluate4(bindings,inputs,constant.batch_scratch,batch_colors,batch_masks);
-                                batch_x=x;batch_y=y;
+                                constant.plan->evaluate16(bindings,inputs,constant.batch_scratch,batch_colors,batch_masks);
+                                batch_x=x;batch_y=y;batch_count=lanes;
                                 color=batch_colors[0];color_mask=batch_masks[0];
                             }else{
                                 ShaderVaryings varying{};

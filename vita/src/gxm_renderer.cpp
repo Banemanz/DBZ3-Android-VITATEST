@@ -2244,6 +2244,7 @@ public:
                     if(mode)queued&=flight_count>=2&&fixed_graph_queued>before;
                     finish_pending();
                     auto fixed_image=snapshot(a),graph_image=snapshot(b);
+                    queued&=fixed_image.rgba==image->rgba;
                     if(!mode){fixed_expected[v]=std::move(fixed_image);graph_expected[v]=std::move(graph_image);}
                     else queued&=fixed_image.rgba==fixed_expected[v].rgba&&graph_image.rgba==graph_expected[v].rgba;
                 }

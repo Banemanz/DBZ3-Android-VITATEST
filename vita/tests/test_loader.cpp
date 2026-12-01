@@ -1026,6 +1026,23 @@ int main(int argc,char** argv){
             edram_sample_address(flat,true,0,0)==512u*1280+40,
             "physical tiled color/depth sample address and 40-column half swap");
 
+        // Constant color snapshots are immutable and reused, with exact
+        // invalidation after a partial write and reestablishment on clear.
+        {
+            ReferenceTargetRenderer uniform(true);
+            uniform.prepare_native(flat,false);
+            uniform.clear_region(flat,{0,0,flat.width,flat.height},0xff112233,{});
+            auto a=uniform.capture(flat);
+            uniform.clear_region(flat,{0,0,flat.width,flat.height},0xff112233,{});
+            auto b=uniform.capture(flat);
+            check(a==b&&uniform.uniform_color(flat)==0xff112233,"M46 same clear reuses immutable uniform snapshot");
+            uniform.clear_region(flat,{0,0,1,1},0xff445566,{});
+            auto c=uniform.capture(flat);
+            check(!uniform.uniform_color(flat)&&c->rgba.front()==0xff445566&&a->rgba.front()==0xff112233,
+                "M46 partial write invalidates uniform proof without changing prior snapshot");
+            uniform.clear_region(flat,{0,0,flat.width,flat.height},0xff112233,{});
+            check(uniform.capture(flat)==a,"M46 restored uniform plane reuses exact prior generation");
+        }
         ReferenceTargetRenderer b(true);
         // Independent per-pixel color/depth words, including all four
         // distinct sample-grid positions.
@@ -1665,6 +1682,10 @@ int main(int argc,char** argv){
         packet(0x2f,{p+0x2000,2u<<16,1});
         check(ring.pump().state==GpuRing::State::idle&&read(0x4000)==0x12345678&&read(0x4001)==0x88776655&&
               read(0x2300)==0x11223344&&read(0x2301)==0x99&&read(0x4900)==0x55aa1234,"typed, direct and memory-backed GPU constant writes");
+        std::array<uint32_t,5> bulk{};
+        ring.copy_shader_registers(0x4000,bulk.size(),bulk.data());
+        check(bulk==std::array<uint32_t,5>{0x12345678,0x88776655,0,0,0},"M46 bulk shader registers preserve exact bits and reset values");
+        rejects([&]{ring.copy_shader_registers(0x47ff,2,bulk.data());},"M46 bulk snapshot cannot cross shader register banks");
         packet(0x45,{3,0x2300,0x11223344,0xffffffff,0x2302,0xabcd});
         packet(0x45,{0x113,(p+0x2000)|2,0x55aa1234,0xffffffff,(p+0x2004)|2,0xface});
         check(ring.pump().state==GpuRing::State::idle&&read(0x2302)==0xabcd&&mem->load<uint32_t>(v+0x2004)==0xface,
@@ -1798,6 +1819,28 @@ int main(int argc,char** argv){
             rgba_exact&=read_texture(ring,f).rgba==expected_rgba;
         }
         check(rgba_exact,"direct RGBA8 decode all endian modes, odd tails, linear/tiled macro boundaries");
+        // Nonuniform R8/RG8 across odd tails, macro boundaries and
+        // endian permutations, including arbitrary descriptor swizzles.
+        bool planes_exact=true;
+        for(auto fmt:{TextureFormat::r8,TextureFormat::rg8})for(bool tiled:{false,true})
+        for(unsigned endian=0;endian<4;++endian)for(unsigned swizzle:{0x688u,0xb20u,0x104u}){
+            f.format=fmt;f.width=37;f.height=35;f.pitch=64;f.tiled=tiled;f.endian=endian;f.swizzle=swizzle;
+            auto unit=texture_unit(fmt);
+            std::vector<uint8_t> storage(texture_extent(f),0x35);
+            std::vector<uint32_t> want(size_t(f.width)*f.height);
+            for(unsigned y=0;y<f.height;++y)for(unsigned x=0;x<f.width;++x){
+                const auto a=(7*x+3*y)&255,b=unit==1?a:(19*x+11*y)&255;
+                uint32_t at=tiled?xenos_tiled_offset(x,y,64,unit):y*256+x*unit;
+                storage[at^lanes[endian]]=uint8_t(a);
+                if(unit==2)storage[(at+1)^lanes[endian]]=uint8_t(b);
+                unsigned channel[]={a,b,b,b,0,255};uint32_t value=0;
+                for(unsigned c=0;c<4;++c)value|=channel[(swizzle>>(c*3))&7]<<(c*8);
+                want[y*f.width+x]=value;
+            }
+            mem->write(v+0x4000,storage.data(),storage.size());
+            planes_exact&=read_texture(ring,f).rgba==want;
+        }
+        check(planes_exact,"M46 fused R8/RG8 plane decode matches independent lane mapping");
         // Packed base-level offsets in pixels (RGBA) or 4x4 blocks
         // (BC2). Unused bytes deliberately contain a distinct color.
         bool packed_base=true;

@@ -255,7 +255,7 @@ ReferenceTargetRenderer::Entry& ReferenceTargetRenderer::open_target(const Targe
     validate_target(t);
     if(targets_.size()>=max_targets)throw std::invalid_argument("new target budget");
     for(const auto& e:targets_)if(targets_overlap(t,e.spec))throw std::invalid_argument("reference target alias");
-    Entry e{t,{},{},0,false};
+    Entry e{t,{},{},0,false,initial_color,{}};
     auto& s=e.surface;const size_t n=size_t(t.width)*t.height;
     s.color={t.width,t.height,std::vector<uint32_t>(n,initial_color)};
     s.depth.assign(n,1.f);s.stencil.assign(n,0);
@@ -265,6 +265,7 @@ ReferenceTargetRenderer::Entry& ReferenceTargetRenderer::open_target(const Targe
         // an unrelated EDRAM range was archived earlier.
         const auto tile_count=target_tiles(t);
         const bool has_color=backing_->has_tiles(t.color_base,tile_count),has_depth=backing_->has_tiles(t.depth_base,tile_count);
+        if(has_color)e.uniform_color.reset();
         if(has_color||has_depth){
             const PhysicalPlane color(t,false),depth(t,true);
             for(uint32_t y=0;y<t.height;++y)for(uint32_t x=0;x<t.width;++x){
@@ -300,6 +301,7 @@ void ReferenceTargetRenderer::archive(Entry& e){
     }
 }
 void ReferenceTargetRenderer::raster(const Frame& f,Entry& e,bool preserve){
+    e.uniform_color.reset();
     // Preserve draw ordering; only programmable small-mesh passes attempt
     // replay. Native-lowered runs stay on the ordinary fast path.
     if(!preserve||std::none_of(f.draws.begin(),f.draws.end(),[](const Draw& d){return bool(d.programmable);})){
@@ -317,7 +319,7 @@ bool ReferenceTargetRenderer::replay_full_color(const TargetSpec& spec,const Fra
     for(auto& e:targets_)if(e.spec==spec){
         if(native_needs_depth(d))flush_metadata(e);
         if(replay_cache_.replay_full_color(frame,d,e.surface,bool(backing_))){
-            e.full_color=true;++submissions_;return true;
+            e.full_color=true;e.uniform_color.reset();++submissions_;return true;
         }
         return false;
     }
@@ -355,7 +357,8 @@ void ReferenceTargetRenderer::prepare_native(const TargetSpec& t,bool preserve){
     if(!preserve){
         drop_metadata(*it);it->full_color=true;
         auto& s=it->surface;
-        std::fill(s.color.rgba.begin(),s.color.rgba.end(),initial_color);
+        if(it->uniform_color!=initial_color)std::fill(s.color.rgba.begin(),s.color.rgba.end(),initial_color);
+        it->uniform_color=initial_color;
         std::fill(s.depth.begin(),s.depth.end(),1.f);std::fill(s.stencil.begin(),s.stencil.end(),0);
         if(backing_)std::fill(s.writes.begin(),s.writes.end(),0xff1fu);
     }
@@ -365,7 +368,7 @@ void ReferenceTargetRenderer::adopt_native_color(const TargetSpec& t,Texture ima
        image.rgba.size()!=size_t(t.width)*t.height||image.depth24)
         throw std::invalid_argument("invalid native color handoff");
     for(auto& e:targets_)if(e.spec==t){
-        e.surface.color=std::move(image);
+        e.surface.color=std::move(image);e.uniform_color.reset();
         // For one physical sample per pixel, every lane equals the
         // authoritative native plane, including preserved old pixels.
         if(backing_&&!t.samples_log2)for(auto& dirty:e.surface.writes)dirty|=15u;
@@ -393,6 +396,7 @@ bool ReferenceTargetRenderer::all_color_samples_written(const TargetSpec& t) con
 }
 void ReferenceTargetRenderer::mark_full_native_color(const TargetSpec& t){
     for(auto& e:targets_)if(e.spec==t){
+        e.uniform_color.reset();
         if(!e.full_color){e.full_color=true;for(auto& mask:e.surface.writes)mask|=15;}
         return;
     }
@@ -413,6 +417,7 @@ size_t ReferenceTargetRenderer::deferred_metadata_count() const noexcept{
 }
 void ReferenceTargetRenderer::update_metadata(const TargetSpec& t,const Frame& f){
     for(auto& e:targets_)if(e.spec==t){
+        if(std::any_of(f.draws.begin(),f.draws.end(),[](const Draw& d){return d.color_mask!=0;}))e.uniform_color.reset();
         flush_metadata(e);
         reference_submit(f,e.surface,t.width,t.height,true,bool(backing_),true,t.samples_log2&&!e.full_color);
         if(t.samples_log2&&fully_overwrites_target(f,t.width,t.height))e.full_color=true;
@@ -422,6 +427,7 @@ void ReferenceTargetRenderer::update_metadata(const TargetSpec& t,const Frame& f
 }
 void ReferenceTargetRenderer::defer_metadata(const TargetSpec& t,const Frame& f){
     for(auto& e:targets_)if(e.spec==t){
+        if(std::any_of(f.draws.begin(),f.draws.end(),[](const Draw& d){return d.color_mask!=0;}))e.uniform_color.reset();
         // A guaranteed full color quad covers every lane, irrespective of
         // previous samples. Color writes are a union; no raster needed.
         if(t.samples_log2&&!e.full_color&&fully_overwrites_target(f,t.width,t.height)){
@@ -473,7 +479,9 @@ void ReferenceTargetRenderer::clear_region(const TargetSpec& t,Scissor r,std::op
     for(auto& entry:targets_)if(entry.spec==t){
         auto& s=entry.surface;
         const bool full=!r.left&&!r.top&&r.right==t.width&&r.bottom==t.height;
-        if(full&&color)entry.full_color=true;
+        const bool same_color=color&&entry.uniform_color==color;
+        if(full&&color){entry.full_color=true;entry.uniform_color=color;}
+        else if(color&&!same_color)entry.uniform_color.reset();
         if(depth){
             if(full&&(!t.samples_log2||entry.full_color))drop_metadata(entry);
             else flush_metadata(entry);
@@ -482,7 +490,7 @@ void ReferenceTargetRenderer::clear_region(const TargetSpec& t,Scissor r,std::op
         // coverage masks and never overwrite the actual shadow colors.
         for(uint32_t y=r.top;y<r.bottom;++y){
             size_t i=size_t(y)*t.width+r.left,n=r.right-r.left;
-            if(color)std::fill_n(s.color.rgba.begin()+i,n,*color);
+            if(color&&!same_color)std::fill_n(s.color.rgba.begin()+i,n,*color);
             if(depth){std::fill_n(s.depth.begin()+i,n,depth->first);std::fill_n(s.stencil.begin()+i,n,depth->second);}
             if(backing_){
                 uint16_t mask=(color?15u:0u)|(depth?0xff10u:0u);
@@ -500,6 +508,20 @@ void ReferenceTargetRenderer::discard(const TargetSpec& t){
     auto it=std::find_if(targets_.begin(),targets_.end(),[&](const auto& e){return e.spec==t;});
     if(it==targets_.end())throw std::invalid_argument("unknown reference discard");
     archive(*it);targets_.erase(it);
+}
+std::optional<uint32_t> ReferenceTargetRenderer::uniform_color(const TargetSpec& t) const{
+    for(const auto& e:targets_)if(e.spec==t)return e.uniform_color;
+    throw std::invalid_argument("unknown uniform color target");
+}
+std::shared_ptr<const Texture> ReferenceTargetRenderer::capture(const TargetSpec& t){
+    for(auto& e:targets_)if(e.spec==t){
+        if(e.uniform_color){
+            if(auto hit=e.uniform_image.lock();hit&&hit->rgba.front()==*e.uniform_color)return hit;
+            auto image=std::make_shared<const Texture>(e.surface.color);e.uniform_image=image;return image;
+        }
+        return std::make_shared<const Texture>(e.surface.color);
+    }
+    throw std::invalid_argument("unknown capture target");
 }
 std::shared_ptr<const Texture> ReferenceTargetRenderer::resolve_samples(const TargetSpec& t,uint8_t select,bool is_depth){
     auto it=std::find_if(targets_.begin(),targets_.end(),[&](const auto& e){return e.spec==t;});
@@ -869,7 +891,7 @@ bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
     if(rb_swap)dest.swizzle=0x60a;
     const bool unchanged=identity&&pending_.unchanged_resolve(dest,out,span,image);
     if(!unchanged)pack_resolve_rgba8(out,span,image,tiled_pitch,{rect.x0,rect.y0,rect.x1,rect.y1},dest.endian,rb_swap);
-    if(identity)pending_.remember_resolve(dest,out,span,std::move(captured));
+    if(identity&&!unchanged)pending_.remember_resolve(dest,out,span,std::move(captured));
     ++resolves_;
     if(flags){
         try{

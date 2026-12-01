@@ -36,6 +36,8 @@ public:
     // remains deferred until an actual CPU consumer requests it.
     void mark_full_native_color(const TargetSpec&);
     std::optional<std::pair<float,uint8_t>> uniform_depth(const TargetSpec&);
+    std::optional<uint32_t> uniform_color(const TargetSpec&) const;
+    std::shared_ptr<const Texture> capture(const TargetSpec&) override;
     void update_metadata(const TargetSpec&,const Frame&);
     // Defer reference coverage until a CPU/physical consumer actually needs
     // depth or unwritten MSAA lanes. Full-plane clears can retire it for free.
@@ -69,6 +71,8 @@ private:
         TargetSpec spec;ReferenceSurface surface;
         std::vector<Frame> pending;size_t pending_bytes=0;
         bool full_color=false;
+        std::optional<uint32_t> uniform_color{};
+        std::weak_ptr<const Texture> uniform_image{};
     };
     std::vector<Entry> targets_;
     ReferenceDrawCache replay_cache_;

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <cstdio>
+#include <cstring>
 
 namespace vita_recomp {
 namespace {
@@ -177,6 +178,13 @@ bool GpuRing::read_register(uint32_t i,uint32_t& v)const{
     if(i==0x1961){v=(960u<<16)|544;return true;}
     if(!regs_->valid[i])return false;
     v=regs_->value[i];return true;
+}
+void GpuRing::copy_shader_registers(uint32_t first,uint32_t n,void* dst)const{
+    const uint64_t end=uint64_t(first)+n;
+    if(!dst||!((first>=0x4000&&end<=0x4800)||(first>=0x4900&&end<=0x4908)))
+        throw std::invalid_argument("shader register snapshot range");
+    if(!active())std::memset(dst,0,size_t(n)*4);
+    else std::memcpy(dst,regs_->value.data()+first,size_t(n)*4);
 }
 bool GpuRing::read_cp_register(uint32_t i,uint32_t& v)const{
     if(!active()||i>=register_count)return false;

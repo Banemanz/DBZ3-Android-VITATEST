@@ -76,6 +76,9 @@ public:
     uint32_t read_pointer()const noexcept{return read_;}
     uint32_t write_pointer()const noexcept{return write_;}
     bool read_register(uint32_t index,uint32_t& value)const;
+    // Bulk snapshot of the zero-initialized shader register banks only.
+    // Missing words are zero; no MMIO side effects or special registers.
+    void copy_shader_registers(uint32_t index,uint32_t count,void* dst)const;
     bool write_register(uint32_t index,uint32_t value);
     void install_mmio();
     bool mmio_read(uint32_t a,unsigned n,uint64_t& v){return mm_read(this,a,n,v);}

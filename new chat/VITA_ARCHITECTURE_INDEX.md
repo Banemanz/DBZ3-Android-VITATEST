@@ -1,4 +1,4 @@
-# Vita native architecture: source-of-truth index (M45)
+# Vita native architecture: source-of-truth index (M46)
 
 Read this before rediscovering the stack. This document maps decisions to
 specific implementation files and pinned external references. Read the
@@ -7,6 +7,8 @@ inputs, generated code, object files, VPKs and shader words must never be
 committed, attached to the public PR or made part of CI.
 
 ## Latest continuation
+
+Read [M46_NATIVE_RESIDENCY.md](M46_NATIVE_RESIDENCY.md) for latest M45 owner traces, explicit GXM staging readback, uniform-plane ownership and fused texture decode.
 
 Read [M45_NATIVE_EXECUTION.md](M45_NATIVE_EXECUTION.md) first for the M44
 owner trace, M45 native graph validation, direct scanout, 16-fragment

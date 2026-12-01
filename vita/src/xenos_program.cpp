@@ -160,11 +160,10 @@ ShaderUniforms shader_uniforms(const GpuRing& r,bool vertex){
     const uint32_t defaults=(255u<<12)|(vertex?0u:256u);
     uint32_t info=reg_or(r,vertex?0x2307u:0x2308u,defaults);
     unsigned base=info&511,count=((info>>12)&511)+1;
-    for(unsigned i=0;i<count&&base+i<512;++i)for(unsigned j=0;j<4;++j){
-        auto bits=reg_or(r,0x4000+4*(base+i)+j);
-        std::memcpy(&u.values[i][j],&bits,4);
-    }
-    for(unsigned i=0;i<8;++i)u.booleans[i]=reg_or(r,0x4900+i);
+    count=std::min(count,512u-base);
+    static_assert(sizeof(ShaderVec)==4*sizeof(uint32_t));
+    r.copy_shader_registers(0x4000+4*base,count*4,u.values.data());
+    r.copy_shader_registers(0x4900,8,u.booleans.data());
     return u;
 }
 ShaderResult execute_program(const ShaderProgram& p,const ShaderBindings& bindings,uint32_t vertex_index,const ShaderVaryings* in){

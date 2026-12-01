@@ -112,6 +112,7 @@ struct NativeTarget {
     std::array<std::shared_ptr<Block>,3> storage;
     std::array<SceGxmColorSurface,3> color{};
     std::array<SceGxmTexture,3> image{};
+    std::array<bool,3> gpu_written{};
     std::unique_ptr<Block> d,s;
     SceGxmDepthStencilSurface depth{};
     unsigned current=0;
@@ -130,7 +131,7 @@ struct NativeTarget {
         check(sceGxmTextureSetMagFilter(&texture,SCE_GXM_TEXTURE_FILTER_POINT),"offscreen mag");
         check(sceGxmTextureSetUAddrMode(&texture,SCE_GXM_TEXTURE_ADDR_CLAMP),"offscreen U");
         check(sceGxmTextureSetVAddrMode(&texture,SCE_GXM_TEXTURE_ADDR_CLAMP),"offscreen V");
-        storage[i]=std::move(block);color[i]=output;image[i]=texture;
+        storage[i]=std::move(block);color[i]=output;image[i]=texture;gpu_written[i]=false;
     }
     void init(){
         validate_target(spec);
@@ -468,6 +469,7 @@ public:
         if(ctx)sceGxmDestroyContext(ctx);
         cache.clear();blocks.clear();
         for(auto& b:direct_buffers)b.reset();
+        readback_buffer.reset();
         if(initialized)sceGxmTerminate();
     }
     bool idle()const noexcept{return !pending_scene;}
@@ -730,7 +732,7 @@ public:
     // scene/resource mutation, readback or explicit guest fence.
     void scene(const Frame* frame,SceGxmRenderTarget* rt,SceGxmColorSurface* output,
                SceGxmDepthStencilSurface* ds,SceGxmSyncObject* object,uint32_t w,uint32_t h,
-               bool seed,const SceGxmTexture* previous,bool defer=false){
+               bool seed,const SceGxmTexture* previous,bool defer=false,uint32_t clear_color=0xff000000){
         finish_pending();
         std::vector<SceGxmTexture> descriptors;
         std::optional<Frame> clipped;
@@ -755,8 +757,8 @@ public:
         auto quad_v=static_cast<Vertex*>(vertices->data)+max_vertices;
         auto quad_i=static_cast<uint16_t*>(indices->data)+max_indices;
         if(seed){
-            constexpr Vertex quad[]={{-1,1,1,0xff000000,0,0},{1,1,1,0xff000000,1,0},
-                {1,-1,1,0xff000000,1,1},{-1,-1,1,0xff000000,0,1}};
+            const Vertex quad[]={{-1,1,1,clear_color,0,0},{1,1,1,clear_color,1,0},
+                {1,-1,1,clear_color,1,1},{-1,-1,1,clear_color,0,1}};
             constexpr uint16_t order[]={0,1,2,0,2,3};
             std::copy(std::begin(quad),std::end(quad),quad_v);
             std::copy(std::begin(order),std::end(order),quad_i);
@@ -860,6 +862,9 @@ public:
     uint64_t scanout_blit_us=0;unsigned scanout_direct=0,scanout_repeat=0;
     std::array<std::unique_ptr<Block>,2> direct_buffers{};
     std::weak_ptr<const Texture> last_presented;
+    std::unique_ptr<Block> readback_buffer;
+    bool explicit_readback=false;
+    uint64_t readback_us=0;unsigned transfer_reads=0,transfer_recoveries=0;
     unsigned direct_front=0;bool direct_active=false;
     void flip(){
         ++scanout_count;
@@ -947,21 +952,21 @@ public:
             slots[i]=!t.storage[i]?ColorSlot::vacant:t.storage[i].use_count()==1?ColorSlot::reusable:ColorSlot::pinned;
         unsigned next=choose_color_slot(slots,t.current,false);
         if(slots[next]!=ColorSlot::reusable)t.allocate_color(next);
-        t.current=next;
+        t.current=next;t.gpu_written[next]=false;
         auto* dst=static_cast<uint32_t*>(t.storage[t.current]->data);
         for(uint32_t y=0;y<spec.height;++y)
             std::copy_n(image.rgba.data()+size_t(y)*spec.width,spec.width,dst+size_t(y)*t.pitch);
         t.valid=true;
     }
     void submit(const TargetSpec& spec,const Frame& f,bool preserve,
-                std::optional<std::pair<float,uint8_t>> reset_depth={},bool defer=false){
+                std::optional<std::pair<float,uint8_t>> reset_depth={},bool defer=false,std::optional<uint32_t> uniform_seed={}){
         finish_pending();prune_aliases();
         auto& t=ensure(spec,preserve);
-        if(preserve&&!t.valid)throw std::logic_error("native target has no prior contents");
+        if(preserve&&!t.valid&&!uniform_seed)throw std::logic_error("native target has no prior contents");
         // If the first draw is proven full coverage and opaque, no color
         // reload or ping-pong is necessary. Depth preservation is independent.
         bool seed=!fully_overwrites_target(f,spec.width,spec.height);
-        const bool restore=seed&&preserve;
+        const bool restore=seed&&preserve&&!uniform_seed;
         std::array<ColorSlot,3> slots{};
         for(unsigned i=0;i<slots.size();++i)
             slots[i]=!t.storage[i]?ColorSlot::vacant:t.storage[i].use_count()==1?ColorSlot::reusable:ColorSlot::pinned;
@@ -971,8 +976,8 @@ public:
             sceGxmDepthStencilSurfaceSetBackgroundDepth(&t.depth,seed.first);
             sceGxmDepthStencilSurfaceSetBackgroundStencil(&t.depth,seed.second);}
         sceGxmDepthStencilSurfaceSetForceLoadMode(&t.depth,preserve&&!reset_depth?SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED:SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
-        scene(&f,t.rt,&t.color[next],&t.depth,nullptr,spec.width,spec.height,seed,seed&&preserve?&t.image[t.current]:nullptr,defer);
-        t.current=next;t.valid=true;
+        scene(&f,t.rt,&t.color[next],&t.depth,nullptr,spec.width,spec.height,seed,restore?&t.image[t.current]:nullptr,defer,uniform_seed.value_or(0xff000000));
+        t.current=next;t.valid=true;t.gpu_written[next]=true;
     }
     bool submit_graph(const TargetSpec& spec,const NativeGraphPacket& packet,bool depth_valid,
                       const Frame& source,const Draw& draw,const std::vector<NativeGraphOracle>* probe_oracle=nullptr){
@@ -1047,7 +1052,27 @@ public:
         check(sceGxmDraw(ctx,SCE_GXM_PRIMITIVE_TRIANGLES,SCE_GXM_INDEX_FORMAT_U16,static_cast<const uint16_t*>(graph_indices->data),6),"graph draw");
         check(sceGxmEndScene(ctx,nullptr,nullptr),"graph end scene");in_scene=false;pending_scene=true;
         if(validate){
-            finish_pending();auto* pixels=static_cast<const uint32_t*>(t.storage[next]->data);
+            finish_pending();
+            const uint32_t* pixels=nullptr;
+            auto has_sentinel=[&](const uint32_t* data){return std::any_of(oracle.begin(),oracle.end(),[&](const auto& x){
+                return data[size_t(x.y)*t.pitch+x.x]==sentinel&&x.rgba!=sentinel;
+            });};
+            if(explicit_readback){
+                // Do NOT touch the source pages before submitting the
+                // transfer. In Vita3K a CPU load can set need_surface_sync
+                // after EndScene, causing check_for_surface to assume a
+                // copy was already queued. The staging copy must be first.
+                pixels=transfer_readback(t,next);
+            }else{
+                pixels=static_cast<const uint32_t*>(t.storage[next]->data);
+                if(has_sentinel(pixels)){
+                    explicit_readback=true;
+                    pixels=transfer_readback(t,next);
+                    const bool recovered=!has_sentinel(pixels);
+                    transfer_recoveries+=recovered;
+                    if(probe_log){std::fprintf(probe_log,"GPU TRANSFER RECOVERY recovered=%u target=%ux%u\n",unsigned(recovered),spec.width,spec.height);std::fflush(probe_log);}
+                }
+            }
             unsigned max_error=0,mismatches=0,sentinels=0,gpu_sentinels=0;std::array<unsigned,4> lane_error{};bool diverse=false,gpu_diverse=false;uint32_t first=oracle.front().rgba,first_gpu=pixels[size_t(oracle.front().y)*t.pitch+oracle.front().x];
             for(auto& sample:oracle){
                 diverse|=sample.rgba!=first;uint32_t got=pixels[size_t(sample.y)*t.pitch+sample.x];
@@ -1077,7 +1102,7 @@ public:
             // later diverse draw repeat the parity check before caching.
             p.verified=diverse;
         }
-        t.current=next;t.valid=true;return true;
+        t.current=next;t.valid=true;t.gpu_written[next]=true;return true;
     }
     // Actual GXM device/emulator ABI probes, independent of title data.
     // The dependent case exercises a non-affine query, two raw float2
@@ -1186,14 +1211,29 @@ public:
         sceGxmDepthStencilSurfaceSetBackgroundStencil(&t.depth,stencil);
         sceGxmDepthStencilSurfaceSetForceLoadMode(&t.depth,SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
         scene(nullptr,t.rt,&t.color[next],&t.depth,nullptr,spec.width,spec.height,true,&t.image[t.current]);
-        t.current=next;
+        t.current=next;t.gpu_written[next]=true;
+    }
+    const uint32_t* transfer_readback(NativeTarget& t,unsigned slot){
+        finish_pending();
+        PerfTimer timer{readback_us};
+        const auto bytes=t.pitch*t.spec.height*4;
+        if(!readback_buffer||readback_buffer->bytes<bytes)
+            readback_buffer=std::make_unique<Block>(bytes,SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::data,SCE_GXM_MEMORY_ATTRIB_RW,true);
+        constexpr auto format=SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR;
+        check(sceGxmTransferCopy(t.spec.width,t.spec.height,0,0,SCE_GXM_TRANSFER_COLORKEY_NONE,
+            format,SCE_GXM_TRANSFER_LINEAR,t.storage[slot]->data,0,0,t.pitch*4,
+            format,SCE_GXM_TRANSFER_LINEAR,readback_buffer->data,0,0,t.pitch*4,nullptr,0,nullptr),"native color transfer");
+        check(sceGxmTransferFinish(),"native color transfer fence");
+        ++transfer_reads;
+        return static_cast<const uint32_t*>(readback_buffer->data);
     }
     Texture snapshot(const TargetSpec& spec){
         finish_pending();
         auto t=find(spec);
         if(!t||!t->valid)throw std::invalid_argument("unknown native target");
         Texture result{spec.width,spec.height,std::vector<uint32_t>(size_t(spec.width)*spec.height)};
-        auto src=static_cast<const uint32_t*>(t->storage[t->current]->data);
+        auto src=explicit_readback&&t->gpu_written[t->current]?transfer_readback(*t,t->current):
+            static_cast<const uint32_t*>(t->storage[t->current]->data);
         for(uint32_t y=0;y<spec.height;++y)
             std::copy_n(src+size_t(y)*t->pitch,spec.width,result.rgba.data()+size_t(y)*spec.width);
         return result;
@@ -1223,6 +1263,7 @@ public:
             (t.storage->in_cdram?cdram:user)+=t.storage->bytes;
             if(t.source.expired())expired+=t.storage->bytes;
         }
+        std::fprintf(log,"GPU READBACK transfer_mode=%u transfers=%u recovered=%u time_us=%llu\n",unsigned(explicit_readback),transfer_reads,transfer_recoveries,(unsigned long long)readback_us);
         std::fprintf(log,"GPU NATIVE CACHE user=%u cdram=%u expired=%u logical=%u uploads=%u reused=%u\n",
             unsigned(user),unsigned(cdram),unsigned(expired),unsigned(cache_charge),unsigned(cache_uploads),unsigned(cache_reuses));
     }
@@ -1249,7 +1290,7 @@ struct GxmBackend::Impl {
     unsigned preview_factor=0;
 #endif
     size_t preview_draws=0;
-    size_t native_draws=0,cpu_draws=0,transfers=0,frames=0,dual_draws=0,triple_draws=0,cpu_lowered=0,fast_clears=0,clip_draws=0,alpha_draws=0,msaa_draws=0;
+    size_t native_draws=0,cpu_draws=0,transfers=0,uniform_seeds=0,frames=0,dual_draws=0,triple_draws=0,cpu_lowered=0,fast_clears=0,clip_draws=0,alpha_draws=0,msaa_draws=0;
     size_t graph_attempts=0,graph_compiled=0,graph_draws=0,graph_dep_compiled=0,graph_dep_draws=0;uint64_t graph_us=0;
     std::vector<std::string> graph_rejections;
     std::vector<uint64_t> reported_shapes;
@@ -1316,8 +1357,8 @@ struct GxmBackend::Impl {
     void report(FILE* log){
         ++frames;
         if(log&&(frames<=3||frames%30==0)){
-            std::fprintf(log,"GPU HYBRID frames=%u native_draws=%u cpu_draws=%u color_handoffs=%u cpu_lowered=%u fast_clears=%u clip=%u alpha=%u msaa=%u metadata_pending=%u replayed=%u dropped=%u baked_views=%u bake_hits=%u dual_draws=%u triple_draws=%u unsupported=%u profile_rejects=%u depth_rejects=%u avoided_reads=%u lower_us=%llu cpu_us=%llu native_us=%llu replay_hits=%u replay_misses=%u replay_bytes=%u lattice_draws=%u depth_write_only=%u preview_factor=%u preview_draws=%u preview_us=%llu\n",
-                unsigned(frames),unsigned(native_draws),unsigned(cpu_draws),unsigned(transfers),unsigned(cpu_lowered),
+            std::fprintf(log,"GPU HYBRID frames=%u native_draws=%u cpu_draws=%u color_handoffs=%u uniform_seeds=%u cpu_lowered=%u fast_clears=%u clip=%u alpha=%u msaa=%u metadata_pending=%u replayed=%u dropped=%u baked_views=%u bake_hits=%u dual_draws=%u triple_draws=%u unsupported=%u profile_rejects=%u depth_rejects=%u avoided_reads=%u lower_us=%llu cpu_us=%llu native_us=%llu replay_hits=%u replay_misses=%u replay_bytes=%u lattice_draws=%u depth_write_only=%u preview_factor=%u preview_draws=%u preview_us=%llu\n",
+                unsigned(frames),unsigned(native_draws),unsigned(cpu_draws),unsigned(transfers),unsigned(uniform_seeds),unsigned(cpu_lowered),
                 unsigned(fast_clears),unsigned(clip_draws),unsigned(alpha_draws),unsigned(msaa_draws),
                 unsigned(shadow.deferred_metadata_count()),unsigned(shadow.metadata_replayed()),unsigned(shadow.metadata_dropped()),unsigned(texture_views.bake_count()),unsigned(texture_views.bake_hits()),unsigned(dual_draws),unsigned(triple_draws),
                 unsigned(unsupported_draws),unsigned(profile_rejects),unsigned(depth_rejects),unsigned(avoided_reads),
@@ -1539,20 +1580,18 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
                 if(d.texture_combine==TextureCombine::triple_poly)bind_slot(d.third_texture_slot);
             }
             bool cold=existing==b.native_targets.end();
-            if(cold){
-                if(fully_overwrites_target(batch,spec.width,spec.height))b.renderer.submit(spec,batch,false,seed,true);
-                else{b.renderer.seed_color(spec,b.shadow.snapshot(spec));++b.transfers;
-                    b.renderer.submit(spec,batch,true,seed.value_or(std::make_pair(1.f,uint8_t(0))),true);}
-                b.native_targets.push_back({{bool(seed),true,false},spec});
-            }else{
-                // CPU operations may change only color while leaving the
-                // existing GXM depth/stencil allocation fully valid.
-                if(!existing->native_color_valid&&!fully_overwrites_target(batch,spec.width,spec.height)){
-                    b.renderer.seed_color(spec,b.shadow.snapshot(spec));++b.transfers;
-                }
-                b.renderer.submit(spec,batch,true,seed,true);
-                existing->native_written(bool(seed));
-            }
+            const bool overwrite=fully_overwrites_target(batch,spec.width,spec.height);
+            const bool needs_seed=!overwrite&&(cold||!existing->native_color_valid);
+            auto clear=needs_seed?b.shadow.uniform_color(spec):std::optional<uint32_t>{};
+            if(needs_seed&&!clear){b.renderer.seed_color(spec,b.shadow.snapshot(spec));++b.transfers;}
+            if(clear)++b.uniform_seeds;
+            // Cold native depth needs its seed; existing depth is kept even
+            // when the color plane was replaced by a CPU clear.
+            const bool preserve_color_store=!cold||(needs_seed&&!clear);
+            auto reset=cold&&!seed?std::optional<std::pair<float,uint8_t>>{{1.f,0}}:seed;
+            b.renderer.submit(spec,batch,preserve_color_store,reset,true,clear);
+            if(cold)b.native_targets.push_back({{bool(seed),true,false},spec});
+            else existing->native_written(bool(seed));
             // Metadata raster never executes a guest fragment shader.
             if(spec.samples_log2||std::any_of(batch.draws.begin(),batch.draws.end(),native_writes_depth))b.shadow.defer_metadata(spec,batch);
             if(!b.native_draws&&log_){std::fprintf(log_,"AOT GRAPHICS HYBRID NATIVE GXM DRAW\n");std::fflush(log_);}

@@ -239,6 +239,43 @@ Texture read_texture(const GpuRing& ring,const TextureFetch& f){
     auto [cols,rows,unit,pitch_blocks,row_bytes,span,ox,oy]=layout(f);
     auto raw=ring.physical_read(f.physical,span);
     Texture tex;
+    if(f.format==TextureFormat::r8||f.format==TextureFormat::rg8){
+        // R8/RG8 movie planes and luminance textures have replicated
+        // guest lanes. Expand and apply descriptor swizzle in one pass,
+        // computing the tiled address once per contiguous microtile run.
+        // This avoids the temporary linear byte image, second decode,
+        // and the third full-image swizzle pass.
+        std::array<uint32_t,256> first{},second{};
+        const bool dual=f.format==TextureFormat::rg8;
+        for(unsigned c=0;c<4;++c){
+            unsigned lane=(f.swizzle>>(3*c))&7;
+            if(lane>5)throw std::invalid_argument("texture swizzle");
+            for(unsigned n=0;n<256;++n){
+                if(lane==5)first[n]|=255u<<(8*c);
+                else if(lane<4){
+                    if(!dual||lane==0)first[n]|=n<<(8*c);
+                    else second[n]|=n<<(8*c);
+                }
+            }
+        }
+        tex={f.width,f.height,std::vector<uint32_t>(size_t(cols)*rows)};
+        const unsigned group=8;
+        const unsigned xor_lane=endian_xor[f.endian];
+        for(uint32_t y=0;y<rows;++y){
+            auto* dst=tex.rgba.data()+size_t(y)*cols;
+            for(uint32_t x=0;x<cols;){
+                auto n=std::min(group-((x+ox)%group),cols-x);
+                const auto at=f.tiled?xenos_tiled_offset(x+ox,y+oy,pitch_blocks,unit):(y+oy)*row_bytes+(x+ox)*unit;
+                if(uint64_t((at+(n-1)*unit+unit-1)|xor_lane)>=span)
+                    throw std::invalid_argument("plane tiled extent");
+                if(dual)for(unsigned j=0;j<n;++j){
+                    const auto p=at+j*2;dst[x+j]=first[raw[p^xor_lane]]|second[raw[(p+1)^xor_lane]];
+                }else for(unsigned j=0;j<n;++j)dst[x+j]=first[raw[(at+j)^xor_lane]];
+                x+=n;
+            }
+        }
+        return tex;
+    }
     if(f.format==TextureFormat::rgba8||f.format==TextureFormat::d24s8){
         // RGBA8 has four adjacent pixels per 16-byte microtile segment.
         // Bypass the intermediate linear byte image and its second copy.

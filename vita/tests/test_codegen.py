@@ -141,5 +141,16 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(set(parents),{"entry","a","b"})
         self.assertEqual(shortest_path("b",parents),["entry","a","b"])
 
+
+class D3DHookTests(unittest.TestCase):
+    def test_entry_hook_direct_and_indirect(self):
+        from instrument_d3d import instrument
+        fixture = '#include "functions.h"\nDEFINE_REX_FUNC(sub_82231110) {\n VITA_REX_EXEC(base).checkpoint(0x82231110u);\n return;\n}\n'
+        result,seen=instrument(fixture)
+        self.assertEqual(seen,{"82231110"})
+        self.assertIn("if (vita_d3d_entry(0u, ctx, base)) return;",result)
+        self.assertLess(result.index("checkpoint"),result.index("if (vita_d3d_entry"))
+        self.assertEqual(instrument(fixture.replace("82231110","82231114"))[1],set())
+
 if __name__=="__main__":
     unittest.main()

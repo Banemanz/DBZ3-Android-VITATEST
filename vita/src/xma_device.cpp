@@ -1,4 +1,5 @@
 #include "vita_recomp/xma_device.hpp"
+#include "vita_recomp/xma_bitcopy.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -203,11 +204,11 @@ void XmaDevice::work(unsigned id){
             unsigned blocks=decoder->pending_bytes/block_bytes;
             unsigned n=std::min({blocks,free,std::max(1u,(w[1]>>20)&15)});
             if(n==blocks&&n+padding>free)break;
-            for(unsigned j=0;j<n;++j){
-                std::memcpy(output+write*block_bytes,decoder->pcm.data()+decoder->pending_offset,block_bytes);
-                decoder->pending_offset+=block_bytes;decoder->pending_bytes-=block_bytes;
-                write=(write+1)%capacity;
-            }
+            unsigned tail=std::min(n,capacity-write);
+            std::memcpy(output+write*block_bytes,decoder->pcm.data()+decoder->pending_offset,tail*block_bytes);
+            if(tail<n)std::memcpy(output,decoder->pcm.data()+decoder->pending_offset+tail*block_bytes,(n-tail)*block_bytes);
+            decoder->pending_offset+=n*block_bytes;decoder->pending_bytes-=n*block_bytes;
+            write=(write+n)%capacity;
             free-=n;if(!decoder->pending_bytes)free-=padding;
             continue;
         }
@@ -227,7 +228,12 @@ void XmaDevice::work(unsigned id){
         // counts and never consume or mutate unavailable input buffers.
         unsigned next=n+p[3]+1,nb=b;
         if(next>=count_packets(b)){nb=b^1;next-=count_packets(b);}
-        auto next_p=[&](){return packet(nb,next);};
+        const uint8_t* next_ptr=nullptr;
+        bool next_checked=false;
+        auto next_p=[&](){
+            if(!next_checked){next_ptr=packet(nb,next);next_checked=true;}
+            return next_ptr;
+        };
         auto read_bit=[&](unsigned i)->int{
             unsigned q=pos+i;
             if(q<packet_bits)return int(bit(p,q));
@@ -239,12 +245,14 @@ void XmaDevice::work(unsigned id){
         for(unsigned j=0;j<15;++j){int v=read_bit(j);if(v<0){missing=true;break;}bits=(bits<<1)|unsigned(v);}
         if(missing)break;
         if(bits<16||bits==0x7fff||bits>2*(packet_bits-32)){fail();break;}
+        const unsigned first_bits=std::min(bits,packet_bits-pos),second_bits=bits-first_bits;
+        // Prevalidate the whole continuation once; no partial consumption.
+        if(second_bits>packet_bits-32)break;
+        const uint8_t* continuation=second_bits?next_p():nullptr;
+        if(second_bits&&!continuation)break;
         std::array<uint8_t,4096> frame{};
-        for(unsigned j=0;j<bits;++j){
-            int v=read_bit(j);if(v<0){missing=true;break;}
-            frame[j/8]|=uint8_t(unsigned(v)<<(7-j%8));
-        }
-        if(missing)break;
+        xma_copy_bits(frame.data(),p,pos,first_bits,0);
+        if(second_bits)xma_copy_bits(frame.data(),continuation,32,second_bits,first_bits);
         if(!decoder->decode(frame.data(),bits,channels)){fail();break;}
         unsigned end=pos+bits;
         bool more=bit(frame.data(),bits-1)!=0;

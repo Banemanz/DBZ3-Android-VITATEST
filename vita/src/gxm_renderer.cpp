@@ -1613,8 +1613,10 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
     // GXM rasterizes the same representative sample as the reference
     // path. MSAA dirty color lanes are tracked by the cheap metadata
     // raster, leaving untouched physical samples in EDRAM.
-    Frame native=frame,cpu=frame;
-    native.draws.clear();cpu.draws.clear();
+    Frame native;
+    native.vertices=frame.vertices;native.indices=frame.indices;
+    native.texture=frame.texture;native.textures=frame.textures;
+    Frame cpu; // Allocate the CPU replay only when a native path fails.
     std::vector<Draw> lowered(frame.draws.size());
     std::vector<NativeLower> plans,executable;plans.reserve(frame.draws.size());executable.reserve(frame.draws.size());
     auto caps=b.renderer.capabilities();
@@ -1661,7 +1663,7 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
         else executable.push_back(plan);
     }
     }
-    cpu.vertices=native.vertices;cpu.textures=native.textures;
+
     // Pure full-plane solid clears are cheaper as the shadow's bulk fill
     // than a GPU scene + wait + readback. Never skip depth/stencil state.
     if(frame.draws.size()==1&&plans[0]==NativeLower::supported){
@@ -1725,6 +1727,15 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
                 }
             }
         }
+        // Isolate only a *proven* depth/stencil clear before mixing it
+        // with color draws. An unsuccessful proof leaves normal grouping
+        // unchanged (never creates an extra native scene).
+        if(plans[first]==NativeLower::supported&&!lowered[first].color_mask){
+            native.draws={lowered[first]};
+            if(b.shadow.try_uniform_depth_only(spec,native)){
+                b.cpu_written(spec,false,true);++b.depth_only_elided;++first;continue;
+            }
+        }
         bool gpu=executable[first]==NativeLower::supported;
         size_t end=first+1;
         while(end<plans.size()&&(plans[end]==NativeLower::invisible||
@@ -1760,7 +1771,9 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
             PerfTimer timer{b.native_us};
             // Trim unreferenced guest textures before GXM upload. Native
             // vertex/index ranges retain their original indices.
-            Frame batch=native;batch.textures.clear();
+            Frame batch;
+            batch.vertices=native.vertices;batch.indices=native.indices;
+            batch.draws=native.draws;batch.texture=native.texture;
             auto bind_slot=[&](uint16_t& slot){
                 if(!slot)return;
                 auto tex=native.textures.at(slot-1);
@@ -1803,6 +1816,10 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
         }
         if(!gpu){
             PerfTimer timer{b.cpu_us};
+            if(cpu.vertices.empty()){
+                cpu.vertices=native.vertices;cpu.indices=native.indices;
+                cpu.texture=native.texture;cpu.textures=native.textures;
+            }
             cpu.draws.clear();
             for(size_t i=first;i<end;++i)if(plans[i]!=NativeLower::invisible){
                 if(plans[i]==NativeLower::supported){

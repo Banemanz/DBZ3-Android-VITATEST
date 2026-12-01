@@ -2205,3 +2205,18 @@ after a scene is retired; logical cache limit is unchanged and CDRAM
 rounding slack is limited to 2 MiB. USER fallback retained.
 See `new chat/VITA_ARCHITECTURE_INDEX.md` for pinned references and next
 measured work. No private executable/asset/shader source is committed.
+
+## M50 — D3D SDK boundary and audio batching
+
+M49's owner trace reported native graph execution and nonblack scanout.
+Later frame wall time was dominated by synchronization and submission.
+M50 observes 12 D3D SDK entry roles and can bypass already-complete
+fences on the verified US title without bypassing pending waits or current
+issue-tag KickOff. State-only PM4 context/invalidation packets no longer
+drain native GPU draws. Full PCM input is read in bulk and converted
+with ARM NEON; XMA framing moves from per-bit to byte-wise copying.
+GXM staging avoids unnecessary CPU-replay allocation. Owner-installed
+exact/Preview4 tests remain required. See
+`new chat/M50_D3D_AUDIO_AND_RETIREMENT.md` for tests, design and safe
+incremental AOT overlay build. No locally generated objects/game data
+belong in the repository.

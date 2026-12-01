@@ -1841,8 +1841,12 @@ int main(int argc,char** argv){
         auto bad=at%64;packet(0x60,{1,2});
         check(ring.pump().state==GpuRing::State::unsupported&&ring.read_pointer()==bad,"malformed bin count remains unconsumed");
         mem->store<uint32_t>(v+4*bad,0xc0011000);ring.pump();
-        // Event barriers do not publish state while queued work is pending.
-        sink.done=false;auto event_start=at%64;packet(0x46,{6});packet(0x5e,{0});
+        // State-only packets may retire while actual GPU work remains
+        // pending, but the next completion event must still block.
+        sink.done=false;packet(0x5e,{0});packet(0x3b,{0xffffffff});
+        check(ring.pump().state==GpuRing::State::idle&&!sink.done,
+              "context/invalidation do not drain immutable native snapshots");
+        auto event_start=at%64;packet(0x46,{6});packet(0x5e,{0});
         check(ring.pump().state==GpuRing::State::blocked&&ring.read_pointer()==event_start,"cache flush waits for true retirement");
         sink.done=true;
         check(ring.pump().state==GpuRing::State::idle&&read(0x21f9)==6,"cache flush completes and context update retires");

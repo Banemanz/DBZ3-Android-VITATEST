@@ -404,7 +404,9 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
                 bits=(uint64_t(word(1))<<32)|word(2);
             }else if(op==0x5e){ // CONTEXT_UPDATE: zero is the supported context.
                 if(count!=1||word(1)||!sink_)return unsupported();
-                if(!sink_->synchronize()){return blocked();}
+                // The only supported context is zero. There is no native
+                // context switch or guest-visible completion here: later
+                // fence/resolve/swap packets still retire every prior draw.
             }else if(op==0x46){ // Address-free EVENT_WRITE; retire before publishing.
                 if(count!=1||!sink_)return unsupported();
                 const auto event=word(1);
@@ -420,11 +422,13 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
                 store_register(0x21f9,event);
             }else if(op==0x10){ /* documented NOP payload */ }
             else if(op==0x3b){ // INVALIDATE_STATE: no hardware state pointers.
-                // A draw snapshots register and shader state, while texture
-                // cache hits revalidate guest contents. Retire queued work
-                // before acknowledging the guest's invalidation barrier.
+                // State-pointer invalidation has no GPU-visible pointer
+                // cache in this implementation. Each draw owns immutable
+                // register/shader/vertex/texture inputs; guest cache hits
+                // revalidate content. No actual completion is published.
+                // Scratch writebacks, EVENT_WRITE, WAIT_FOR_IDLE and
+                // explicit resolve/present retain their ordered fences.
                 if(count!=1||!sink_)return unsupported();
-                if(!sink_->synchronize()){return blocked();}
             }
             else if(op==0x48){ // ME_INIT: retain virtual CP configuration.
                 if(!sink_)return unsupported();

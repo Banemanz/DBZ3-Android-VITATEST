@@ -6,6 +6,7 @@
 #include "vita_recomp/media_install.hpp"
 #include "vita_recomp/owned_image.hpp"
 #include "vita_recomp/edram.hpp"
+#include "vita_recomp/d3d_fence.hpp"
 #include <memory>
 #include <atomic>
 #include <thread>
@@ -17,6 +18,21 @@
 extern const rex::PPCImageInfo PPCImageConfig;
 namespace vita_recomp {
 namespace {
+using HookExec=Execution<PPCContext>;
+// Only installed for the SHA-256 verified US owner image, after imports
+// and layout are bound. No interception in the synthetic runtime.
+std::atomic<HookExec*> hook_owner{nullptr};
+std::array<std::atomic<uint32_t>,12> d3d_calls{};
+std::array<std::atomic<uint32_t>,2> d3d_fast{};
+struct HookScope {
+    explicit HookScope(HookExec& e){
+        for(auto& v:d3d_calls)v.store(0);
+        for(auto& v:d3d_fast)v.store(0);
+        hook_owner.store(&e,std::memory_order_release);
+    }
+    ~HookScope(){hook_owner.store(nullptr,std::memory_order_release);}
+};
+
 class AotWatchdog {
     KernelAbi& kernel_;FILE* log_;std::atomic<bool> stopping_{false};std::thread thread_;
 public:
@@ -50,6 +66,10 @@ public:
                 std::fprintf(log_,"AUDIO ready=%u submitted=%u nonzero=%u mixed=%u underruns=%u errors=%u FRAGMENT checked=%u scalar_rejects=%u simd_rejects=%u\n",
                     unsigned(kernel_.audio().healthy()),audio.submitted,audio.nonzero,audio.mixed,audio.underruns,audio.output_errors,
                     fragment.checked,fragment.scalar_rejects,fragment.simd_rejects);
+                std::fprintf(log_,"D3D HOOK block=%u/%u query=%u/%u draw=%u swap=%u resolve=%u kickoff=%u sync=%u begin=%u ring=%u inline=%u blocker=%u clear=%u\n",
+                    d3d_fast[0].load(),d3d_calls[0].load(),d3d_fast[1].load(),d3d_calls[1].load(),
+                    d3d_calls[2].load(),d3d_calls[3].load(),d3d_calls[4].load(),d3d_calls[5].load(),
+                    d3d_calls[6].load(),d3d_calls[7].load(),d3d_calls[8].load(),d3d_calls[9].load(),d3d_calls[10].load(),d3d_calls[11].load());
                 if(s.gpu_wait.state!=GpuRing::State::idle)
                     std::fprintf(log_,"GPU WAIT state=%u header=%08x address=%08x value=%08x ref=%08x mask=%08x info=%08x\n",
                         unsigned(s.gpu_wait.state),s.gpu_wait.header,s.gpu_wait.address,s.gpu_wait.value,
@@ -124,10 +144,44 @@ void run_local_aot(const std::string& root,const std::string& destination,render
         std::fflush(log);
     }
     PPCContext ctx{};kernel.bind(ctx);kernel.trace_imports(log!=nullptr);
+    HookScope hook_scope(*exec);
     AotWatchdog watchdog(kernel,log);
     try{call_entry(*exec,layout.image,thread.stack,ctx);}
     catch(const KernelAbi::TitleExit&){if(log){std::fprintf(log,"AOT TITLE REQUESTED EXIT\n");std::fflush(log);}return;}
     catch(...){kernel.dump_import_trace(log);throw;}
     if(log){std::fprintf(log,"AOT ENTRY RETURNED %08x\n",uint32_t(ctx.r3.u64));std::fflush(log);}
 }
+}
+
+// Entry hook is deliberately limited to two ABI-proven fence cases.
+// A pending fence, current issue tag (which may trigger KickOff), wrong
+// image, bad mapping or any other API always executes the original body.
+bool vita_d3d_entry(unsigned role,PPCContext& ctx,uint8_t* base){
+    using namespace vita_recomp;
+    auto& exec=HookExec::from(base);
+    if(role>=d3d_calls.size()||hook_owner.load(std::memory_order_acquire)!=&exec)return false;
+    d3d_calls[role].fetch_add(1,std::memory_order_relaxed);
+    if(role>1)return false;
+    try{
+        if(role==0){
+            const auto tag=ctx.r4.u32;
+            if(tag){
+                auto f=read_d3d_fence(exec.memory,ctx.r3.u32);
+                if(d3d_fence_pending(tag,f.issued,f.completed))return false;
+            }
+        }else{
+            const auto tag=ctx.r3.u32;
+            if(tag){
+                // Same process-type selection as the SDK query, but no
+                // guest import/stack/dispatch for already issued tags.
+                const auto process=exec.memory.load<uint8_t>(exec.kernel->thread().kthread+0x73);
+                auto slot=exec.memory.load<uint32_t>(process==2?0x82000538u:0x82000534u);
+                auto device=exec.memory.load<uint32_t>(slot);
+                auto f=read_d3d_fence(exec.memory,device);
+                if(tag==f.issued)return false;
+                ctx.r3.u64=d3d_fence_pending(tag,f.issued,f.completed);
+            }else ctx.r3.u64=0;
+        }
+        d3d_fast[role].fetch_add(1,std::memory_order_relaxed);return true;
+    }catch(const Fault&){return false;}
 }

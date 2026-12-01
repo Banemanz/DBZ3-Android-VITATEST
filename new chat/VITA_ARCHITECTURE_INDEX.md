@@ -247,3 +247,20 @@ Normal-binding remaining rejects: 15 coverage/state/query, 12 log2
 exceptional/unproven range. Extend by family with numerical tests, not
 by suppressing rejections. Do not mistake the 74-count re-audit for the
 previously reported 72-input subset.
+
+## M50 higher-level D3D boundary + audio
+
+The Android fork's `docs/renut/HOOKMAP_BUDOKAI.md` and
+`tools/renut/budokai_hook_map.py` are the SDK role index. Read
+[M50_D3D_AUDIO_AND_RETIREMENT.md](M50_D3D_AUDIO_AND_RETIREMENT.md) before
+changing guest fence or resource lifetime logic. Owner-only scheduled
+entry hook overlay: `tools/vita/instrument_d3d.py`,
+`tools/vita/compile-d3d-hooks.sh`; source-only roles and runtime hook
+logic in `vita/src/local_aot.cpp`. `vita/include/vita_recomp/d3d_fence.hpp`
+is unsigned fence arithmetic. `audio_transport.cpp` is native PCM
+conversion/mix; `xma_device.cpp` and `xma_bitcopy.hpp` retain checked
+packet/ring state and use byte-granular extraction. Pinned ReXGlue
+`src/graphics/command_processor.cpp` context-zero and
+INVALIDATE_STATE are non-completion commands; actual observable fences
+remain strict. Advance the D3D boundary only after checking role counts
+and native resource ownership (GPU-to-GPU resolves before CPU visibility).

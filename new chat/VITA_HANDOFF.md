@@ -2291,3 +2291,10 @@ See [M48_READBACK_AND_EDRAM_PLANES.md](M48_READBACK_AND_EDRAM_PLANES.md) for tra
 ## M49 resident targets and compressed EDRAM
 
 See [M49_RESIDENT_TARGETS_AND_COMPRESSED_EDRAM.md](M49_RESIDENT_TARGETS_AND_COMPRESSED_EDRAM.md) for M48 device telemetry, retained GXM target lifetime, compressed EDRAM/mask semantics, zero-color depth elision, immutable seed textures, real-size slot certification and next log gates. Exact and Preview4 packages remain private.
+
+## M50 D3D/audio cluster
+
+See [M50_D3D_AUDIO_AND_RETIREMENT.md](M50_D3D_AUDIO_AND_RETIREMENT.md) for
+M49 stage timings, prioritized work, verified D3D interception, safe fence
+shortcuts, batched PCM/XMA assembly, state-only GPU barriers, exact
+fallbacks, incremental rebuild commands and next owner log checks.

@@ -174,12 +174,16 @@ void XenosDrawBridge::begin(uint32_t clear,uint32_t w,uint32_t h,bool seed){
 // images; probation may borrow all unused protected capacity. All returned
 // identities are still validated byte-for-byte; admission is not validity.
 void XenosDrawBridge::touch_texture(size_t index){
-    auto hit=std::move(textures_[index]);
-    const bool was_hot=hit.hot;
+    const bool was_hot=textures_[index].hot;
     if(was_hot)++protected_hits_;
-    hit.hot=true;
-    textures_.erase(textures_.begin()+index);
-    textures_.push_back(std::move(hit));
+    textures_[index].hot=true;
+    // Consecutive references to the current immutable texture need not
+    // move an owning cache record out of and back into the vector.
+    if(index+1!=textures_.size()){
+        auto hit=std::move(textures_[index]);
+        textures_.erase(textures_.begin()+index);
+        textures_.push_back(std::move(hit));
+    }
     if(was_hot)return;
     const size_t budget=render_storage_stats().capacity>=24*1024*1024?20*1024*1024:12*1024*1024;
     size_t hot_bytes=0,hot_entries=0;
@@ -225,12 +229,17 @@ std::shared_ptr<const Texture> XenosDrawBridge::cached_texture(const GpuRing& r,
         }
     }
     auto bytes=r.physical_read(desc.physical,extent);
-    for(auto it=textures_.begin();it!=textures_.end();++it){
-        if(same_texture(it->desc,desc)&&(it->canonical?linear_rgba_matches(desc,bytes,extent,*it->texture):
-           it->bytes.size()==extent&&texture_bytes_equal(desc,bytes,it->bytes.data(),extent))){
-            if(it->resolved)++resolve_hits_;
-            if(it->canonical)++canonical_hits_;
-            touch_texture(size_t(it-textures_.begin()));
+    // Records are oldest -> newest. Search newest first to avoid a full
+    // semantic image comparison against stale versions of a frequently
+    // rewritten descriptor. Do not use the admission stamp as equality:
+    // it is sampled and guest padding may differ without changing pixels.
+    for(size_t i=textures_.size();i!=0;--i){
+        const auto& entry=textures_[i-1];
+        if(same_texture(entry.desc,desc)&&(entry.canonical?linear_rgba_matches(desc,bytes,extent,*entry.texture):
+           entry.bytes.size()==extent&&texture_bytes_equal(desc,bytes,entry.bytes.data(),extent))){
+            if(entry.resolved)++resolve_hits_;
+            if(entry.canonical)++canonical_hits_;
+            touch_texture(i-1);
             return textures_.back().texture;
         }
     }

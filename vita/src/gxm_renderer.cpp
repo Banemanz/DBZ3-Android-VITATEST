@@ -193,6 +193,9 @@ class Renderer {
     bool depth_seed_certified=false;
     size_t notification_retired=0,notification_fallbacks=0,notification_issued=0,notification_scoped=0,scanout_scoped=0;
     bool graph_queue_enabled=false,graph_flight=false;
+    // Independent fixed->graph admission is NOT a texture-feedback certificate.
+    uint8_t fixed_graph_queue_mask=0;
+    size_t fixed_graph_queued=0;
     // Consumer profiles (point/linear, independent/dependent), separately
     // certified for fixed and graph producers and direct/swizzle edges.
     std::array<uint8_t,8> feedback_masks{};
@@ -439,9 +442,12 @@ class Renderer {
         auto pitch=texture_pitch(image.width);
         if(texture_storage(image)>b.bytes)throw std::runtime_error("GPU texture allocation too small");
         auto dst=static_cast<uint32_t*>(b.data);
-        for(uint32_t y=0;y<image.height;++y){
+        const auto* src=image.pixels().data();
+        if(pitch==image.width){
+            std::memcpy(dst,src,size_t(image.width)*image.height*sizeof(uint32_t));
+        }else for(uint32_t y=0;y<image.height;++y){
             auto row=dst+size_t(y)*pitch;
-            std::memcpy(row,image.pixels().data()+size_t(y)*image.width,image.width*4);
+            std::memcpy(row,src+size_t(y)*image.width,image.width*sizeof(uint32_t));
             std::fill(row+image.width,row+pitch,0);
         }
         check(sceGxmTextureInitLinear(&t,b.data,SCE_GXM_TEXTURE_FORMAT_A8B8G8R8,image.width,image.height,0),"texture init");
@@ -733,6 +739,7 @@ public:
         auto& f=flights[flight_count++];
         f.rt=rt;f.graph=graph;f.color=output?sceGxmColorSurfaceGetData(output):nullptr;
         f.textures.swap(scene_texture_leases);f.native.swap(scene_native_leases);f.compact.swap(scene_compact_leases);
+        if(graph&&flight_count>1&&!graph_flight)++fixed_graph_queued;
         pending_scene=true;graph_flight=graph;flight_peak=std::max(flight_peak,flight_count);
         graph_queued+=graph&&flight_count>1;
     }
@@ -1970,7 +1977,10 @@ public:
         if(validate&&oracle.size()<16){if(!had_target&&find(spec))discard(spec);return false;}
         const unsigned profile=(packet.dependent_reads?2u:0u)+(linear?1u:0u);
         const bool mixed=linear&&std::any_of(packet.reads.begin(),packet.reads.end(),[](const auto& r){return r.filter==Filter::point;});
-        if(pending_scene&&(!graph_queue_enabled||(!graph_flight&&(mixed||!feedback_masks[profile+4]))||validate||flight_count==flight_limit))
+        // A fixed producer need not be sampled at all. Separate admission
+        // from the actual alias hazard checks in prepare_textures().
+        const bool independent_fixed=(fixed_graph_queue_mask&(1u<<profile))!=0;
+        if(pending_scene&&(!graph_queue_enabled||(!graph_flight&&(mixed||(!feedback_masks[profile+4]&&!independent_fixed)))||validate||flight_count==flight_limit))
             finish_pending();
         if(!graph_indices){graph_indices=&block(6*sizeof(uint16_t));
             constexpr uint16_t order[]={0,1,2,3,4,5};std::memcpy(graph_indices->data,order,sizeof(order));}
@@ -2193,6 +2203,58 @@ public:
         if(find(b))discard(b);
         graph_queue_enabled=gate?ok:previous;
     }
+    // Validate independent mixed producer types separately from the
+    // feedback tests. Serial output is the oracle; require distinct full
+    // images and actual simultaneous leases for both input generations.
+    void probe_independent_fixed_graph(const TargetSpec& a,const NativeGraphPacket& packet,
+                                       const Frame& source,const Draw& draw){
+        if(!graph_queue_enabled||!readback_certified||explicit_readback||packet.reads.empty())return;
+        const bool linear=packet.reads.front().filter==Filter::linear;
+        if(std::any_of(packet.reads.begin(),packet.reads.end(),[&](const auto& r){
+            return (r.filter==Filter::linear)!=linear;
+        }))return;
+        const unsigned profile=(packet.dependent_reads?2u:0u)+(linear?1u:0u);
+        const uint8_t bit=uint8_t(1u<<profile);
+        const auto n=target_tiles(a);TargetSpec b{n*2,n*3,a.pitch,a.width,a.height,0};
+        fixed_graph_queue_mask&=uint8_t(~bit);
+        bool pass=false;
+        try{
+            std::array<Texture,2> fixed_expected,graph_expected;
+            bool queued=true;
+            for(unsigned mode=0;mode<2;++mode){
+                if(mode)fixed_graph_queue_mask|=bit;
+                for(unsigned v=0;v<2;++v){
+                    finish_pending();clear_passes();
+                    auto image=std::make_shared<Texture>(Texture{a.width,a.height,RenderPixels(size_t(a.width)*a.height)});
+                    for(unsigned y=0;y<a.height;++y)for(unsigned x=0;x<a.width;++x)
+                        image->rgba[size_t(y)*a.width+x]=
+                            (((x*13+y*7+v*81)&255u)<<24)|(((x*3+y*19+v*57)&255u)<<16)|
+                            (((x*11+y*5+v*39)&255u)<<8)|((x*7+y*3+v*103)&255u);
+                    auto consumer=packet;
+                    if(v)for(auto& r:consumer.reads){
+                        auto changed=r.texture->cpu_copy();
+                        for(auto& px:changed.rgba)px^=0x005aa53cu;
+                        r.texture=std::make_shared<const Texture>(std::move(changed));
+                    }
+                    submit(a,texture_frame(image),false,{},true);
+                    if(!mode)finish_pending();
+                    const auto before=fixed_graph_queued;
+                    if(!submit_graph(b,consumer,false,source,draw,nullptr,true))
+                        throw std::runtime_error("independent fixed graph consumer");
+                    if(mode)queued&=flight_count>=2&&fixed_graph_queued>before;
+                    finish_pending();
+                    auto fixed_image=snapshot(a),graph_image=snapshot(b);
+                    if(!mode){fixed_expected[v]=std::move(fixed_image);graph_expected[v]=std::move(graph_image);}
+                    else queued&=fixed_image.rgba==fixed_expected[v].rgba&&graph_image.rgba==graph_expected[v].rgba;
+                }
+            }
+            pass=queued&&fixed_expected[0].rgba!=fixed_expected[1].rgba&&graph_expected[0].rgba!=graph_expected[1].rgba;
+        }catch(...){if(in_scene)throw;pass=false;}
+        finish_pending();clear_passes();
+        if(find(b))discard(b);
+        if(!pass)fixed_graph_queue_mask&=uint8_t(~bit);
+        if(probe_log)std::fprintf(probe_log,"GPU INDEPENDENT FIXED GRAPH PROBE profile=%u pass=%u\n",profile,unsigned(pass));
+    }
     // A GPU-authored generation is a scene-feedback edge, not a CPU
     // texture upload. Certify the precise producer/consumer profile against
     // serial GPU output for two different source generations. On any
@@ -2414,7 +2476,10 @@ public:
                 if(!passed)why="patch/parity";
                 else{
                     if(queue_probe||bench)benchmark_graph_packet(spec,*packet,frame,d,bench,queue_probe);
-                    if(!stress&&!bench)probe_feedback_queue(spec,*packet,frame,d);
+                    if(!stress&&!bench){
+                        probe_independent_fixed_graph(spec,*packet,frame,d);
+                        probe_feedback_queue(spec,*packet,frame,d);
+                    }
                 }
             }else if(packet)why="unexpected shader tier/iterator count";
         }catch(const std::exception& e){if(in_scene)throw;why=e.what();}
@@ -2569,6 +2634,7 @@ public:
         std::fprintf(log,"GPU NATIVE VIEWS mask=%x bindings=%u avoided_bytes=%llu\n",view_mask,unsigned(native_view_bindings),(unsigned long long)native_view_bytes);
         std::fprintf(log,"GPU GRAPH QUEUE enabled=%u peak=%u queued=%u hazard_waits=%u replay_waits_avoided=%u\n",
             unsigned(graph_queue_enabled),flight_peak,unsigned(graph_queued),unsigned(graph_hazard_waits),unsigned(graph_saved_replay_waits));
+        std::fprintf(log,"GPU INDEPENDENT FIXED GRAPH mask=%x queued=%u\n",unsigned(fixed_graph_queue_mask),unsigned(fixed_graph_queued));
         std::fprintf(log,"GPU FEEDBACK QUEUE graph=%x,%x,%x,%x fixed=%x,%x,%x,%x edges=%u\n",
             feedback_masks[0],feedback_masks[1],feedback_masks[2],feedback_masks[3],
             feedback_masks[4],feedback_masks[5],feedback_masks[6],feedback_masks[7],unsigned(feedback_edges));

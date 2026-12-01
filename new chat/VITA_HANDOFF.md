@@ -2267,3 +2267,17 @@ machine differential cases including vertex and TEMP bounds, 11 Python
 codegen, 124584 ARM math, native memblock fixture all pass. Rebuilt
 45 owner-private AOT objects and linked with 17 fail-closed unimplemented
 imports. Device GXM execution remains to be verified by owner.
+
+M44 packaging initially exposed a real segment-gap failure in VitaSDK:
+RX LOAD ended at 0x81a7ff14 and RW LOAD started at 0x81a80000,
+only 236 bytes apart, while vita-elf-create needed 2264 bytes for SCE
+metadata. Pinned linker script supports __sce_headroom; build-probe now
+sets --defsym=__sce_headroom=0x10000. The same 97 linked objects relinked
+with RW at 0x81a90000, successful vita-elf-create/FSELF and VPK integrity.
+Private VPK: 5637725 bytes, SHA256
+6bb2adde4e9e9bf13c4d3cd8dd48343c1b000df763c8b34048df441a3a5748f4.
+ARM EABI hard-float, TITLE_ID VRTP00001, ATTRIBUTE2=12, archive CRC passed.
+An owner-private checksummed object cache now exists separately; when
+the pinned executable, CLI/SDK, TOMLs, AOT transformation/compile and
+ABI fingerprints match, reuse the 45 object files in a fresh local build
+rather than regenerating. Never add this cache to git.

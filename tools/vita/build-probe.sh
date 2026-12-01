@@ -94,8 +94,11 @@ for src in "${SOURCES[@]}"; do
     if (( ${#PIDS[@]} >= JOBS )); then drain; fi
 done
 drain
+# The pinned VitaSDK linker reserves additional space before the RW segment
+# via __sce_headroom. Keep a full 64 KiB gap for vita-elf-create SCE data
+# so a runtime growth crossing a segment alignment never breaks packaging.
 "$BIN/arm-vita-eabi-g++" "${CXX_FLAGS[@]}" "${OBJECTS[@]}" \
-  -Wl,-Map,"$OUT/armv7-probe.map" -o "$OUT/armv7-probe.elf" \
+  -Wl,--defsym=__sce_headroom=0x10000 -Wl,-Map,"$OUT/armv7-probe.map" -o "$OUT/armv7-probe.elf" \
   -lSceAudio_stub -lSceDisplay_stub -lSceCtrl_stub -lSceSysmem_stub -lSceIofilemgr_stub -lSceProcessmgr_stub -lSceKernelThreadMgr_stub "${EXTRA_LIBS[@]}"
 "$BIN/arm-vita-eabi-readelf" -h "$OUT/armv7-probe.elf" | tee "$OUT/armv7-probe-elf.txt"
 grep -q 'ELF32' "$OUT/armv7-probe-elf.txt"

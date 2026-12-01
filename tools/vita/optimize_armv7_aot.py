@@ -34,6 +34,72 @@ PAIR = re.compile(
 OP = {("eq", ""): "==", ("eq", "!"): "!=", ("lt", ""): "<",
       ("lt", "!"): ">=", ("gt", ""): ">", ("gt", "!"): "<="}
 
+# Only the pinned emitter's exact ordinary RAM operations. Exclude MMIO,
+# arbitrary expressions, signed address overflow, calls, labels and
+# checkpoints. Comments may span between operations, but any non-code
+# token in the actual statement disqualifies it.
+WINDOW_LOAD = re.compile(
+    r"[ \t]*(?P<dst>ctx\.r(?:[0-9]|[12][0-9]|3[01])\.[us](?:32|64))\s*=\s*"
+    r"REX_LOAD_U(?P<bits>8|16|32|64)\(ctx\.(?P<base>r(?:[0-9]|[12][0-9]|3[01]))\.u32 \+ (?P<offset>-?\d+)\);[ \t]*")
+WINDOW_STORE = re.compile(
+    r"[ \t]*REX_STORE_U(?P<bits>8|16|32|64)\(ctx\.(?P<base>r(?:[0-9]|[12][0-9]|3[01]))\.u32 \+ "
+    r"(?P<offset>-?\d+), (?P<value>ctx\.r(?:[0-9]|[12][0-9]|3[01])\.[us](?:8|16|32|64))\);[ \t]*")
+
+def window_rewrites(body, original):
+    """Fuse >=3 consecutive RAM operations; return local nonoverlapping edits."""
+    run, edits = [], []
+    stats = collections.Counter()
+    def flush():
+        if len(run) >= 3:
+            lo = min(int(m["offset"]) for _, _, m, _ in run)
+            hi = max(int(m["offset"])+int(m["bits"])//8 for _, _, m, _ in run)
+            if hi-lo <= 4096:
+                a = run[0][0]
+                b = run[-1][1]
+                access = "write" if any(store for _, _, _, store in run) else "read"
+                changed = []
+                pos = a
+                for start, end, m, store in run:
+                    delta = int(m["offset"])-lo
+                    ty = "uint"+m["bits"]+"_t"
+                    changed.append(original[pos:start])
+                    if store:
+                        changed.append(f"\tVITA_REX_MEM.window_store<{ty}>(vita_span, {delta}u, {ty}({m['value']}));")
+                    else:
+                        changed.append(f"\t{m['dst']} = VITA_REX_MEM.window_load<{ty}>(vita_span, {delta}u);")
+                    pos = end
+                prologue = (f"\t{{ const auto vita_span = VITA_REX_MEM.aot_window(ctx.{run[0][2]['base']}.u32 + "
+                            f"uint32_t({lo}), {hi-lo}u, ::vita_recomp::Access::{access});\n")
+                edits.append((a,b,prologue+"".join(changed)+"\n\t}"))
+                stats["ram_windows"] += 1
+                stats["ram_window_operations"] += len(run)
+                stats["ram_window_page_walks_avoided"] += len(run)-1
+        run.clear()
+    pos = 0
+    boundary = True
+    for line in body.splitlines(keepends=True):
+        end = pos+len(line.rstrip("\r\n"))
+        m = WINDOW_LOAD.fullmatch(body[pos:end])
+        store = False
+        if not m:
+            m = WINDOW_STORE.fullmatch(body[pos:end])
+            store = bool(m)
+        if m and boundary and original[pos:end] == body[pos:end] and -32768 <= int(m["offset"]) <= 32767:
+            if run and (m["base"] != run[-1][2]["base"] or len(run)>=64):
+                flush()
+            run.append((pos,end,m,store))
+            # Writing the address register terminates the window AFTER the
+            # load. All preceding addresses still refer to the old base.
+            if not store and m["dst"].startswith("ctx."+m["base"]+"."):
+                flush()
+        elif line.strip() or (original[pos:end].strip() and not original[pos:end].lstrip().startswith("//")):
+            flush()
+        if line.strip():
+            boundary = line.rstrip().endswith((";", "{", "}", ":"))
+        pos += len(line)
+    flush()
+    return edits, stats
+
 def rewrite(text):
     masked = mask_non_code(text)
     stats = collections.Counter()
@@ -44,6 +110,9 @@ def rewrite(text):
         stop = funcs[n+1].start() if n+1 < len(funcs) else len(masked)
         body = masked[start:stop]
         stats["functions"] += 1
+        windows, window_stats = window_rewrites(body, text[start:stop])
+        edits.extend((start+a,start+b,r) for a,b,r in windows)
+        stats.update(window_stats)
         for r in ROTATE.finditer(body):
             # Insist on the normal emitted assignment expression ending
             # immediately after the mask. Do not parse arbitrary C++ precedence.

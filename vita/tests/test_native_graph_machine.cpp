@@ -346,6 +346,61 @@ int main(int argc,char** argv){
             auto& r=*const_cast<UniformRead*>(static_cast<const UniformRead*>(c));return r.samples->at(r.index++);};
         std::vector<float> scratch;ShaderVaryings vary{};auto expected=uniform.evaluate(ub,vary,scratch);auto got=Machine{}.run(*folded,gpu);
         for(unsigned k=0;k<4;++k)require(std::abs(expected[k]-got[k])<=2e-6f,"uniform folded ALU mismatch");
+        // 40 simultaneous scalar values force the legacy allocator past
+        // its 36 usable TEMP pairs. Packed lane allocation must still
+        // preserve each live value, including overwriting only one lane.
+        FragmentPlan pressure;pressure.color_mask=pressure.possible_color_mask=15;
+        auto pn=[&](O op,uint16_t a=0,uint16_t b=0,uint16_t c=0,float val=0){
+            pressure.nodes.push_back({op,a,b,c,val});return uint16_t(pressure.nodes.size()-1);
+        };
+        auto pu=pn(O::input,0),pv=pn(O::input,1);
+        pressure.fetches.push_back({0,3,3,false,0,0});
+        auto ps=pn(O::sample,pu,pv,0);
+        std::array<uint16_t,4> channels{};
+        for(unsigned k=0;k<4;++k)channels[k]=pn(O::sample_lane,ps,k);
+        std::array<uint16_t,40> scalars{};
+        for(unsigned i=0;i<scalars.size();++i)
+            scalars[i]=pn(O::mul,channels[i%4],pn(O::literal,0,0,0,float(i+1)/820.f));
+        for(unsigned k=0;k<4;++k){
+            auto sum=scalars[k];for(unsigned i=k+4;i<scalars.size();i+=4)sum=pn(O::add,sum,scalars[i]);
+            pressure.color[k]=sum;
+        }
+        auto compact=compile_native_graph_plan(frame,d,pressure,640,480,&reason,true,true);
+        auto legacy=compile_native_graph_plan(frame,d,pressure,640,480,&reason,true,false);
+        require(compact&&!legacy&&compact->temp_pairs<=26,"packed live-pressure coverage");
+        check_vertex(*compact);
+        for(unsigned i=0;i<1024;++i){
+            Samples reads{};for(auto& value:reads[0])value=dist(random);
+            ShaderBindings pb{};pb.context=&reads;pb.texture_fetch=[](const void* c,unsigned,float,float,int,int,bool,float,float){return (*static_cast<const Samples*>(c))[0];};
+            auto want=pressure.evaluate(pb,{},scratch),actual=Machine{}.run(*compact,reads);
+            for(unsigned k=0;k<4;++k)require(std::abs(want[k]-actual[k])<=2e-6f,"packed high pressure parity");
+        }
+        // The same known-good prior program must also emit unchanged
+        // pair-only code on a device that rejects the new allocation.
+        auto older=compile_native_graph_plan(frame,d,graph,640,480,&reason,true,false);
+        require(older&&!older->packed_temps&&packet->temp_pairs<=older->temp_pairs,"legacy fallback and allocation size");
+        auto extra=pressure;
+        auto ex=[&](O op,uint16_t a=0,uint16_t b=0,uint16_t c=0,float val=0){
+            extra.nodes.push_back({op,a,b,c,val});return uint16_t(extra.nodes.size()-1);
+        };
+        auto two=ex(O::literal,0,0,0,2.f),quarter=ex(O::literal,0,0,0,.25f);
+        extra.color[0]=ex(O::mul,ex(O::trunc,ex(O::mul,channels[0],two)),quarter);
+        extra.color[1]=ex(O::mul,ex(O::neg,ex(O::trunc,ex(O::neg,ex(O::mul,channels[1],two)))),quarter);
+        extra.color[2]=ex(O::mul_prev_guard,channels[2],channels[3],two);
+        auto special_packet=compile_native_graph_plan(frame,d,extra,640,480,&reason);
+        require(bool(special_packet),"range-proven trunc and guarded multiply");
+        for(unsigned i=0;i<1024;++i){
+            Samples reads{};for(auto& value:reads[0])value=dist(random);
+            if(i<4)reads[0]={float(i&1),float(i>>1),.25f,.75f};
+            ShaderBindings pb{};pb.context=&reads;pb.texture_fetch=[](const void* c,unsigned,float,float,int,int,bool,float,float){return (*static_cast<const Samples*>(c))[0];};
+            auto want=extra.evaluate(pb,{},scratch),actual=Machine{}.run(*special_packet,reads);
+            for(unsigned k=0;k<4;++k)require(std::abs(want[k]-actual[k])<=2e-6f,"range-proven special ALU parity");
+        }
+        auto exceptional=extra;
+        exceptional.nodes[extra.color[2]].c=channels[0]; // may be zero
+        require(!compile_native_graph_plan(frame,d,exceptional,640,480),"guard exceptional sentinel must reject");
+        std::cout<<"M62 SHADER PACKING: 2048 new machine differentials; 40 live scalars fit "<<compact->temp_pairs
+                 <<" pairs; legacy pressure rejected; sample shader pairs "<<older->temp_pairs<<" -> "<<packet->temp_pairs<<"\n";
         auto unsupported=graph;unsupported.nodes[unsupported.color[0]].op=O::sin;
         require(!compile_native_graph_plan(frame,d,unsupported,640,480),"unsupported opcode should fail closed");
         std::cout<<"NATIVE GRAPH MACHINE: 512 independent and 512 dependent nine-query differential cases passed; GXP vertex/fragment descriptors, TEMP bounds and sampler relocations verified; uniform folded; unsupported rejected\n";

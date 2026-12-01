@@ -29,20 +29,20 @@ struct NativeGraphPacket {
     Viewport viewport{};
     uint32_t width=0,height=0;
     unsigned temp_pairs=0,uniform_reads=0,varying_pairs=0,dependent_reads=0;
-    bool perspective=false;
+    bool perspective=false,packed_temps=true;
 };
 // Build portable GXP, never executable CPU memory. Rejection is transactional.
 std::optional<NativeGraphPacket> compile_native_graph(const Frame&,const Draw&,
-    uint32_t width,uint32_t height,std::string* reason=nullptr,bool fold_views=true);
+    uint32_t width,uint32_t height,std::string* reason=nullptr,bool fold_views=true,bool packed_temps=true);
 std::optional<NativeGraphPacket> compile_native_graph_plan(const Frame&,const Draw&,
-    const FragmentPlan&,uint32_t width,uint32_t height,std::string* reason=nullptr,bool fold_views=true);
+    const FragmentPlan&,uint32_t width,uint32_t height,std::string* reason=nullptr,bool fold_views=true,bool packed_temps=true);
 // Material records retain no texture generations. Exact structural inputs
 // (including float bit patterns) select a compiled template; each dispatch
 // rebinds the current immutable resources. Uniform texture reads are excluded.
 class NativeGraphCache {
 public:
     struct Stats {uint64_t hits=0,misses=0,stores=0,evictions=0,bypasses=0;};
-    std::optional<NativeGraphPacket> compile(const Frame&,const Draw&,uint32_t,uint32_t,std::string* reason=nullptr,bool fold_views=true);
+    std::optional<NativeGraphPacket> compile(const Frame&,const Draw&,uint32_t,uint32_t,std::string* reason=nullptr,bool fold_views=true,bool packed_temps=true);
     const Stats& stats()const noexcept{return stats_;}
 private:
     struct Entry {

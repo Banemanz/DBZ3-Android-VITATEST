@@ -1,6 +1,8 @@
-# Vita native architecture: source-of-truth index (M61)
+# Vita native architecture: source-of-truth index (M62)
 
 Read this before rediscovering the stack.
+
+**M62:** [M62_AOT_WINDOWS_GXM_COMPLETION_AND_SHADER_PACKING.md](M62_AOT_WINDOWS_GXM_COMPLETION_AND_SHADER_PACKING.md) — 45-unit checked RAM-window AOT pass, device-gated fragment completion, native shader register packing and referenced-uniform keys. Extended trace identifies nonuniform depth fallback cascade.
 
 **M61:** [M61_NATIVE_TEXTURE_STREAMING_AND_SYNTHETIC_REGRESSION.md](M61_NATIVE_TEXTURE_STREAMING_AND_SYNTHETIC_REGRESSION.md) — exact single-copy RGBA caching, NEON row ingest and comparison, corrected compact-format gates, native fetch preparation, 24-texture synthetic pressure and GXM benchmark.
 

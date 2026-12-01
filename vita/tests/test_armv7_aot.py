@@ -64,6 +64,78 @@ class StaticAotTests(unittest.TestCase):
             original = HEAD + fragment + "}\n"
             self.assertEqual(opt.rewrite(original)[0], original)
 
+    def test_ram_windows_barriers_and_base_write(self):
+        load = "    ctx.r4.u64 = REX_LOAD_U32(ctx.r1.u32 + -8);\n"
+        store = "    REX_STORE_U16(ctx.r1.u32 + 3, ctx.r4.u32);\n"
+        last = "    ctx.r1.u64 = REX_LOAD_U64(ctx.r1.u32 + 16);\n"
+        result, stats = opt.rewrite(HEAD + load + store + last + load + "}\n")
+        self.assertEqual(stats["ram_windows"], 1)
+        self.assertEqual(stats["ram_window_operations"], 3)
+        self.assertIn("uint32_t(-8), 32u, ::vita_recomp::Access::write", result)
+        self.assertIn("window_load<uint64_t>(vita_span, 24u)", result)
+        self.assertEqual(result.count("REX_LOAD_U32"),1)
+        for barrier in ("loc_82000010:\n", "    VITA_REX_EXEC(base).checkpoint(0u);\n",
+                        "    call(ctx,base);\n", "    ctx.r1.u64 = 0;\n",
+                        "    REX_MM_STORE_U32(ctx.r1.u32 + 4, ctx.r4.u32);\n"):
+            original=HEAD+load+barrier+store+last+"}\n"
+            self.assertEqual(opt.rewrite(original)[0],original)
+        original=HEAD+"    if (ctx.r3.u32)\n"+load+store+last+"}\n"
+        self.assertEqual(opt.rewrite(original)[0],original)
+
+    @unittest.skipUnless(shutil.which("g++"), "native compiler required")
+    def test_compiled_ram_window(self):
+        source="""DEFINE_REX_FUNC(fixture) {
+    ctx.r4.u64 = REX_LOAD_U32(ctx.r1.u32 + -8);
+    REX_STORE_U16(ctx.r1.u32 + 3, ctx.r4.u32);
+    ctx.r5.u64 = REX_LOAD_U64(ctx.r1.u32 + 16);
+    ctx.r1.u64 = REX_LOAD_U32(ctx.r1.u32 + 4);
+}
+"""
+        transformed, stats=opt.rewrite(source)
+        self.assertEqual(stats["ram_window_operations"],4)
+        root=pathlib.Path(__file__).resolve().parents[2]
+        prelude=r"""
+#include "vita_recomp/guest_memory.hpp"
+#include <random>
+#include <cstdio>
+using namespace vita_recomp;
+union Reg { uint64_t u64; uint32_t u32; };
+struct Context { Reg r1,r4,r5; };
+#define DEFINE_REX_FUNC(name) void name(Context& ctx, GuestMemory* base)
+#define VITA_REX_MEM (*base)
+#define REX_LOAD_U32(a) base->load<uint32_t>(uint32_t(a))
+#define REX_LOAD_U64(a) base->load<uint64_t>(uint32_t(a))
+#define REX_STORE_U16(a,v) base->store<uint16_t>(uint32_t(a),uint16_t(v))
+"""
+        main=r"""
+int main(){
+    GuestMemory a(65536),b(65536);
+    if(!a.commit(0x10000,8192)||!b.commit(0x10000,8192))return 1;
+    std::mt19937 rng(62);
+    uint8_t bytes[8192];for(auto& x:bytes)x=uint8_t(rng());
+    a.write(0x10000,bytes,sizeof(bytes));b.write(0x10000,bytes,sizeof(bytes));
+    for(unsigned i=0;i<32768;++i){
+        Context x{{0x10000u+rng()%8192},{rng()},{rng()}},y=x;
+        auto call=[](auto fn,Context& c,GuestMemory& m){
+            try {fn(c,&m);return uint64_t(0);}
+            catch(const Fault& e){return (uint64_t(e.address())<<16)|(uint64_t(e.size())<<8)|unsigned(e.code());}
+        };
+        auto fa=call(original::fixture,x,a),fb=call(optimized::fixture,y,b);
+        if(fa!=fb||std::memcmp(&x,&y,sizeof(x)))return 2;
+        if(i==16384&&(!a.protect(0x11000,4096,false)||!b.protect(0x11000,4096,false)))return 3;
+    }
+    uint8_t x[8192],y[8192];a.read(0x10000,x,sizeof(x));b.read(0x10000,y,sizeof(y));
+    if(std::memcmp(x,y,sizeof(x)))return 4;
+    std::puts("32768 compiled checked RAM-window differentials");return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            p=pathlib.Path(temp)
+            (p/"window.cpp").write_text(prelude+"namespace original{\n"+source+"}\nnamespace optimized{\n"+transformed+"}\n"+main)
+            subprocess.run(["g++","-std=c++20","-O2","-I",str(root/"vita/include"),
+                            str(p/"window.cpp"),str(root/"vita/src/guest_memory.cpp"),"-o",str(p/"test")],check=True)
+            subprocess.run([str(p/"test")],check=True)
+
     def test_all_units_overlay_and_new_output(self):
         with tempfile.TemporaryDirectory() as temp:
             root=pathlib.Path(temp)

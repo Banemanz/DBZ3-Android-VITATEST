@@ -8,7 +8,7 @@
 using namespace vita_recomp;
 using namespace vita_recomp::render;
 int main(){
-    std::string line;unsigned total=0,compiled=0,dependent=0,nine=0,nine_emitted=0,nine_dep=0;std::map<std::string,unsigned> rejects;std::map<size_t,unsigned> reads;
+    std::string line;unsigned total=0,compiled=0,dependent=0,nine=0,nine_emitted=0,nine_dep=0;std::map<std::string,unsigned> rejects;std::map<size_t,unsigned> reads;uint64_t temp_pairs=0,ps_bytes=0;unsigned temp_peak=0;
     auto texture=std::make_shared<const Texture>(Texture{4,4,{0xff123456,0x00112233,0xffaabbcc,0xffbbffaa,
         0xff888888,0xffaaccdd,0xff770011,0xff004466,0xffeeddcc,0xffaaeecc,0xff110033,0xff773355,0xff887755,0xff221199,0xff1100ff,0xff0011aa}});
     while(std::getline(std::cin,line)){
@@ -34,12 +34,13 @@ int main(){
         const bool nine_fetch=plan&&plan->fetches.size()==9;
         nine+=nine_fetch;
         auto packet=compile_native_graph(frame,d,640,480,&error);
-        if(packet){++compiled;++reads[packet->reads.size()];dependent+=packet->dependent_reads!=0;
+        if(packet){temp_pairs+=packet->temp_pairs;ps_bytes+=packet->ps.size();temp_peak=std::max(temp_peak,packet->temp_pairs);++compiled;++reads[packet->reads.size()];dependent+=packet->dependent_reads!=0;
             if(nine_fetch){++nine_emitted;nine_dep+=packet->dependent_reads!=0;}}
         else ++rejects[error];
     }
     if(!total)return 2;
     std::cout<<"Synthetic fullscreen native GXP emission "<<compiled<<"/"<<total<<" PS, dependent="<<dependent<<"\n";
+    std::cout<<"Aggregate TEMP pairs "<<temp_pairs<<" peak "<<temp_peak<<" fragment image bytes "<<ps_bytes<<"\n";
     std::cout<<"Nine-fetch plans "<<nine_emitted<<"/"<<nine<<", dependent="<<nine_dep<<"\n";
     for(auto& [n,count]:reads)std::cout<<"Queries "<<n<<": "<<count<<"\n";
     for(auto& [reason,count]:rejects)std::cout<<"Rejected "<<count<<": "<<reason<<"\n";

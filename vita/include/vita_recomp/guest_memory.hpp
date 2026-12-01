@@ -117,6 +117,25 @@ public:
             write(address, &raw, sizeof(T));
         }
     }
+    // Owner-local AOT straight-line RAM window. The emitter proves a fixed
+    // base, no intervening calls/checkpoints/labels and a bounded span;
+    // failed preflight is non-observing and each original access then
+    // executes in order (including deferred reads and protection faults).
+    // Never keep this token across a guest mapping change.
+    struct AotWindow { uint8_t* data; uint32_t origin; };
+    AotWindow aot_window(uint32_t origin,size_t bytes,Access access) const noexcept {
+        return {bytes && bytes<=page_size?fast_page(origin,bytes,access):nullptr,origin};
+    }
+    template<class T> T window_load(const AotWindow& w,uint32_t offset) const {
+        static_assert(std::is_unsigned_v<T> && (sizeof(T)==1 || sizeof(T)==2 || sizeof(T)==4 || sizeof(T)==8));
+        if(!w.data)return load<T>(w.origin+offset);
+        T raw;std::memcpy(&raw,w.data+offset,sizeof(T));return endian(raw);
+    }
+    template<class T> void window_store(const AotWindow& w,uint32_t offset,T value) {
+        static_assert(std::is_unsigned_v<T> && (sizeof(T)==1 || sizeof(T)==2 || sizeof(T)==4 || sizeof(T)==8));
+        if(!w.data){store<T>(w.origin+offset,value);return;}
+        T raw=endian(value);std::memcpy(w.data+offset,&raw,sizeof(T));
+    }
     template<class T> T mm_load(uint32_t address) const {
         if (!is_mmio(address)) return load<T>(address);
         if constexpr (sizeof(T) == 8) {

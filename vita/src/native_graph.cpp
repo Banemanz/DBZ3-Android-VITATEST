@@ -22,7 +22,7 @@ using VecOp=u::VectorOp;
 // staging, comparison and export; live graph values start at pair 4.
 constexpr unsigned temp_pair_limit=40;
 constexpr unsigned stage_pair=0,compare_pair=1,export_pair=2,scratch_pairs=4;
-struct Value {Reg reg{};uint8_t lane=0;int temporary=-1;};
+struct Value {Reg reg{};uint8_t lane=0;int temporary=-1;uint8_t allocation=0;};
 struct Bounds {
     float lo=0,hi=0;bool valid=false;
     bool finite()const{return valid&&std::isfinite(lo)&&std::isfinite(hi)&&lo>=-1e6f&&hi<=1e6f;}
@@ -65,8 +65,8 @@ struct Code {
         if(!move({Bank::Temp,stage_pair},0,a)||!move({Bank::Temp,compare_pair},0,b))return false;
         u::VtstF32Semantic t{};t.lhs={Bank::Temp,stage_pair};t.rhs={Bank::Temp,compare_pair};t.op=cmp;return emit(t);
     }
-    bool choose(Reg dst,Value a,Value b,Value yes,Value no,u::CompareOp cmp){
-        return compare(a,b,cmp)&&move(dst,0,no)&&move(dst,0,yes,Pred::P0);
+    bool choose(Reg dst,Value a,Value b,Value yes,Value no,u::CompareOp cmp,unsigned lane=0){
+        return compare(a,b,cmp)&&move(dst,lane,no)&&move(dst,lane,yes,Pred::P0);
     }
 };
 bool image(const g::ProgramImage& im,std::vector<uint8_t>& bytes){
@@ -122,8 +122,9 @@ struct Compiler {
     std::vector<Value> values;
     std::vector<Bounds> ranges;
     std::vector<unsigned> uses;
-    std::array<bool,temp_pair_limit> used{{true,true,true,true}};
+    std::array<uint8_t,temp_pair_limit> used{{3,3,3,3}};
     unsigned high=scratch_pairs;
+    bool packed_temps=true;
     int failed_node=-1;
     Value zero{},one{};
     Value literal(float v){
@@ -133,17 +134,23 @@ struct Compiler {
         if(it==constants.end()){if(constants.size()>=96)return {};constants.push_back(v);}
         return {{Bank::SecondaryAttribute,uint8_t(i/2)},uint8_t(i%2),-1};
     }
-    Value allocate(){
-        auto it=std::find(used.begin(),used.end(),false);if(it==used.end())return {};
-        auto i=unsigned(it-used.begin());*it=true;high=std::max(high,i+1);
-        return {{Bank::Temp,uint8_t(i)},0,int(i)};
+    Value allocate(bool whole_pair=false){
+        whole_pair|=!packed_temps;
+        // V32 ALU/VMOV can write either lane of a paired TEMP. Pack
+        // independent scalars into the same pair while maintaining a
+        // separate lane mask. VCOMP writes a dedicated pair; SMP owns
+        // two aligned pairs, so neither can clobber a packed scalar.
+        for(unsigned i=scratch_pairs;i<used.size();++i){
+            if(whole_pair?used[i]!=0:used[i]==3)continue;
+            const uint8_t lane=used[i]&1?1:0,mask=whole_pair?3:uint8_t(1u<<lane);
+            used[i]|=mask;high=std::max(high,i+1);
+            return {{Bank::Temp,uint8_t(i)},lane,int(i),mask};
+        }
+        return {};
     }
     Value allocate_sample(){
-        // SMP writes four scalar results. Align to a vec4 so both
-        // SGX and Vita3K can perform a single native vector store;
-        // avoid split stores crossing TEMP register boundaries.
         for(unsigned i=0;i+1<used.size();i+=2)if(!used[i]&&!used[i+1]){
-            used[i]=used[i+1]=true;high=std::max(high,i+2);return {{Bank::Temp,uint8_t(i)},0,int(i)};
+            used[i]=used[i+1]=3;high=std::max(high,i+2);return {{Bank::Temp,uint8_t(i)},0,int(i),3};
         }
         return {};
     }
@@ -154,8 +161,8 @@ struct Compiler {
             // Keep its parent alive until this lane's last consumer.
             release(graph.nodes[n].a);return;
         }
-        if(values[n].temporary>=0){unsigned i=unsigned(values[n].temporary);used[i]=false;
-            if(dependent&&graph.nodes[n].op==O::sample)used[i+1]=false;
+        if(values[n].temporary>=0){unsigned i=unsigned(values[n].temporary);used[i]&=uint8_t(~values[n].allocation);
+            if(dependent&&graph.nodes[n].op==O::sample)used[i+1]=0;
         }
     }
     bool mark(uint16_t n){
@@ -214,33 +221,62 @@ struct Compiler {
             else v={{Bank::PrimaryAttribute,uint8_t(2*id+lane/2)},uint8_t(lane%2),-1};
             range=bounds(0,1);return true;
         }
-        v=allocate();if(v.reg.bank==Bank::Invalid)return false;
+        const bool complex=a.op==O::rsqrt||a.op==O::rsqrt_clamp||a.op==O::rsqrt_zero||a.op==O::sqrt||
+            a.op==O::exp2||a.op==O::log2||a.op==O::log_clamp||a.op==O::reciprocal||
+            a.op==O::reciprocal_clamp||a.op==O::reciprocal_zero;
+        v=allocate(complex);if(v.reg.bank==Bank::Invalid)return false;
         auto x=values[a.a],y=operands(a.op)>1?values[a.b]:Value{},z=operands(a.op)>2?values[a.c]:Value{};
         auto A=ranges[a.a],B=operands(a.op)>1?ranges[a.b]:Bounds{},C=operands(a.op)>2?ranges[a.c]:Bounds{};bool ok=false;
         switch(a.op){
-        case O::flush:range=A;ok=code.move(v.reg,0,x);break;
+        case O::flush:range=A;ok=code.move(v.reg,v.lane,x);break;
         case O::abs:range=bounds(A.lo<=0&&A.hi>=0?0:std::min(std::abs(A.lo),std::abs(A.hi)),std::max(std::abs(A.lo),std::abs(A.hi)));
-            ok=code.alu(VecOp::Add,v.reg,x,zero,false,true);break;
-        case O::neg:range=bounds(-A.hi,-A.lo);ok=code.alu(VecOp::Add,v.reg,x,zero,true);break;
-        case O::add:range=bounds(A.lo+B.lo,A.hi+B.hi);ok=code.alu(VecOp::Add,v.reg,x,y);break;
-        case O::sub:range=bounds(A.lo-B.hi,A.hi-B.lo);ok=code.alu(VecOp::Add,v.reg,y,x,true);break;
+            ok=code.alu(VecOp::Add,v.reg,x,zero,false,true,v.lane);break;
+        case O::neg:range=bounds(-A.hi,-A.lo);ok=code.alu(VecOp::Add,v.reg,x,zero,true,false,v.lane);break;
+        case O::add:range=bounds(A.lo+B.lo,A.hi+B.hi);ok=code.alu(VecOp::Add,v.reg,x,y,false,false,v.lane);break;
+        case O::sub:range=bounds(A.lo-B.hi,A.hi-B.lo);ok=code.alu(VecOp::Add,v.reg,y,x,true,false,v.lane);break;
         case O::mul:
             range=mul_bounds(A,B);
             if(a.a==a.b&&A.finite())range=bounds(A.lo<=0&&A.hi>=0?0.f:std::min(A.lo*A.lo,A.hi*A.hi),std::max(A.lo*A.lo,A.hi*A.hi));
-            ok=code.alu(VecOp::Mul,v.reg,x,y);break;
-        case O::max:range=bounds(std::max(A.lo,B.lo),std::max(A.hi,B.hi));ok=code.alu(VecOp::Max,v.reg,x,y);break;
-        case O::min:range=bounds(std::min(A.lo,B.lo),std::min(A.hi,B.hi));ok=code.alu(VecOp::Min,v.reg,x,y);break;
-        case O::fract:range=bounds(0,1);ok=code.alu(VecOp::Frac,v.reg,x,x);break;
+            ok=code.alu(VecOp::Mul,v.reg,x,y,false,false,v.lane);break;
+        case O::mul_prev_guard:
+            // The exceptional Xenos sentinel is outside the native finite
+            // range. Lower only when b is finite and c strictly positive.
+            // Otherwise preserve the original shader's sentinel semantics.
+            if(!packed_temps||!B.finite()||!C.finite()||C.lo<=0)return false;
+            range=mul_bounds(A,B);ok=code.alu(VecOp::Mul,v.reg,x,y,false,false,v.lane);break;
+        case O::max:range=bounds(std::max(A.lo,B.lo),std::max(A.hi,B.hi));ok=code.alu(VecOp::Max,v.reg,x,y,false,false,v.lane);break;
+        case O::min:range=bounds(std::min(A.lo,B.lo),std::min(A.hi,B.hi));ok=code.alu(VecOp::Min,v.reg,x,y,false,false,v.lane);break;
+        case O::fract:range=bounds(0,1);ok=code.alu(VecOp::Frac,v.reg,x,x,false,false,v.lane);break;
         case O::floor:range=bounds(std::floor(A.lo),std::floor(A.hi));
-            ok=code.alu(VecOp::Frac,v.reg,x,x)&&code.alu(VecOp::Add,v.reg,v,x,true);break;
+            ok=code.alu(VecOp::Frac,v.reg,x,x,false,false,v.lane)&&code.alu(VecOp::Add,v.reg,v,x,true,false,v.lane);break;
+        case O::trunc:
+            if(!packed_temps)return false;
+            // For finite, nonnegative arguments trunc is floor. For
+            // nonpositive values, evaluate -floor(-x). Mixed-sign operands
+            // retain the exact fallback until a device-verified select tier.
+            if(A.lo>=0){
+                range=bounds(std::trunc(A.lo),std::trunc(A.hi));
+                ok=code.alu(VecOp::Frac,v.reg,x,x,false,false,v.lane)&&
+                    code.alu(VecOp::Add,v.reg,v,x,true,false,v.lane);
+            }else if(A.hi<=0){
+                const Reg stage{Bank::Temp,stage_pair};
+                Value positive{stage,0,-1};
+                range=bounds(std::trunc(A.lo),std::trunc(A.hi));
+                ok=code.alu(VecOp::Add,stage,x,zero,true)&&
+                    code.alu(VecOp::Frac,v.reg,positive,positive,false,false,v.lane)&&
+                    code.alu(VecOp::Add,v.reg,positive,v,true,false,v.lane);
+                // FRAC - abs(x) = -floor(abs(x)).
+                // Above operation is v - positive, not positive - v.
+            }else return false;
+            break;
         case O::sat:range=bounds(std::clamp(A.lo,0.f,1.f),std::clamp(A.hi,0.f,1.f));
-            ok=code.alu(VecOp::Max,v.reg,x,zero)&&code.alu(VecOp::Min,v.reg,v,one);break;
+            ok=code.alu(VecOp::Max,v.reg,x,zero,false,false,v.lane)&&code.alu(VecOp::Min,v.reg,v,one,false,false,v.lane);break;
         case O::eq:case O::ne:case O::gt:case O::ge:{
             auto cmp=a.op==O::eq?u::CompareOp::Equal:a.op==O::ne?u::CompareOp::NotEqual:a.op==O::gt?u::CompareOp::Greater:u::CompareOp::GreaterEqual;
-            range=bounds(0,1);ok=code.choose(v.reg,x,y,one,zero,cmp);break;}
+            range=bounds(0,1);ok=code.choose(v.reg,x,y,one,zero,cmp,v.lane);break;}
         case O::select_eq:case O::select_gt:case O::select_ge:{
             auto cmp=a.op==O::select_eq?u::CompareOp::Equal:a.op==O::select_gt?u::CompareOp::Greater:u::CompareOp::GreaterEqual;
-            range=bounds(std::min(B.lo,C.lo),std::max(B.hi,C.hi));ok=code.choose(v.reg,x,zero,y,z,cmp);break;}
+            range=bounds(std::min(B.lo,C.lo),std::max(B.hi,C.hi));ok=code.choose(v.reg,x,zero,y,z,cmp,v.lane);break;}
         case O::rsqrt:case O::rsqrt_clamp:case O::rsqrt_zero:case O::sqrt:
         case O::exp2:case O::log2:case O::log_clamp:{
             const bool square_root=a.op==O::sqrt;
@@ -419,7 +455,7 @@ std::optional<NativeGraphPacket> dependent_graph(const FragmentPlan& graph,
     if(packet.reads.empty()||read_count+packet.uniform_reads!=graph.fetches.size())return reject("dependent query mapping");
     packet.varying_pairs=(lane_count+1)/2;
     if(!packet.varying_pairs)return reject("dependent varying empty");
-    Compiler compiler{folded,samples};compiler.reads=&packet.reads;
+    Compiler compiler{folded,samples};compiler.reads=&packet.reads;compiler.packed_temps=packet.packed_temps;
     compiler.dependent=&packet;compiler.input_index=&inputs;compiler.input_bounds=&input_ranges;
     if(!compiler.fragment(unsigned(packet.reads.size()),packet)){
         if(reason){
@@ -433,7 +469,7 @@ std::optional<NativeGraphPacket> dependent_graph(const FragmentPlan& graph,
 }
 }
 std::optional<NativeGraphPacket> compile_native_graph_plan(const Frame& frame,const Draw& d,const FragmentPlan& graph,
-    uint32_t w,uint32_t h,std::string* reason,bool fold_views){
+    uint32_t w,uint32_t h,std::string* reason,bool fold_views,bool packed_temps){
     auto reject=[&](const char* s)->std::optional<NativeGraphPacket>{if(reason)*reason=s;return {};};
     if(!d.programmable||!d.programmable->pixel||d.count!=6||d.color_mask!=15||d.alpha_test||
        native_needs_depth(d)||d.cull!=Cull::none||effective_blend_word(d)!=0x00010001||
@@ -443,7 +479,7 @@ std::optional<NativeGraphPacket> compile_native_graph_plan(const Frame& frame,co
     const auto& p=*d.programmable;
     const auto sc=d.scissor.value_or(Scissor{0,0,w,h});
     if(sc.left||sc.top||sc.right!=w||sc.bottom!=h)return reject("partial scissor");
-    NativeGraphPacket packet;packet.width=w;packet.height=h;packet.viewport=d.viewport.value_or(default_viewport(w,h));
+    NativeGraphPacket packet;packet.packed_temps=packed_temps;packet.width=w;packet.height=h;packet.viewport=d.viewport.value_or(default_viewport(w,h));
     Frame coverage;Draw c=d;c.programmable.reset();c.material=Material::color;c.transform=identity;c.first=0;
     c.depth_clamp=false;c.clip_position=false;c.float_color=false;coverage.draws.push_back(c);
     std::array<const ShaderVertex*,6> verts{};
@@ -521,26 +557,26 @@ std::optional<NativeGraphPacket> compile_native_graph_plan(const Frame& frame,co
     }
     if(packet.reads.empty()||packet.reads.size()+packet.uniform_reads!=graph.fetches.size())return reject("query mapping");
     packet.varying_pairs=unsigned(packet.reads.size());
-    Compiler compiler{folded,sample_index};compiler.reads=&packet.reads;
+    Compiler compiler{folded,sample_index};compiler.reads=&packet.reads;compiler.packed_temps=packet.packed_temps;
     if(!compiler.fragment(unsigned(packet.reads.size()),packet))return dependent_graph(graph,p,verts,std::move(packet),reason,fold_views);
     if(!vertex_gxp(unsigned(packet.reads.size()),packet.vs))return reject("vertex GXP encoding");
     return packet;
 }
-std::optional<NativeGraphPacket> compile_native_graph(const Frame& frame,const Draw& d,uint32_t w,uint32_t h,std::string* reason,bool fold_views){
+std::optional<NativeGraphPacket> compile_native_graph(const Frame& frame,const Draw& d,uint32_t w,uint32_t h,std::string* reason,bool fold_views,bool packed_temps){
     if(!d.programmable)return {};
     auto graph=prepare_draw_fragment(*d.programmable,false);
     if(!graph){if(reason)*reason="IR unavailable";return {};}
-    return compile_native_graph_plan(frame,d,*graph,w,h,reason,fold_views);
+    return compile_native_graph_plan(frame,d,*graph,w,h,reason,fold_views,packed_temps);
 }
 std::optional<NativeGraphPacket> NativeGraphCache::compile(const Frame& frame,const Draw& d,
-    uint32_t w,uint32_t h,std::string* reason,bool fold_views){
+    uint32_t w,uint32_t h,std::string* reason,bool fold_views,bool packed_temps){
     // The coverage gate is also a cache gate; malformed/large draws must
     // use the original transactional compiler instead of allocating keys.
     if(!d.programmable||!d.programmable->pixel||d.programmable->vertices.empty()||
        d.programmable->vertices.size()>16||d.count!=6||d.color_mask!=15||d.alpha_test||
        native_needs_depth(d)||d.cull!=Cull::none||effective_blend_word(d)!=0x00010001||
        uint64_t(d.first)+d.count>frame.indices.size()){
-        ++stats_.bypasses;return compile_native_graph(frame,d,w,h,reason,fold_views);
+        ++stats_.bypasses;return compile_native_graph(frame,d,w,h,reason,fold_views,packed_temps);
     }
     const auto& p=*d.programmable;
     auto& key=scratch_;key.clear();
@@ -549,13 +585,20 @@ std::optional<NativeGraphPacket> NativeGraphCache::compile(const Frame& frame,co
         std::memcpy(key.data()+start,data,bytes);
     };
     auto scalar=[&](uint32_t x){key.push_back(x);};
-    scalar(w);scalar(h);scalar(fold_views);scalar(p.varying_mask);scalar(p.vertices.size());
+    scalar(w);scalar(h);scalar(fold_views);scalar(packed_temps);scalar(p.varying_mask);scalar(p.vertices.size());
     scalar(d.viewport.has_value());scalar(d.scissor.has_value());
     if(d.viewport)add(&*d.viewport,sizeof(Viewport));
     if(d.scissor){scalar(d.scissor->left);scalar(d.scissor->top);scalar(d.scissor->right);scalar(d.scissor->bottom);}
     for(unsigned i=0;i<6;++i)scalar(uint32_t(frame.indices[d.first+i])-p.first_vertex);
-    add(p.uniforms.values.data(),sizeof(p.uniforms.values));
-    add(p.uniforms.booleans.data(),sizeof(p.uniforms.booleans));
+    if(p.pixel->static_uniform_dependencies){
+        for(unsigned i=0;i<p.pixel->fragment_constants.size();++i)if(p.pixel->fragment_constants[i])
+            add(p.uniforms.values[i].data(),sizeof(ShaderVec));
+        for(unsigned i=0;i<p.pixel->fragment_booleans.size();++i)if(p.pixel->fragment_booleans[i])
+            scalar(p.uniforms.booleans[i]&p.pixel->fragment_booleans[i]);
+    }else{
+        add(p.uniforms.values.data(),sizeof(p.uniforms.values));
+        add(p.uniforms.booleans.data(),sizeof(p.uniforms.booleans));
+    }
     for(const auto& v:p.vertices){add(v.position.data(),sizeof(v.position));add(v.varying.data(),sizeof(v.varying));}
     // The dependent compiler can merge identical texture+sampler queries.
     // Encode the equivalence classes, never resource IDs or pixel bytes.
@@ -583,7 +626,7 @@ std::optional<NativeGraphPacket> NativeGraphCache::compile(const Frame& frame,co
         ++stats_.hits;return packet;
     }
     ++stats_.misses;
-    auto packet=compile_native_graph(frame,d,w,h,reason,fold_views);
+    auto packet=compile_native_graph(frame,d,w,h,reason,fold_views,packed_temps);
     if(!packet||packet->uniform_reads)return packet;
     Entry e;e.shader=p.pixel;e.key=key;e.packet=*packet;
     for(unsigned i=0;i<packet->reads.size();++i){
@@ -627,7 +670,7 @@ std::optional<NativeGraphChallenge> native_graph_challenge(const Frame& source,c
         replaced.push_back({texture,synthetic});texture=std::move(synthetic);bytes+=count*4;
     }
     Draw draw=d;draw.programmable=std::move(p);
-    auto candidate=compile_native_graph(source,draw,original.width,original.height,nullptr,std::any_of(original.reads.begin(),original.reads.end(),[](const auto& r){return r.shader_swizzle!=0x688;}));
+    auto candidate=compile_native_graph(source,draw,original.width,original.height,nullptr,std::any_of(original.reads.begin(),original.reads.end(),[](const auto& r){return r.shader_swizzle!=0x688;}),original.packed_temps);
     if(!candidate||candidate->vs!=original.vs||candidate->ps!=original.ps||
        candidate->constants!=original.constants||candidate->uniform_reads!=original.uniform_reads||
        candidate->dependent_reads!=original.dependent_reads||candidate->varying_pairs!=original.varying_pairs||

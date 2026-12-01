@@ -2873,6 +2873,29 @@ int main(int argc,char** argv){
                     auto modified=material_cache.compile(post,pd,640,480);
                     check(modified&&material_cache.stats().misses==2,"M57 changed uniforms invalidate material template");
                     p->uniforms.values[1][0]=1.f/9;
+                    // Encode the hand-authored nine-tap fixture through the
+                    // real decoder to get immutable static dependencies.
+                    const uint32_t lo0=2u|(6u<<12)|(0x555u<<16),lo1=8u|(6u<<12)|(0x15u<<16);
+                    auto encoded=std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+                        lo0,0x1000u|(lo1<<16),(lo1>>16)|(0x1000u<<16),14u|(6u<<12),0x2000u,0u});
+                    for(const auto& op:nine->ops){encoded->push_back(op.a);encoded->push_back(op.b);encoded->push_back(op.c);}
+                    auto decoded_nine=decode_program(encoded,false,error);
+                    check(decoded_nine&&decoded_nine->static_uniform_dependencies&&decoded_nine->fragment_constants[1],
+                          "M62 decoder static uniform analysis includes referenced constant");
+                    if(decoded_nine){
+                        p->pixel=decoded_nine;
+                        NativeGraphCache precise;auto initial=precise.compile(post,pd,640,480);
+                        p->uniforms.values[511][3]=.85f;
+                        auto irrelevant=precise.compile(post,pd,640,480);
+                        check(initial&&irrelevant&&precise.stats().hits==1&&irrelevant->ps==initial->ps&&
+                            irrelevant->constants==initial->constants,"M62 unused uniform changes preserve material");
+                        p->uniforms.values[1][0]+=.01f;
+                        auto relevant=precise.compile(post,pd,640,480);
+                        check(relevant&&precise.stats().misses==2&&relevant->constants!=initial->constants,
+                            "M62 referenced constant changes invalidate material");
+                        p->uniforms.values[1][0]=1.f/9;p->uniforms.values[511][3]=0;
+                        p->pixel=nine;
+                    }
                     p->samplers[0].texture=original_texture;
                     auto changed=pd;changed.scissor=Scissor{1,0,640,480};
                     check(!material_cache.compile(post,changed,640,480),"M57 partial coverage cannot hit a full-screen template");

@@ -176,6 +176,21 @@ std::shared_ptr<const ShaderProgram> decode_program(const GpuRing::Shader& words
             }
         }
         p->input_read_mask=read;
+        p->static_uniform_dependencies=true;
+        for(const auto& clause:p->clauses)if((clause.kind&3)==1)
+            p->fragment_booleans[clause.condition>>5]|=1u<<(clause.condition&31);
+        for(const auto& op:p->ops)if(!op.fetch){
+            // Every potentially named constant is included, even if that
+            // operand or conditional clause is dead for this draw. Scalar
+            // constant-pair operations explicitly read source 3 regardless
+            // of the ordinary temporary-source flag.
+            if(op.b&(1u<<29))p->static_uniform_dependencies=false;
+            for(unsigned n=0;n<3;++n)if(!((op.c>>(31-n))&1))
+                p->fragment_constants.set((op.c>>(16-8*n))&255);
+            const auto sop=op.a>>26;
+            if(sop>=42&&sop<=47)p->fragment_constants.set(op.c&255);
+        }
+
     }
     p->decoded_issues.reserve(p->ops.size());
     p->decoded_fetches.reserve(p->ops.size());

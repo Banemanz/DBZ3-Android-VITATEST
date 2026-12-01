@@ -4,6 +4,7 @@
 #include "vita_recomp/edram.hpp"
 #include "vita_recomp/native_lower.hpp"
 #include "vita_recomp/native_graph.hpp"
+#include "vita_recomp/completion_fence.hpp"
 #include "vita_recomp/native_replay.hpp"
 #include "vita_recomp/native_residency.hpp"
 #include "vita_recomp/native_shaders_generated.hpp"
@@ -14,6 +15,7 @@
 #include <psp2/display.h>
 #include <psp2/ctrl.h>
 #include <psp2/kernel/sysmem.h>
+#include <psp2/kernel/threadmgr.h>
 #include <array>
 #include <atomic>
 #include <limits>
@@ -186,6 +188,9 @@ class Renderer {
     };
     std::array<Flight,flight_limit> flights{};
     unsigned flight_count=0,flight_peak=0;
+    CompletionFence<flight_limit> completion;
+    bool notification_certified=false,notification_trial=false;
+    size_t notification_retired=0,notification_fallbacks=0,notification_issued=0,notification_scoped=0,scanout_scoped=0;
     bool graph_queue_enabled=false,graph_flight=false;
     // Consumer profiles (point/linear, independent/dependent), separately
     // certified for fixed and graph producers and direct/swizzle edges.
@@ -316,6 +321,13 @@ class Renderer {
     Flight* producing(void* address)noexcept{
         for(unsigned i=0;i<flight_count;++i)if(flights[i].color==address)return &flights[i];
         return nullptr;
+    }
+    bool observe_completed(Flight& f)noexcept{
+        if(!notification_certified||!completion.completed_slot(unsigned(&f-flights.data())))return false;
+        // Observation does not release any streams, patcher storage, or
+        // other flights. Only the named immutable generation becomes visible.
+        if(f.generation)f.generation->complete=true;
+        ++notification_scoped;return true;
     }
     bool target_in_flight(SceGxmRenderTarget* rt)const noexcept{
         for(unsigned i=0;i<flight_count;++i)if(flights[i].rt==rt)return true;
@@ -455,7 +467,8 @@ class Renderer {
                     if(source&&source->width==image->width&&source->height==image->height){
                         if(auto* native=find_alias(source)){
                             if(auto* producer=producing(native->storage->data)){
-                                if(feedback_profile>=0&&(feedback_masks[feedback_profile+(producer->graph?0:4)]&(2u<<j)))++feedback_edges;
+                                if(observe_completed(*producer)){}
+                                else if(feedback_profile>=0&&(feedback_masks[feedback_profile+(producer->graph?0:4)]&(2u<<j)))++feedback_edges;
                                 else{++graph_hazard_waits;finish_pending();}
                             }
                             if(sceGxmTextureInitLinear(&descriptors[i+1],native->storage->data,view_formats[j],
@@ -474,7 +487,8 @@ class Renderer {
                 // the render targets are distinct. Do not assume emulator
                 // surface caches obey cross-scene texture dependencies.
                 if(auto* producer=producing(native->storage->data)){
-                    if(feedback_profile>=0&&(feedback_masks[feedback_profile+(producer->graph?0:4)]&1u))++feedback_edges;
+                    if(observe_completed(*producer)){}
+                    else if(feedback_profile>=0&&(feedback_masks[feedback_profile+(producer->graph?0:4)]&1u))++feedback_edges;
                     else{++graph_hazard_waits;finish_pending();}
                 }
                 descriptors[i+1]=native->texture;scene_texture_leases.push_back(image);
@@ -679,18 +693,38 @@ public:
             auto& f=flights[i];if(f.generation)f.generation->complete=true;
             f=Flight{};
         }
-        flight_count=0;
+        flight_count=0;completion.retire();
         for(auto& retired:pending_discards)if(retired){
             try{cache_retired(std::move(retired));}
             catch(...){retired.reset();} // optional cache only
         }
     }
-    void finish_pending(){if(pending_scene){++full_waits;sceGxmFinish(ctx);retire_scene();}}
+    void finish_pending(){
+        if(!pending_scene)return;
+        // Nonblocking fast path only after direct surface and distinct
+        // generation certification. Never wait indefinitely on a stamp.
+        // Keep all scene leases until every active slot has completed.
+        if(notification_certified&&completion.completed(flight_count)){
+            ++notification_retired;retire_scene();return;
+        }
+        if(notification_certified)++notification_fallbacks;
+        ++full_waits;sceGxmFinish(ctx);retire_scene();
+    }
+    void end_native_scene(const char* label){
+        SceGxmNotification stamp{};
+        if((notification_certified||notification_trial)&&completion.available()){
+            stamp.value=completion.issue(flight_count);
+            stamp.address=completion.address(flight_count);
+            ++notification_issued;
+        }
+        check(sceGxmEndScene(ctx,nullptr,stamp.value?&stamp:nullptr),label);
+        in_scene=false;
+    }
     void finish_display(){if(ctx){++full_waits;sceGxmFinish(ctx);retire_scene();}}
     void finish_for_color(const Block& b){
         // Native CPU observation only depends on its producer. If the
         // current scene writes another color backing, it cannot mutate b.
-        if(producing(b.data))finish_pending();
+        if(auto* producer=producing(b.data)){if(!observe_completed(*producer))finish_pending();}
         else if(pending_scene)++scoped_reads;
     }
     void mark_pending(SceGxmRenderTarget* rt,SceGxmColorSurface* output,bool graph=false){
@@ -858,6 +892,7 @@ public:
         graph_cache.clear();
         pool_direct_enabled=probe_pooled_textures();
         probe_compact_textures();
+        certify_notifications();
         if(log){std::fprintf(log,"GPU POOLED TEXTURE PROBE pass=%u\n",unsigned(pool_direct_enabled));std::fflush(log);}
         if(log){std::fprintf(log,"GPU NATIVE PROFILES clip_uv=%u alpha_cut=%u clip_alpha_cut=%u float_color=%u affine=%u clip_affine=%u dual_mask=%u affine_wide=%u clip_affine_wide=%u dual_flat_mask=%u combine_point=%u combine_point_flat=%u\n",
             unsigned(caps.clip_uv),unsigned(caps.alpha_cut),unsigned(caps.clip_alpha_cut),unsigned(caps.float_color),unsigned(caps.affine_texture),unsigned(caps.clip_affine_texture),unsigned(caps.texture_combine_mask),unsigned(caps.affine_wide),unsigned(caps.clip_affine_wide),unsigned(caps.texture_combine_flat_mask),unsigned(caps.texture_combine_point_mask),unsigned(caps.texture_combine_point_flat_mask));std::fflush(log);}
@@ -1459,7 +1494,7 @@ public:
             check(sceGxmDraw(ctx,SCE_GXM_PRIMITIVE_TRIANGLES,SCE_GXM_INDEX_FORMAT_U16,
                 static_cast<uint16_t*>(indices->data)+call.first,call.count),"indexed draw");
         }
-        check(sceGxmEndScene(ctx,nullptr,nullptr),"end scene");in_scene=false;
+        end_native_scene("end scene");
         mark_pending(rt,output);
         if(!defer)finish_pending();
     }
@@ -1541,6 +1576,57 @@ public:
         prime_readback=readback_certified;explicit_readback=!direct;
         if(probe_log){std::fprintf(probe_log,"GPU READBACK CONTRACT certified=%u primed=%u direct=%u transfer=%u\n",unsigned(readback_certified),unsigned(prime_readback),unsigned(direct),unsigned(transfer));std::fflush(probe_log);}
     }
+    void certify_notifications(){
+        // Firmware notifications are intended to retire fragment resources,
+        // but emulator backends may signal early or never signal. Exercise
+        // distinct nonuniform generations at small and title-size extents.
+        // Oracle observes the RAW mapped surface *before* any finish call.
+        if(!readback_certified||explicit_readback)return;
+        completion.attach(sceGxmGetNotificationRegion());
+        if(!completion.available())return;
+        bool pass=true;unsigned checked=0,timeout=0,mismatch=0;
+        for(const auto& dims:{std::pair{64u,64u},std::pair{640u,480u}}){
+            const auto [w,h]=dims;
+            TargetSpec spec{0,0,w,w,h,0};spec.depth_base=target_tiles(spec);
+            try{
+                auto& t=ensure(spec,false);prime_color_slot(t,0);
+                if(t.readback_transfer[0])pass=false;
+                for(unsigned generation=0;generation<4&&pass;++generation){
+                    auto outer=0xff123456u^(generation*0x00294117u);
+                    auto inner=0xffcda981u^(generation*0x00152339u);
+                    auto frame=clear_frame(outer);auto inset=clear_frame(inner);
+                    for(auto& v:inset.vertices){v.x*=.5f;v.y*=.5f;}
+                    auto d=inset.draws.front();d.first=uint32_t(frame.indices.size());
+                    for(auto i:inset.indices)frame.indices.push_back(uint16_t(i+frame.vertices.size()));
+                    frame.vertices.insert(frame.vertices.end(),inset.vertices.begin(),inset.vertices.end());frame.draws.push_back(d);
+                    notification_trial=true;
+                    scene(&frame,t.rt,&t.color[0],nullptr,t.color_sync[0],w,h,false,nullptr,true);
+                    notification_trial=false;
+                    // Bound probe time in both clock and iterations, since
+                    // emulator time need not match host wall clock.
+                    for(unsigned i=0;i<100&&!completion.completed(flight_count);++i)sceKernelDelayThread(500);
+                    if(!completion.completed(flight_count)){++timeout;pass=false;}
+                    else{
+                        auto* actual=static_cast<const volatile uint32_t*>(t.storage[0]->data);
+                        unsigned errors=0;
+                        for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x){
+                            const bool inside=x>=w/4&&x<3*w/4&&y>=h/4&&y<3*h/4;
+                            errors+=actual[size_t(y)*t.pitch+x]!=(inside?inner:outer);
+                        }
+                        mismatch+=errors;++checked;pass&=errors==0;
+                    }
+                    // The certification itself NEVER relies on notifications
+                    // to release resources, even if every pixel matched.
+                    finish_pending();
+                }
+            }catch(...){notification_trial=false;if(in_scene)throw;pass=false;}
+            finish_pending();if(find(spec))discard(spec);
+            if(!pass)break;
+        }
+        notification_certified=pass&&checked==8;
+        if(probe_log)std::fprintf(probe_log,"GPU FRAGMENT NOTIFICATION PROBE pass=%u checked=%u timeout=%u mismatches=%u\n",
+            unsigned(notification_certified),checked,timeout,mismatch);
+    }
     unsigned direct_front=0;bool direct_active=false;
     void flip(){
         ++scanout_count;
@@ -1568,7 +1654,10 @@ public:
     // so Vulkan surface caches cannot mistake CPU writes for GXM output.
     bool present_image(const std::shared_ptr<const Texture>& image){
         if(!image||image->depth24)return false;
-        finish_pending();
+        // CPU-resident and already-retired scanout sources need no global
+        // drain. Deferred pixel callbacks still enforce their producer
+        // fence, and direct native aliases are checked immediately below.
+        if(pending_scene)++scanout_scoped;
         if(direct_active&&last_presented.lock()==image){
             PerfTimer timer{scanout_wait_us};check(sceDisplayWaitVblankStart(),"repeat scanout");
             ++scanout_repeat;++scanout_timed;++scanout_count;
@@ -1595,6 +1684,7 @@ public:
                     }
                     auto* dst=static_cast<uint32_t*>(direct_buffers[next]->data);
                     if(auto* alias=find_alias(source);!source->cpu_resident()&&alias){
+                        finish_for_color(*alias->storage);
                         scanout_point_swizzled(static_cast<const uint32_t*>(alias->storage->data),
                             source->width,source->height,texture_pitch(source->width),dst,width,height,display_pitch,swizzle);
                         ++native_scanout;
@@ -1862,7 +1952,7 @@ public:
             check(sceGxmSetFragmentTexture(ctx,i,&desc),"graph bind query");
         }
         check(sceGxmDraw(ctx,SCE_GXM_PRIMITIVE_TRIANGLES,SCE_GXM_INDEX_FORMAT_U16,static_cast<const uint16_t*>(graph_indices->data),6),"graph draw");
-        check(sceGxmEndScene(ctx,nullptr,nullptr),"graph end scene");in_scene=false;mark_pending(t.rt,&t.color[next],true);t.gpu_written[next]=true;
+        end_native_scene("graph end scene");mark_pending(t.rt,&t.color[next],true);t.gpu_written[next]=true;
         bool flat_match=false;
         if(validate){
             ++graph_validation_draws;
@@ -2097,6 +2187,33 @@ public:
 #if !defined(VITA_RECOMP_LOCAL_AOT)
         benchmark_compact_ingestion(out);
 #endif
+        // Independent comparison on fresh varying generations. A failed
+        // boot notification gate runs only the authoritative finish tier.
+        const bool notification_gate=notification_certified;
+        for(bool use_notification:{false,true}){
+            if(use_notification&&!notification_gate)continue;
+            notification_certified=use_notification;
+            TargetSpec spec{0,0,640,640,480,0};spec.depth_base=target_tiles(spec);
+            std::array<uint64_t,7> total{},wait{};
+            const auto before=full_waits,retired=notification_retired;bool parity=true;
+            for(unsigned i=0;i<total.size();++i){
+                const uint32_t color=0xff13579bu^(i*0x0031475cu);
+                auto frame=clear_frame(color);
+                const auto start=PerfClock::now();submit(spec,frame,false,{},true);
+                const auto recorded=PerfClock::now();finish_pending();const auto done=PerfClock::now();
+                auto actual=snapshot(spec);
+                parity&=std::all_of(actual.rgba.begin(),actual.rgba.end(),[&](uint32_t v){return v==color;});
+                total[i]=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(done-start).count());
+                wait[i]=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(done-recorded).count());
+            }
+            finish_pending();discard(spec);std::sort(total.begin(),total.end());std::sort(wait.begin(),wait.end());
+            std::fprintf(out,"fragment_%s,640,480,7,1,%llu,%llu,%llu,%u,%u,%s\n",
+                use_notification?"notification":"finish",(unsigned long long)total[3],
+                (unsigned long long)total[6],(unsigned long long)wait[3],unsigned(full_waits-before),
+                unsigned(notification_retired-retired),parity?"PASS":"FAIL");
+            std::fflush(out);
+        }
+        notification_certified=notification_gate;
         for(const auto& shape:{std::pair{480u,272u},std::pair{640u,480u},std::pair{960u,544u}}){
             const auto [w,h]=shape;
             for(bool stress:{false,true})
@@ -2203,6 +2320,10 @@ public:
                     oracle.push_back({x,y,pixel});
                 }
                 passed=submit_graph(spec,*packet,false,frame,d,&oracle);
+                if(!passed&&packet->packed_temps){
+                    auto legacy=compile_native_graph_plan(frame,d,g,w,h,&why,true,false);
+                    if(legacy&&submit_graph(spec,*legacy,false,frame,d,&oracle)){packet=std::move(legacy);passed=true;}
+                }
                 if(!passed)why="patch/parity";
                 else{
                     if(queue_probe||bench)benchmark_graph_packet(spec,*packet,frame,d,bench,queue_probe);
@@ -2327,7 +2448,7 @@ public:
             auto pixels=size_t(spec.width)*spec.height;
             image->deferred=std::make_shared<DeferredTexturePixels>(pixels,
                 [this,storage,fence,stats=generation_copy_stats,w=spec.width,h=spec.height,pitch=t.pitch,pixels]{
-                    if(fence&&!fence->complete)finish_pending();
+                    if(fence&&!fence->complete)finish_for_color(*storage);
                     RenderPixels result(pixels);
                     auto src=static_cast<const uint32_t*>(storage->data);
                     for(uint32_t y=0;y<h;++y)std::copy_n(src+size_t(y)*pitch,w,result.data()+size_t(y)*w);
@@ -2353,6 +2474,8 @@ public:
         }
         std::fprintf(log,"GPU SCENE OWNERSHIP waits=%u parked=%u unrelated_discards=%u scoped_reads=%u pending=%u\n",
             unsigned(full_waits),unsigned(parked_targets),unsigned(unrelated_discards),unsigned(scoped_reads),unsigned(pending_scene));
+        std::fprintf(log,"GPU FRAGMENT NOTIFY enabled=%u issued=%u retired=%u fallback=%u scoped=%u scanout_scoped=%u\n",
+            unsigned(notification_certified),unsigned(notification_issued),unsigned(notification_retired),unsigned(notification_fallbacks),unsigned(notification_scoped),unsigned(scanout_scoped));
         std::fprintf(log,"GPU NATIVE GRID mask=%03x restores=%u bytes=%llu shader_views=%u shader_view_bytes=%llu\n",
             physical_grid_mask,unsigned(grid_restore_bindings),(unsigned long long)grid_restore_bytes,
             unsigned(shader_view_bindings),(unsigned long long)shader_view_bytes);
@@ -2675,12 +2798,22 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
             const auto& original=frame.draws[first];++b.graph_attempts;
             PerfTimer timer{b.graph_us};std::string reason;
             auto packet=b.material_cache.compile(frame,original,spec.width,spec.height,&reason);
+            if(!packet)packet=b.material_cache.compile(frame,original,spec.width,spec.height,&reason,true,false);
             if(packet){
                 ++b.graph_compiled;if(packet->dependent_reads)++b.graph_dep_compiled;auto state=b.find(spec);bool depth_valid=state!=b.native_targets.end()&&state->depth_valid;
                 bool accepted=b.renderer.try_graph(spec,*packet,depth_valid,frame,original);
                 if(!accepted&&std::any_of(packet->reads.begin(),packet->reads.end(),[](const auto& r){return bool(r.source);})){
                     auto fallback=b.material_cache.compile(frame,original,spec.width,spec.height,&reason,false);
                     if(fallback&&b.renderer.try_graph(spec,*fallback,depth_valid,frame,original)){packet=std::move(fallback);accepted=true;}
+                }
+                if(!accepted&&packet->packed_temps){
+                    for(bool fold:{true,false}){
+                        auto legacy=b.material_cache.compile(frame,original,spec.width,spec.height,&reason,fold,false);
+                        if(legacy&&b.renderer.try_graph(spec,*legacy,depth_valid,frame,original)){
+                            packet=std::move(legacy);accepted=true;break;
+                        }
+                        if(!std::any_of(packet->reads.begin(),packet->reads.end(),[](const auto& r){return bool(r.source);}))break;
+                    }
                 }
                 if(accepted){
                     // This pass never reads/writes depth; retain its existing
@@ -2703,11 +2836,14 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
                 PerfTimer timer{b.preview_us};
                 std::shared_ptr<const Texture> preview_image;
                 std::string preview_reason;
-                if(auto packet=b.material_cache.compile(*reduced,reduced->draws.front(),rw,rh,&preview_reason)){
-                    ++b.preview_gpu_attempts;
-                    try{preview_image=b.renderer.try_preview_graph(spec,*packet,*reduced);}
-                    catch(const NativeReadbackUnavailable&){/* exact reduced CPU fallback */}
-                    catch(const std::bad_alloc&){/* optional preview allocation */}
+                for(bool packed:{true,false}){
+                    if(auto packet=b.material_cache.compile(*reduced,reduced->draws.front(),rw,rh,&preview_reason,true,packed)){
+                        ++b.preview_gpu_attempts;
+                        try{preview_image=b.renderer.try_preview_graph(spec,*packet,*reduced);}
+                        catch(const NativeReadbackUnavailable&){/* exact reduced CPU fallback */}
+                        catch(const std::bad_alloc&){/* optional preview allocation */}
+                    }
+                    if(preview_image)break;
                 }
                 const bool native_preview=bool(preview_image);
                 if(!preview_image){

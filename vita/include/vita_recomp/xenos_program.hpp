@@ -57,6 +57,12 @@ struct ShaderProgram {
     uint16_t input_read_mask=0xffff;
     std::bitset<96> vertex_slots;
     uint32_t texture_mask=0;
+    // Conservative dependencies for fragment-plan specialization. Full
+    // uniform bank remains the fallback for hand-built or relative programs.
+    bool static_uniform_dependencies=false;
+    std::bitset<256> fragment_constants;
+    std::array<uint32_t,8> fragment_booleans{};
+
     std::vector<Clause> clauses;
     std::vector<Op> ops;
     std::vector<DecodedIssue> decoded_issues;

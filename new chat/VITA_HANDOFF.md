@@ -2419,3 +2419,8 @@ Read [M60_WHOLE_AOT_ARMV7_OPTIMIZER.md](M60_WHOLE_AOT_ARMV7_OPTIMIZER.md) first.
 ## M61 texture streaming continuation
 
 Read [M61_NATIVE_TEXTURE_STREAMING_AND_SYNTHETIC_REGRESSION.md](M61_NATIVE_TEXTURE_STREAMING_AND_SYNTHETIC_REGRESSION.md) first. Latest owner trace has 634 decodes/30 presents and 12 retained textures, usually linear RGBA8. Single-copy canonical cache uses exact transformed pixel equality; 720 synthetic requests now need just 24 decodes vs 720 old, at identical byte budget. Native NEON row ingest, full/mini shader fetch predecode, floating vertex specialization, vertex-major varying analysis, and mapped storage fix for 19 compact probes. Expanded scalar/NEON tests and asset-free GXM benchmark; no actual title FPS or new native shader gate claim.
+
+
+## M62 continuation (2026-12-01)
+
+Read [M62_AOT_WINDOWS_GXM_COMPLETION_AND_SHADER_PACKING.md](M62_AOT_WINDOWS_GXM_COMPLETION_AND_SHADER_PACKING.md) first. Whole-corpus checked RAM windows, three-slot fragment completion with hardware gate, native shader temporary packing and precise dependency cache. Latest M61 trace reaches 3750 presents; unsupported masked/blended geometry triggers CPU depth ownership and 2803 downstream depth rejects. Prioritize exact nonuniform depth seed/hybrid preservation, native geometry and scan-resistant cache. No M62 device FPS claim. Private binaries never committed.

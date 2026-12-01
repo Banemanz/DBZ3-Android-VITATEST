@@ -108,6 +108,9 @@ if [[ -n "${VITA_REXSDK:-}" ]]; then
     "$CXX" "${FLAGS[@]}" "${FETCH_NEON_OBJECTS[@]}" vita/tests/test_texture_streaming.cpp "${CODEC_LIBS[@]}" -o "$OUT/test-texture-streaming-neon"
     "$OUT/test-texture-streaming-neon"
 fi
+# AOT checked single-page windows and the independent completion state machine.
+"$CXX" "${FLAGS[@]}" vita/tests/test_aot_windows.cpp vita/src/guest_memory.cpp -o "$OUT/test-aot-windows"
+"$OUT/test-aot-windows"
 python3 -m unittest discover -s vita/tests -p 'test_*.py' -v
 
 "$CXX" "${FLAGS[@]}" -Droundevenf=vita_test_roundevenf -c vita/src/armv7_math.cpp -o "$OUT/armv7-math.o"

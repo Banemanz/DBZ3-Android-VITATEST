@@ -2359,3 +2359,8 @@ unverified. For compact builds use VITA_AOT_OPT=s.
 ### M61 native texture streaming and synthetic workloads
 
 [Design, latest evidence, and tests](../new%20chat/M61_NATIVE_TEXTURE_STREAMING_AND_SYNTHETIC_REGRESSION.md). Exact single-copy linear RGBA8 texture cache, Cortex-A9 NEON row conversion/comparison, mapped compact-format certification, cached vertex/fragment fetch metadata and locality improvements. Scalar and SIMDe synthetic workload checks 1.4M pixels and a 24-image working set without increasing cache budget; optional asset-free GXM benchmark runs the same workload with an independent readback oracle. No device FPS claim.
+
+
+### M62 AOT RAM windows, GXM fragment completion and shader register packing
+
+[Design, latest log analysis and regression evidence](../new%20chat/M62_AOT_WINDOWS_GXM_COMPLETION_AND_SHADER_PACKING.md). Checked single-page AOT transaction windows with unchanged original fallback; per-flight fragment completion gated by full-image startup oracles and scoped immutable generations; scalar lane packing with legacy allocator fallback, proven arithmetic and exact static uniform dependency keys. All 45 owner-local units compile with unchanged symbol inventories. New synthetic memory, completion and shader machine differentials; asset-free benchmark compares fragment finish vs gated notification. Extended M61 log identifies CPU nonuniform-depth fallback cascade; prioritize exact depth preservation and native masked geometry next. M62 device results remain unverified.

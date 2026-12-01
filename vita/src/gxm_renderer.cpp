@@ -179,12 +179,17 @@ class Renderer {
         SceGxmRenderTarget* rt=nullptr;
         void* color=nullptr;
         std::shared_ptr<GenerationFence> generation;
+        bool graph=false;
         std::vector<std::shared_ptr<const Texture>> textures;
         std::vector<std::shared_ptr<Block>> native;
     };
     std::array<Flight,flight_limit> flights{};
     unsigned flight_count=0,flight_peak=0;
     bool graph_queue_enabled=false,graph_flight=false;
+    // Consumer profiles (point/linear, independent/dependent), separately
+    // certified for fixed and graph producers and direct/swizzle edges.
+    std::array<uint8_t,8> feedback_masks{};
+    size_t feedback_edges=0;
     size_t graph_queued=0,graph_hazard_waits=0,graph_saved_replay_waits=0;
     size_t parked_targets=0,unrelated_discards=0,scoped_reads=0,full_waits=0;
     size_t target_allocations=0,target_reuses=0;
@@ -375,7 +380,7 @@ class Renderer {
         check(sceGxmTextureInitLinear(&t,b.data,SCE_GXM_TEXTURE_FORMAT_A8B8G8R8,image.width,image.height,0),"texture init");
     }
     void prepare_textures(const Frame& frame,std::vector<SceGxmTexture>& descriptors,
-                          const std::shared_ptr<const Texture>& restore={}){
+                          const std::shared_ptr<const Texture>& restore={},int feedback_profile=-1){
         const size_t count=frame.textures.size()+bool(restore);
         ++frame_number;prune_aliases();clear_scene_leases();
         descriptors.resize(count+1);
@@ -395,7 +400,10 @@ class Renderer {
                     auto source=image->deferred->view_source();
                     if(source&&source->width==image->width&&source->height==image->height){
                         if(auto* native=find_alias(source)){
-                            if(producing(native->storage->data)){++graph_hazard_waits;finish_pending();}
+                            if(auto* producer=producing(native->storage->data)){
+                                if(feedback_profile>=0&&(feedback_masks[feedback_profile+(producer->graph?0:4)]&(2u<<j)))++feedback_edges;
+                                else{++graph_hazard_waits;finish_pending();}
+                            }
                             if(sceGxmTextureInitLinear(&descriptors[i+1],native->storage->data,view_formats[j],
                                     image->width,image->height,0)>=0){
                                 scene_texture_leases.push_back(image);scene_native_leases.push_back(native->storage);
@@ -411,7 +419,10 @@ class Renderer {
                 // Producer/consumer hazards require visibility, even when
                 // the render targets are distinct. Do not assume emulator
                 // surface caches obey cross-scene texture dependencies.
-                if(producing(native->storage->data)){++graph_hazard_waits;finish_pending();}
+                if(auto* producer=producing(native->storage->data)){
+                    if(feedback_profile>=0&&(feedback_masks[feedback_profile+(producer->graph?0:4)]&1u))++feedback_edges;
+                    else{++graph_hazard_waits;finish_pending();}
+                }
                 descriptors[i+1]=native->texture;scene_texture_leases.push_back(image);
                 scene_native_leases.push_back(native->storage);++alias_samples;continue;
             }
@@ -631,7 +642,7 @@ public:
     void mark_pending(SceGxmRenderTarget* rt,SceGxmColorSurface* output,bool graph=false){
         // Callers select the stream AFTER all potential fences.
         auto& f=flights[flight_count++];
-        f.rt=rt;f.color=output?sceGxmColorSurfaceGetData(output):nullptr;
+        f.rt=rt;f.graph=graph;f.color=output?sceGxmColorSurfaceGetData(output):nullptr;
         f.textures.swap(scene_texture_leases);f.native.swap(scene_native_leases);
         pending_scene=true;graph_flight=graph;flight_peak=std::max(flight_peak,flight_count);
         graph_queued+=graph&&flight_count>1;
@@ -1426,7 +1437,9 @@ public:
         const unsigned rgb_tolerance=linear?5:2,alpha_tolerance=2;
         auto oracle=validate?(probe_oracle?*probe_oracle:native_graph_oracle(source,draw,spec.width,spec.height)):std::vector<NativeGraphOracle>{};
         if(validate&&oracle.size()<16){if(!had_target&&find(spec))discard(spec);return false;}
-        if(pending_scene&&(!graph_queue_enabled||!graph_flight||validate||flight_count==flight_limit))
+        const unsigned profile=(packet.dependent_reads?2u:0u)+(linear?1u:0u);
+        const bool mixed=linear&&std::any_of(packet.reads.begin(),packet.reads.end(),[](const auto& r){return r.filter==Filter::point;});
+        if(pending_scene&&(!graph_queue_enabled||(!graph_flight&&(mixed||!feedback_masks[profile+4]))||validate||flight_count==flight_limit))
             finish_pending();
         if(!graph_indices){graph_indices=&block(6*sizeof(uint16_t));
             constexpr uint16_t order[]={0,1,2,3,4,5};std::memcpy(graph_indices->data,order,sizeof(order));}
@@ -1443,7 +1456,8 @@ public:
         unsigned next=target_color_slot(t,t.valid&&validate);
         if(!t.storage[next]||t.storage[next].use_count()!=1)t.allocate_color(next);
         prime_color_slot(t,next);
-        std::vector<SceGxmTexture> descriptors;prepare_textures(resources,descriptors);
+        std::vector<SceGxmTexture> descriptors;
+        prepare_textures(resources,descriptors,{},!validate&&!mixed&&graph_queue_enabled?int(profile):-1);
         // Priming, a dependency, or cache eviction may have drained the
         // earlier scenes. Choose the stream only after these operations.
         auto*& graph_vertices=graph_streams[flight_count];
@@ -1646,6 +1660,79 @@ public:
         if(find(b))discard(b);
         graph_queue_enabled=gate?ok:previous;
     }
+    // A GPU-authored generation is a scene-feedback edge, not a CPU
+    // texture upload. Certify the precise producer/consumer profile against
+    // serial GPU output for two different source generations. On any
+    // mismatch, missing native view or unexpected fence, preserve the
+    // original synchronous path. No device-name or emulator heuristic.
+    void probe_feedback_queue(const TargetSpec& a,const NativeGraphPacket& packet,
+                              const Frame& source,const Draw& draw){
+        if(!graph_queue_enabled||!readback_certified||explicit_readback)return;
+        const bool linear=packet.reads.front().filter==Filter::linear;
+        const unsigned consumer_profile=(packet.dependent_reads?2u:0u)+(linear?1u:0u);
+        const auto n=target_tiles(a);TargetSpec b{n*2,n*3,a.pitch,a.width,a.height,0};
+        auto make_view=[&](const std::shared_ptr<const Texture>& original,unsigned edge)->std::shared_ptr<const Texture>{
+            if(!edge)return original;
+            const auto sw=view_swizzles[edge-1];
+            auto image=std::make_shared<Texture>();image->width=original->width;image->height=original->height;
+            image->deferred=std::make_shared<DeferredTexturePixels>(original->pixel_count(),[original,sw]{
+                RenderPixels result;result.reserve(original->pixel_count());
+                for(auto word:original->pixels()){
+                    uint32_t transformed=0;
+                    for(unsigned k=0;k<4;++k){auto lane=(sw>>(3*k))&7;
+                        transformed|=(lane<4?((word>>(8*lane))&255):lane==5?255u:0u)<<(8*k);}
+                    result.push_back(transformed);
+                }
+                return result;
+            },original,sw);
+            return image;
+        };
+        for(unsigned producer_kind=0;producer_kind<2;++producer_kind){
+        const unsigned profile=consumer_profile+producer_kind*4;
+        if(feedback_masks[profile])continue;
+        for(unsigned edge=0;edge<=view_swizzles.size();++edge){
+            if(edge&&!(view_mask&(1u<<(edge-1))))continue;
+            bool pass=false;
+            try{
+                auto producer=packet;
+                std::array<Texture,2> expected;
+                bool enqueued=true;
+                for(unsigned mode=0;mode<2;++mode){
+                    for(unsigned v=0;v<2;++v){
+                        producer=packet;
+                        // Vary actual input texels, not just a viewport.
+                        if(v)for(auto& r:producer.reads){
+                            auto image=r.texture->cpu_copy();for(auto& px:image.rgba)px^=0x005aa53cu;
+                            r.texture=std::make_shared<const Texture>(std::move(image));
+                        }
+                        finish_pending();prune_aliases();
+                        if(producer_kind)submit(a,texture_frame(producer.reads.front().texture),false,{},true);
+                        else if(!submit_graph(a,producer,false,source,draw,nullptr,true))throw std::runtime_error("feedback producer");
+                        if(!mode)finish_pending();
+                        auto original=capture(a,true);
+                        auto view=make_view(original,edge);
+                        auto consumer=packet;
+                        for(auto& r:consumer.reads)r.texture=view;
+                        const auto before=feedback_edges;
+                        if(mode)feedback_masks[profile]|=1u<<edge;
+                        else feedback_masks[profile]&=~(1u<<edge);
+                        if(!submit_graph(b,consumer,false,source,draw,nullptr,true))throw std::runtime_error("feedback consumer");
+                        if(mode)enqueued&=feedback_edges>before&&flight_count>=2&&!original->cpu_resident()&&!view->cpu_resident();
+                        finish_pending();auto got=snapshot(b);
+                        if(!mode)expected[v]=std::move(got);
+                        else enqueued&=got.rgba==expected[v].rgba;
+                    }
+                }
+                pass=enqueued&&expected[0].rgba!=expected[1].rgba;
+            }catch(...){if(in_scene)throw;pass=false;}
+            finish_pending();prune_aliases();
+            if(pass)feedback_masks[profile]|=1u<<edge;
+            else feedback_masks[profile]&=~(1u<<edge);
+            if(probe_log)std::fprintf(probe_log,"GPU FEEDBACK PROBE profile=%u edge=%u pass=%u\n",profile,edge,unsigned(pass));
+        }
+        }
+        finish_pending();if(find(b))discard(b);
+    }
     // Real native timings: no vblank, no host reference raster in timed
     // loops; all timed submissions terminate in an actual GXM fence.
     void benchmark_native(FILE* out){
@@ -1757,7 +1844,10 @@ public:
                 }
                 passed=submit_graph(spec,*packet,false,frame,d,&oracle);
                 if(!passed)why="patch/parity";
-                else if(queue_probe||bench)benchmark_graph_packet(spec,*packet,frame,d,bench,queue_probe);
+                else{
+                    if(queue_probe||bench)benchmark_graph_packet(spec,*packet,frame,d,bench,queue_probe);
+                    if(!stress&&!bench)probe_feedback_queue(spec,*packet,frame,d);
+                }
             }else if(packet)why="unexpected shader tier/iterator count";
         }catch(const std::exception& e){if(in_scene)throw;why=e.what();}
         finish_pending();if(find(spec))discard(spec);
@@ -1879,6 +1969,9 @@ public:
         std::fprintf(log,"GPU NATIVE VIEWS mask=%x bindings=%u avoided_bytes=%llu\n",view_mask,unsigned(native_view_bindings),(unsigned long long)native_view_bytes);
         std::fprintf(log,"GPU GRAPH QUEUE enabled=%u peak=%u queued=%u hazard_waits=%u replay_waits_avoided=%u\n",
             unsigned(graph_queue_enabled),flight_peak,unsigned(graph_queued),unsigned(graph_hazard_waits),unsigned(graph_saved_replay_waits));
+        std::fprintf(log,"GPU FEEDBACK QUEUE graph=%x,%x,%x,%x fixed=%x,%x,%x,%x edges=%u\n",
+            feedback_masks[0],feedback_masks[1],feedback_masks[2],feedback_masks[3],
+            feedback_masks[4],feedback_masks[5],feedback_masks[6],feedback_masks[7],unsigned(feedback_edges));
         std::fprintf(log,"GPU GRAPH CERTIFICATION validations=%u flat=%u challenges=%u challenge_passes=%u\n",
             unsigned(graph_validation_draws),unsigned(graph_flat_validations),unsigned(graph_challenges),unsigned(graph_challenge_passes));
         std::fprintf(log,"GPU NATIVE GENERATIONS exported=%u pending_exports=%u bytes=%llu cpu_copies=%u cpu_bytes=%llu direct_scanout=%u aliases=%u\n",
@@ -1916,6 +2009,7 @@ struct GxmBackend::Impl {
 #endif
     size_t preview_draws=0;
     size_t native_draws=0,cpu_draws=0,transfers=0,uniform_seeds=0,frames=0,dual_draws=0,triple_draws=0,cpu_lowered=0,fast_clears=0,clip_draws=0,alpha_draws=0,msaa_draws=0;
+    NativeGraphCache material_cache;
     size_t graph_attempts=0,graph_compiled=0,graph_draws=0,graph_dep_compiled=0,graph_dep_draws=0,depth_only_elided=0,depth_only_journaled=0;uint64_t graph_us=0;
     std::vector<std::string> graph_rejections;
     std::vector<uint64_t> reported_shapes;
@@ -1996,6 +2090,10 @@ struct GxmBackend::Impl {
                 unsigned(unsupported_draws),unsigned(profile_rejects),unsigned(depth_rejects),unsigned(avoided_reads),
                 (unsigned long long)lower_us,(unsigned long long)cpu_us,(unsigned long long)native_us,
                 unsigned(shadow.replay_hits()),unsigned(shadow.replay_misses()),unsigned(shadow.replay_bytes()),unsigned(lattice_draws),unsigned(depth_write_only),preview_factor,unsigned(preview_draws),(unsigned long long)preview_us);
+            const auto& mc=material_cache.stats();
+            std::fprintf(log,"GPU MATERIAL CACHE hits=%llu misses=%llu stores=%llu evictions=%llu bypass=%llu\n",
+                (unsigned long long)mc.hits,(unsigned long long)mc.misses,(unsigned long long)mc.stores,
+                (unsigned long long)mc.evictions,(unsigned long long)mc.bypasses);
             std::fprintf(log,"GPU GRAPH attempts=%u compiled=%u draws=%u dependent_compiled=%u dependent_draws=%u us=%llu\n",unsigned(graph_attempts),unsigned(graph_compiled),unsigned(graph_draws),unsigned(graph_dep_compiled),unsigned(graph_dep_draws),(unsigned long long)graph_us);
             std::fprintf(log,"GPU UNIFORM DEPTH fast=%u resolves=%u elided_scenes=%u solid_tiles=%u dense_tiles=%u archive_bytes=%u\n",unsigned(shadow.uniform_depth_fast()),unsigned(shadow.uniform_depth_resolves()),unsigned(depth_only_elided),unsigned(shadow.backing_solid_tiles()),unsigned(shadow.backing_dense_tiles()),unsigned(shadow.backing_bytes()));
             std::fprintf(log,"GPU EDRAM PROJECTIONS count=%u bytes=%u hits=%u materialized=%u replaced=%u\n",
@@ -2180,7 +2278,7 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
         if(executable[first]==NativeLower::unsupported&&frame.draws[first].programmable){
             const auto& original=frame.draws[first];++b.graph_attempts;
             PerfTimer timer{b.graph_us};std::string reason;
-            auto packet=compile_native_graph(frame,original,spec.width,spec.height,&reason);
+            auto packet=b.material_cache.compile(frame,original,spec.width,spec.height,&reason);
             if(packet){
                 ++b.graph_compiled;if(packet->dependent_reads)++b.graph_dep_compiled;auto state=b.find(spec);bool depth_valid=state!=b.native_targets.end()&&state->depth_valid;
                 if(b.renderer.try_graph(spec,*packet,depth_valid,frame,original)){

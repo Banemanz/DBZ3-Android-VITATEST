@@ -1,6 +1,8 @@
-# Vita native architecture: source-of-truth index (M55)
+# Vita native architecture: source-of-truth index (M57)
 
 Read this before rediscovering the stack.
+
+**M57:** [M57_COMPILED_MATERIALS_AND_FEEDBACK_GRAPH.md](M57_COMPILED_MATERIALS_AND_FEEDBACK_GRAPH.md) — Wii-inspired compiled material dispatch, verified native D3D ring/inline allocation, device-gated GPU feedback dependencies; private exact/Preview4 builds.
 
 **M55:** [M55_TILE_OWNERSHIP_AND_LOGICAL_EVENTS.md](M55_TILE_OWNERSHIP_AND_LOGICAL_EVENTS.md) — first M54 owner trace, physical tile ownership and lazy alias restoration, composed fetch views, attribution, address-free PM4 events and expanded external project index.
 

@@ -520,6 +520,66 @@ std::optional<NativeGraphPacket> compile_native_graph(const Frame& frame,const D
     if(!graph){if(reason)*reason="IR unavailable";return {};}
     return compile_native_graph_plan(frame,d,*graph,w,h,reason);
 }
+std::optional<NativeGraphPacket> NativeGraphCache::compile(const Frame& frame,const Draw& d,
+    uint32_t w,uint32_t h,std::string* reason){
+    // The coverage gate is also a cache gate; malformed/large draws must
+    // use the original transactional compiler instead of allocating keys.
+    if(!d.programmable||!d.programmable->pixel||d.programmable->vertices.empty()||
+       d.programmable->vertices.size()>16||d.count!=6||d.color_mask!=15||d.alpha_test||
+       native_needs_depth(d)||d.cull!=Cull::none||effective_blend_word(d)!=0x00010001||
+       uint64_t(d.first)+d.count>frame.indices.size()){
+        ++stats_.bypasses;return compile_native_graph(frame,d,w,h,reason);
+    }
+    const auto& p=*d.programmable;
+    auto& key=scratch_;key.clear();
+    auto add=[&](const void* data,size_t bytes){
+        const auto start=key.size();key.resize(start+(bytes+3)/4);
+        std::memcpy(key.data()+start,data,bytes);
+    };
+    auto scalar=[&](uint32_t x){key.push_back(x);};
+    scalar(w);scalar(h);scalar(p.varying_mask);scalar(p.vertices.size());
+    scalar(d.viewport.has_value());scalar(d.scissor.has_value());
+    if(d.viewport)add(&*d.viewport,sizeof(Viewport));
+    if(d.scissor){scalar(d.scissor->left);scalar(d.scissor->top);scalar(d.scissor->right);scalar(d.scissor->bottom);}
+    for(unsigned i=0;i<6;++i)scalar(uint32_t(frame.indices[d.first+i])-p.first_vertex);
+    add(p.uniforms.values.data(),sizeof(p.uniforms.values));
+    add(p.uniforms.booleans.data(),sizeof(p.uniforms.booleans));
+    for(const auto& v:p.vertices){add(v.position.data(),sizeof(v.position));add(v.varying.data(),sizeof(v.varying));}
+    // The dependent compiler can merge identical texture+sampler queries.
+    // Encode the equivalence classes, never resource IDs or pixel bytes.
+    std::array<const Texture*,32> identities{};
+    for(unsigned i=0;i<32;++i){
+        if(!(p.pixel->texture_mask&(1u<<i)))continue;
+        const auto& s=p.samplers[i];const auto* t=s.texture.get();
+        scalar(i);scalar(t!=nullptr);
+        if(!t)continue;
+        unsigned id=0;for(;id<i&&identities[id]!=t;++id){}
+        identities[i]=t;
+        scalar(id);scalar(t->width);scalar(t->height);scalar(t->depth24);
+        scalar(unsigned(s.filter));scalar(unsigned(s.u));scalar(unsigned(s.v));
+        scalar(s.min_filter?unsigned(*s.min_filter)+1:0);scalar(s.border);
+    }
+    for(auto it=entries_.begin();it!=entries_.end();++it){
+        if(it->shader!=p.pixel||it->key!=key)continue;
+        auto packet=it->packet;
+        for(unsigned i=0;i<packet.reads.size();++i)packet.reads[i].texture=p.samplers[it->slots[i]].texture;
+        entries_.splice(entries_.begin(),entries_,it);
+        ++stats_.hits;return packet;
+    }
+    ++stats_.misses;
+    auto packet=compile_native_graph(frame,d,w,h,reason);
+    if(!packet||packet->uniform_reads)return packet;
+    Entry e;e.shader=p.pixel;e.key=key;e.packet=*packet;
+    for(unsigned i=0;i<packet->reads.size();++i){
+        const auto& r=packet->reads[i];
+        unsigned slot=0;while(slot<32&&(!(p.pixel->texture_mask&(1u<<slot))||p.samplers[slot].texture!=r.texture))++slot;
+        if(slot==32)return packet;
+        e.slots[i]=uint8_t(slot);e.packet.reads[i].texture.reset();
+    }
+    entries_.push_front(std::move(e));++stats_.stores;
+    if(entries_.size()>capacity){entries_.pop_back();++stats_.evictions;}
+    return packet;
+}
 std::optional<NativeGraphChallenge> native_graph_challenge(const Frame& source,const Draw& d,
         const NativeGraphPacket& original,unsigned variant){
     // CPU-folded texture queries depend on the real image. Never certify

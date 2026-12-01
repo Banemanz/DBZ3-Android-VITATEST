@@ -1,6 +1,7 @@
 #pragma once
 #include "render_core.hpp"
 #include <string>
+#include <list>
 namespace vita_recomp::render {
 // Independent texture queries + native scalar ALU. The initial bounded
 // execution tier only accepts full-color, depth-independent
@@ -32,6 +33,26 @@ std::optional<NativeGraphPacket> compile_native_graph(const Frame&,const Draw&,
     uint32_t width,uint32_t height,std::string* reason=nullptr);
 std::optional<NativeGraphPacket> compile_native_graph_plan(const Frame&,const Draw&,
     const FragmentPlan&,uint32_t width,uint32_t height,std::string* reason=nullptr);
+// Material records retain no texture generations. Exact structural inputs
+// (including float bit patterns) select a compiled template; each dispatch
+// rebinds the current immutable resources. Uniform texture reads are excluded.
+class NativeGraphCache {
+public:
+    struct Stats {uint64_t hits=0,misses=0,stores=0,evictions=0,bypasses=0;};
+    std::optional<NativeGraphPacket> compile(const Frame&,const Draw&,uint32_t,uint32_t,std::string* reason=nullptr);
+    const Stats& stats()const noexcept{return stats_;}
+private:
+    struct Entry {
+        std::shared_ptr<const ShaderProgram> shader;
+        std::vector<uint32_t> key;
+        NativeGraphPacket packet;
+        std::array<uint8_t,native_graph_max_reads> slots{};
+    };
+    static constexpr size_t capacity=32;
+    std::list<Entry> entries_;
+    std::vector<uint32_t> scratch_;
+    Stats stats_{};
+};
 // Exact existing reference sampler, used only for proven draw-uniform queries.
 ShaderVec native_graph_uniform_sample(const ProgrammableDraw&,const FragmentPlan::Fetch&,float,float);
 // Reference oracle samples the *original* shader and bindings at covered

@@ -70,6 +70,8 @@ drain
 "$OUT/test-native-replay" "$OUT/native-replay.ppm"
 "$CXX" "${FLAGS[@]}" "${OBJECTS[@]}" vita/tests/test_deferred_resolves.cpp "${CODEC_LIBS[@]}" -o "$OUT/test-deferred-resolves"
 "$OUT/test-deferred-resolves" "$OUT/projection.ppm"
+"$CXX" "${FLAGS[@]}" "${OBJECTS[@]}" vita/tests/test_d3d_ring.cpp "${CODEC_LIBS[@]}" -o "$OUT/test-d3d-ring"
+"$OUT/test-d3d-ring"
 # Optional exact resolve-fixture replay through the ARM NEON code using
 # the pinned ReXGlue SIMDe headers on an ordinary x86 Linux host.
 if [[ "${VITA_TEST_SIMDE_NEON:-0}" == 1 ]]; then

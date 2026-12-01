@@ -2351,3 +2351,12 @@ queue gated by distinct-output parity, hardware swizzle views with
 separate gates and an auto-running asset-free device benchmark.
 No actual emulator timing available in this environment. Preserve
 private exact and Preview4 VPKs; source-only PR.
+
+## M57 continuation
+
+See [M57_COMPILED_MATERIALS_AND_FEEDBACK_GRAPH.md](M57_COMPILED_MATERIALS_AND_FEEDBACK_GRAPH.md).
+Three high-level architectural clusters: compiled graph-material templates
+with live generation rebinding, native ordinary D3D inline/ring
+allocation and a real-GXM-gated fixed/graph producer-to-graph consumer
+feedback queue. M55 remains the last supplied title trace. Host regression
+passes and private ARM packages verified; no measured title speedup.

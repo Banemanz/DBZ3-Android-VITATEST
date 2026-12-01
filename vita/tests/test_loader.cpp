@@ -2802,6 +2802,37 @@ int main(int argc,char** argv){
                         different=*gpu_plan;different.constants[0]+=.1f;
                         check(!native_graph_challenge(post,pd,different),"M53 challenge refuses mismatched binary constants");
                     }
+                    NativeGraphCache material_cache;
+                    auto first_material=material_cache.compile(post,pd,640,480);
+                    auto second_material=material_cache.compile(post,pd,640,480);
+                    check(first_material&&second_material&&material_cache.stats().hits==1&&
+                          first_material->ps==second_material->ps&&first_material->constants==second_material->constants,
+                          "M57 compiled material hit preserves binary and constants");
+                    auto original_texture=p->samplers[0].texture;
+                    auto changed_texture=original_texture->cpu_copy();for(auto& px:changed_texture.rgba)px^=0x0000ff00;
+                    p->samplers[0].texture=std::make_shared<const Texture>(std::move(changed_texture));
+                    auto rebound=material_cache.compile(post,pd,640,480);
+                    auto fresh=compile_native_graph(post,pd,640,480);
+                    check(rebound&&fresh&&material_cache.stats().hits==2&&rebound->ps==fresh->ps&&
+                          rebound->constants==fresh->constants&&rebound->reads[0].texture==p->samplers[0].texture,
+                          "M57 material rebinding never returns an old texture generation");
+                    p->uniforms.values[1][0]+=.01f;
+                    auto modified=material_cache.compile(post,pd,640,480);
+                    check(modified&&material_cache.stats().misses==2,"M57 changed uniforms invalidate material template");
+                    p->uniforms.values[1][0]=1.f/9;
+                    p->samplers[0].texture=original_texture;
+                    auto changed=pd;changed.scissor=Scissor{1,0,640,480};
+                    check(!material_cache.compile(post,changed,640,480),"M57 partial coverage cannot hit a full-screen template");
+                    auto invalid=pd;invalid.depth_write=true;
+                    check(!material_cache.compile(post,invalid,640,480),"M57 depth state cannot hit a depth-independent template");
+                    auto t0=std::chrono::steady_clock::now();
+                    for(unsigned k=0;k<200;++k)(void)compile_native_graph(post,pd,640,480);
+                    auto t1=std::chrono::steady_clock::now();
+                    for(unsigned k=0;k<200;++k)(void)material_cache.compile(post,pd,640,480);
+                    auto t2=std::chrono::steady_clock::now();
+                    std::printf("M57 material fixture 200 uncached=%lld us cached=%lld us\n",
+                        (long long)std::chrono::duration_cast<std::chrono::microseconds>(t1-t0).count(),
+                        (long long)std::chrono::duration_cast<std::chrono::microseconds>(t2-t1).count());
                     auto new_plan=compile_native_graph(post,pd,640,480);
                     check(new_plan&&new_plan->vs==gpu_plan->vs&&new_plan->ps==gpu_plan->ps,"M42 deterministic native program cache key");
                     if(argc>1){std::ofstream ppm(std::string(argv[1])+".m42-nine-tap.ppm",std::ios::binary);

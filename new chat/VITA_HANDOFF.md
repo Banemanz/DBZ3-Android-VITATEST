@@ -2128,3 +2128,52 @@ hard-float, archive CRC verified. Linux runtime 291/291, loader 551/551,
 and fail-closed dependent/unsupported cases, 11 Python tests, 124584
 ARM math cases, native memblock backing shim all passed. Reference
 fixtures out/vita/m42-final-host (not emulator captures).
+
+### External reference audit supplied by the owner
+
+https://github.com/Syscallh00k/PS-Vita-Ai-knowledge-Skills/tree/main
+Reviewed the README and retrieved its indexed 52 technical documents and
+28 task playbooks. This is a DeepSeek-assisted secondary collection, not
+a vendor SDK or verified source implementation. CREDITS.md and LICENSE
+were not retrievable through the repository connector; no material
+copied or installed into this source tree. Verify each proposed mechanism
+against the actual source project, pinned VitaSDK headers and Vita3K.
+
+Priority reading/source leads for the next architecture changes:
+
+* docs/30-static-recompilation.md, 31-api-emulation-hal.md, and
+  33-reference-projects.md: fixed-title precompiled shader bank, API-level
+  interception and a state-keyed pipeline cache. Melee Vita GX-to-GXM,
+  ACGC-Vita-Port's GX boundary, Play! GSH_GXM and DaedalusX64-Vita's
+  circular buffer/zero-copy producer are useful primary-code leads.
+  ReXGlue/D3D interception already being planned is the equivalent seam;
+  don't transplant GX/GS assumptions into Xenos.
+* docs/04-gxm-rendering.md, 42-direct-gxm-sample.md: cache reflected
+  attributes and blend-keyed pipelines, target and queue lifetime; verify
+  actual SDK signatures. Avoid synchronous finishes except where an
+  observable fence, readback, alias or parity check requires one.
+* docs/07-memory-blocks-and-rwx.md, 24-asset-conversion.md,
+  39-tooling-scripts.md: pool-specific allocation, one-time conversion
+  of owner data, compressed native residency, large allocations out of
+  the fixed heap; bigalloc ideas in VitaKotor2. Prioritize lossless
+  preservation rather than indiscriminate asset quality reductions.
+* docs/48-pthread-and-libstdcpp-traps.md: explicitly checked M42 ELF
+  with arm-vita-eabi-nm -C. pthread_cancel and pthread_create are both
+  defined text symbols, and build uses -pthread. Known missing weak
+  pthread probe does not appear to apply; do not attribute bad_alloc to
+  it without additional evidence. Keep this a future link audit.
+* docs/25-testing-with-vita3k.md and 35-static-fault-analysis.md:
+  preserve the matching private ELF/map, use emulator CPU/swap parity
+  and failure-address resolution, distinguish hardware measurements.
+
+Important examples of inaccurate guidance: doc 01 conflates 512 MiB main
+RAM and separate 128 MiB CDRAM, and oversimplifies GPU addresses (SDK
+sceGxmTextureInitLinear explicitly accepts a mapped CPU pointer).
+Doc 04's sample sceGxmBeginScene signature does not match the installed
+eight-argument VitaSDK header. Doc 12 calls ATTRIBUTE2=12 an unsafe flag,
+but VitaSDK's extended-memory mode API and actual SFO bit definitions
+associate it with +109 MiB. Use primary sources, not those examples.
+Never assume emulator defects are always application bugs. No need to
+switch to vitaGL or require proprietary libshacccg merely because the
+reference collection recommends them. Our native GXP emitter and
+owner-local precompile/cache route remain the preferred architecture.

@@ -90,6 +90,35 @@ void fetch_cases(){
     }
     std::printf("M61 shader fetch: %u full/mini/fragment execution and independent operand checks PASS\n",cases);
 }
+void scalar_liveness_cases(){
+    // PS defined unconditionally, optionally overwritten under a guest
+    // boolean and per-instruction predicate, then used in an export.
+    // A final dead scalar transcendental exposes actual dead computation.
+    // Two CF groups (four 48-bit records), ALU starts at group 2.
+    auto cf=[](unsigned addr,unsigned count,unsigned hi){return std::pair{uint32_t(addr|(count<<12)),uint32_t(hi)};};
+    auto a=cf(2,1,0x1000),b=cf(3,1,0x3400),c=cf(4,2,0x2000);
+    auto words=std::make_shared<const std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+        a.first,a.second|(b.first<<16),(b.first>>16)|(b.second<<16),
+        c.first,c.second,0,
+        0u,0u,0u, // PS = c0.x + c0.w
+        14u<<26,1u<<28,1u, // optionally PS = exp2(c1.w) if !predicate
+        0x8000u|(15u<<20)|(1u<<26),0u,2u, // scalar export c2.w + PS
+        49u<<26,0u,3u // dead cos(c3.w)
+    });
+    std::string error;auto p=decode_program(words,false,error);check(bool(p)&&p->ops.size()==4);
+    check(p->decoded_issues[0].scalar_live&&p->decoded_issues[1].scalar_live&&
+          p->decoded_issues[2].scalar_live&&!p->decoded_issues[3].scalar_live&&
+          !p->decoded_issues[3].source_read_mask);
+    ShaderProgram original=*p;original.decoded_issues.clear();
+    for(unsigned n=0;n<1024;++n){
+        ShaderUniforms u;u.values[0].fill(float(n%31)/32);u.values[1].fill(float(n%19)/16);
+        u.values[2].fill(float(n%23)/32);u.values[3].fill(123.f);
+        u.booleans[0]=n&1;
+        auto x=execute_program(*p,ShaderBindings{&u},0),y=execute_program(original,ShaderBindings{&u},0);
+        check(equal(x,y));
+    }
+    std::printf("M63 scalar liveness: 1024 conditional PS chains, dead transcendental and masks PASS\n");
+}
 void float_fetch_cases(){
     // 4 native float layouts, all endian permutations and signed zeros.
     const unsigned lanes[]={0,1,3,2};
@@ -108,7 +137,7 @@ void float_fetch_cases(){
 }
 }
 int main(){
-    fetch_cases();float_fetch_cases();
+    fetch_cases();float_fetch_cases();scalar_liveness_cases();
     std::mt19937 rng(1968);unsigned cases=0;
     for(bool vertex:{false,true}){
         for(unsigned n=0;n<256;++n){

@@ -25,6 +25,17 @@ bool same_texture(const TextureFetch& a,const TextureFetch& b){
         (a.packed==b.packed||std::min(a.width,a.height)>16)&&
         (a.force_bc_alpha==b.force_bc_alpha||a.format<TextureFormat::bc1||a.format>TextureFormat::bc3);
 }
+uint64_t admission_stamp(const uint8_t* bytes,uint32_t extent){
+    uint64_t h=1469598103934665603ull;
+    // Sample four short spans including the beginning and end. The stamp
+    // is intentionally NOT a cache-validation shortcut.
+    const unsigned n=std::min(16u,extent);
+    for(unsigned block=0;block<4;++block){
+        const auto offset=uint32_t(uint64_t(extent-n)*block/3);
+        for(unsigned i=0;i<n;++i)h=(h^bytes[offset+i])*1099511628211ull;
+    }
+    return h;
+}
 template<class T>void grow(std::vector<T>& v,size_t n,size_t max){
     if(n>max-v.size())throw std::invalid_argument("frame budget");
     size_t needed=v.size()+n;
@@ -159,6 +170,36 @@ void XenosDrawBridge::begin(uint32_t clear,uint32_t w,uint32_t h,bool seed){
     if(!bounded_surface(w,h))throw std::invalid_argument("draw target dimensions");
     frame_=seed?clear_frame(clear):Frame{};frame_bytes_=program_bytes_=0;recording_=true;width_=w;height_=h;
 }
+// Segmented LRU. A one-use stream cannot flush repeatedly used UI/model
+// images; probation may borrow all unused protected capacity. All returned
+// identities are still validated byte-for-byte; admission is not validity.
+void XenosDrawBridge::touch_texture(size_t index){
+    auto hit=std::move(textures_[index]);
+    const bool was_hot=hit.hot;
+    if(was_hot)++protected_hits_;
+    hit.hot=true;
+    textures_.erase(textures_.begin()+index);
+    textures_.push_back(std::move(hit));
+    if(was_hot)return;
+    const size_t budget=render_storage_stats().capacity>=24*1024*1024?20*1024*1024:12*1024*1024;
+    size_t hot_bytes=0,hot_entries=0;
+    for(const auto& e:textures_)if(e.hot){hot_bytes+=e.bytes.size()+texture_storage(*e.texture);++hot_entries;}
+    for(auto& e:textures_)if(e.hot&&(hot_bytes>budget*3/4||hot_entries>texture_entry_limit*3/4)){
+        e.hot=false;hot_bytes-=e.bytes.size()+texture_storage(*e.texture);--hot_entries;
+    }
+}
+void XenosDrawBridge::evict_for(size_t add,size_t budget){
+    while(!textures_.empty()&&(texture_bytes_+add>budget||textures_.size()>=texture_entry_limit)){
+        auto victim=std::find_if(textures_.begin(),textures_.end(),[](const auto& e){return !e.hot;});
+        if(victim==textures_.end())victim=textures_.begin();
+        if(!victim->resolved){
+            texture_ghosts_[texture_ghost_next_]={victim->desc,victim->admission_stamp,true};
+            texture_ghost_next_=(texture_ghost_next_+1)%texture_ghosts_.size();
+        }
+        ++texture_evictions_;texture_bytes_-=victim->bytes.size()+texture_storage(*victim->texture);
+        textures_.erase(victim);
+    }
+}
 std::shared_ptr<const Texture> XenosDrawBridge::cached_texture(const GpuRing& r,const TextureFetch& desc){
     if(desc.unbound){static const auto missing=std::make_shared<const Texture>(Texture{1,1,{0}});return missing;}
     auto extent=texture_extent(desc);
@@ -189,7 +230,7 @@ std::shared_ptr<const Texture> XenosDrawBridge::cached_texture(const GpuRing& r,
            it->bytes.size()==extent&&texture_bytes_equal(desc,bytes,it->bytes.data(),extent))){
             if(it->resolved)++resolve_hits_;
             if(it->canonical)++canonical_hits_;
-            auto hit=std::move(*it);textures_.erase(it);textures_.push_back(std::move(hit));
+            touch_texture(size_t(it-textures_.begin()));
             return textures_.back().texture;
         }
     }
@@ -200,10 +241,7 @@ std::shared_ptr<const Texture> XenosDrawBridge::cached_texture(const GpuRing& r,
     const bool canonical=linear_rgba_cacheable(desc);
     const size_t charge=(canonical?0:extent)+size_t(texture_pitch(desc.width))*desc.height*4u;
     const size_t budget=pool.capacity>=24*1024*1024?20*1024*1024:12*1024*1024;
-    if(charge<=budget)while(!textures_.empty()&&(texture_bytes_+charge>budget||textures_.size()>=texture_entry_limit)){
-        ++texture_evictions_;texture_bytes_-=textures_.front().bytes.size()+texture_storage(*textures_.front().texture);
-        textures_.erase(textures_.begin());
-    }
+    if(charge<=budget)evict_for(charge,budget);
     std::shared_ptr<const Texture> tex;
     const auto decode_start=std::chrono::steady_clock::now();
     try{tex=read_texture_for_gpu(r,desc);}
@@ -240,13 +278,22 @@ void XenosDrawBridge::cache_texture(const TextureFetch& desc,const uint8_t* byte
             texture_bytes_-=it->bytes.size()+texture_storage(*it->texture);it=textures_.erase(it);
         }else ++it;
     }
-    while(!textures_.empty()&&(texture_bytes_+add>cache_budget||textures_.size()>=texture_entry_limit)){
-        ++texture_evictions_;texture_bytes_-=textures_.front().bytes.size()+texture_storage(*textures_.front().texture);
-        textures_.erase(textures_.begin());
-    }
+    evict_for(add,cache_budget);
     RenderBuffer<uint8_t> snapshot;
     if(!canonical)snapshot.assign(bytes,bytes+extent);
-    textures_.push_back({desc,std::move(snapshot),std::move(tex),resolved,canonical});texture_bytes_+=add;
+    const uint64_t stamp=resolved?0:admission_stamp(bytes,extent);
+    bool protect=false;
+    if(!resolved&&std::any_of(texture_ghosts_.begin(),texture_ghosts_.end(),[&](const auto& g){
+        return g.valid&&g.stamp==stamp&&same_texture(g.desc,desc);
+    })){
+        size_t hot_bytes=0,hot_entries=0;
+        for(const auto& e:textures_)if(e.hot){hot_bytes+=e.bytes.size()+texture_storage(*e.texture);++hot_entries;}
+        // An over-budget cyclic scan has no resident hits at first. Admit
+        // recurring evicted content only into unoccupied protected space;
+        // never displace a hot image merely because the history matched.
+        protect=hot_bytes+add<=cache_budget*3/4&&hot_entries<texture_entry_limit*3/4;
+    }
+    textures_.push_back({desc,std::move(snapshot),std::move(tex),resolved,canonical,protect,stamp});texture_bytes_+=add;
     if(canonical)canonical_saved_+=extent;
 }
 void XenosDrawBridge::trim_optional_caches() noexcept{
@@ -282,7 +329,7 @@ void XenosDrawBridge::remember_resolve(const TextureFetch& desc,const uint8_t* b
     for(auto it=textures_.begin();it!=textures_.end();++it){
         if(it->resolved&&same_texture(it->desc,desc)&&it->bytes.size()==extent&&
            !std::memcmp(bytes,it->bytes.data(),extent)){
-            auto hit=std::move(*it);textures_.erase(it);textures_.push_back(std::move(hit));return;
+            touch_texture(size_t(it-textures_.begin()));return;
         }
     }
     try{cache_texture(desc,bytes,extent,std::move(tex),true);}

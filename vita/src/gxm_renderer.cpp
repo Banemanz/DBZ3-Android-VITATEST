@@ -190,6 +190,7 @@ class Renderer {
     unsigned flight_count=0,flight_peak=0;
     CompletionFence<flight_limit> completion;
     bool notification_certified=false,notification_trial=false;
+    bool depth_seed_certified=false;
     size_t notification_retired=0,notification_fallbacks=0,notification_issued=0,notification_scoped=0,scanout_scoped=0;
     bool graph_queue_enabled=false,graph_flight=false;
     // Consumer profiles (point/linear, independent/dependent), separately
@@ -892,6 +893,8 @@ public:
         graph_cache.clear();
         pool_direct_enabled=probe_pooled_textures();
         probe_compact_textures();
+        certify_layer_restore();
+        certify_depth_seed();
         certify_notifications();
         if(log){std::fprintf(log,"GPU POOLED TEXTURE PROBE pass=%u\n",unsigned(pool_direct_enabled));std::fflush(log);}
         if(log){std::fprintf(log,"GPU NATIVE PROFILES clip_uv=%u alpha_cut=%u clip_alpha_cut=%u float_color=%u affine=%u clip_affine=%u dual_mask=%u affine_wide=%u clip_affine_wide=%u dual_flat_mask=%u combine_point=%u combine_point_flat=%u\n",
@@ -1576,6 +1579,85 @@ public:
         prime_readback=readback_certified;explicit_readback=!direct;
         if(probe_log){std::fprintf(probe_log,"GPU READBACK CONTRACT certified=%u primed=%u direct=%u transfer=%u\n",unsigned(readback_certified),unsigned(prime_readback),unsigned(direct),unsigned(transfer));std::fflush(probe_log);}
     }
+    // UI layers are frequently separate scenes with partial color writes.
+    // This oracle detects lost destination color, alpha, and mask lanes
+    // independently of title textures or a particular UI shader.
+    void certify_layer_restore(){
+        if(!readback_certified)return;
+        unsigned errors=0,untouched=0,checked=0;bool pass=true;
+        constexpr uint32_t w=65,h=49;
+        TargetSpec spec{0,0,w,w,h,0};spec.depth_base=target_tiles(spec);
+        try{
+            auto base=clear_frame(0x50304060);ReferenceSurface oracle;
+            reference_submit(base,oracle,w,h,false);submit(spec,base,false);
+            for(auto mask:{15u,7u,8u,5u}){
+                auto overlay=clear_frame(0x80c08040);
+                auto& d=overlay.draws.front();d.color_mask=uint8_t(mask);
+                d.blend=Blend::alpha;d.scissor=Scissor{7,5,w-9,h-11};
+                const auto before=oracle.color.pixels();
+                reference_submit(overlay,oracle,w,h,true);submit(spec,overlay,true);
+                auto actual=snapshot(spec);const auto& got=actual.pixels();const auto& want=oracle.color.pixels();
+                for(size_t i=0;i<want.size();++i){
+                    const uint32_t x=uint32_t(i%w),y=uint32_t(i/w);
+                    const bool covered=x>=7&&x<w-9&&y>=5&&y<h-11;
+                    for(unsigned k=0;k<4;++k){
+                        const unsigned a=(got[i]>>(8*k))&255,b=(want[i]>>(8*k))&255;
+                        if(!covered||!(mask&(1u<<k)))untouched+=a!=((before[i]>>(8*k))&255);
+                        else errors+=std::abs(int(a)-int(b))>1;
+                    }
+                }
+                ++checked;
+            }
+        }catch(const std::exception& e){if(in_scene)throw;pass=false;
+            if(probe_log)std::fprintf(probe_log,"GPU LAYER RESTORE REJECT %s\n",e.what());}
+        if(find(spec))discard(spec);
+        if(probe_log)std::fprintf(probe_log,"GPU LAYER RESTORE PROBE pass=%u checked=%u blend_mismatch=%u untouched_mismatch=%u\n",
+                unsigned(pass&&checked==4&&!errors&&!untouched),checked,errors,untouched);
+    }
+    bool can_seed_depth()const noexcept{return depth_seed_certified;}
+    void certify_depth_seed(){
+        // Seed geometry must pass both masked color preservation and
+        // depth/stencil force-load on the actual GXM implementation.
+        if(!readback_certified)return;
+        bool pass=true;unsigned tested=0,errors=0;
+        for(auto [w,h]:{std::pair{64u,64u},std::pair{129u,91u}}){
+            TargetSpec spec{0,0,w,w,h,0};spec.depth_base=target_tiles(spec);
+            try{
+                ReferenceSurface oracle;
+                reference_submit(clear_frame(0xff000000),oracle,w,h,false);
+                for(uint32_t y=0;y<h;++y)for(uint32_t x=0;x<w;++x){
+                    const auto at=size_t(y)*w+x;
+                    oracle.depth[at]=x<w/3?.25f:x<2*w/3?.75f:.5f;
+                    oracle.stencil[at]=uint8_t(y<h/2?3:9);
+                }
+                auto seed=make_native_depth_seed(oracle,w,h);
+                if(!seed){pass=false;break;}
+                auto display=clear_frame(0xff71452a);
+                display.draws.front().scissor=Scissor{0,0,w,h/2};
+                // Initial native seed plus a normal depth/stencil compare
+                // in the same scene. Background pixels must remain intact.
+                auto overlay=clear_frame(0xff42b9e1);auto d=overlay.draws.front();
+                for(auto& v:overlay.vertices)v.z=.625f;
+                d.depth=Depth::less;d.stencil_front.test=Depth::equal;d.stencil_front.reference=3;d.stencil_back=d.stencil_front;
+                d.first=uint32_t(display.indices.size());for(auto i:overlay.indices)display.indices.push_back(uint16_t(i+display.vertices.size()));
+                display.vertices.insert(display.vertices.end(),overlay.vertices.begin(),overlay.vertices.end());display.draws.push_back(d);
+                reference_submit(display,oracle,w,h,true);
+                submit(spec,display,false,seed->background,false,{}, {},&*seed);
+                auto compare=[&](){auto actual=snapshot(spec);const auto& want=oracle.color.pixels();
+                    const auto& got=actual.pixels();for(size_t i=0;i<want.size();++i)errors+=got[i]!=want[i];++tested;};
+                compare();
+                // Second scene explicitly force-loads prior nonuniform
+                // depth/stencil. Changing the tests catches stale clear.
+                auto next=clear_frame(0xffcc8833);for(auto& v:next.vertices)v.z=.375f;
+                auto& q=next.draws.front();q.depth=Depth::greater;q.stencil_front.test=Depth::equal;q.stencil_front.reference=9;q.stencil_back=q.stencil_front;
+                reference_submit(next,oracle,w,h,true);submit(spec,next,true);compare();
+            }catch(const std::exception& e){if(in_scene)throw;pass=false;if(probe_log)std::fprintf(probe_log,"GPU DEPTH SEED REJECT %s\n",e.what());}
+            if(find(spec))discard(spec);
+            if(!pass)break;
+        }
+        depth_seed_certified=pass&&tested==4&&!errors;
+        if(probe_log)std::fprintf(probe_log,"GPU DEPTH SEED PROBE pass=%u checked=%u mismatch=%u\n",unsigned(depth_seed_certified),tested,errors);
+    }
     void certify_notifications(){
         // Firmware notifications are intended to retire fragment resources,
         // but emulator backends may signal early or never signal. Exercise
@@ -1809,13 +1891,13 @@ public:
         return next;
     }
     void submit(const TargetSpec& spec,const Frame& f,bool preserve,
-                std::optional<std::pair<float,uint8_t>> reset_depth={},bool defer=false,std::optional<uint32_t> uniform_seed={},std::shared_ptr<const Texture> cpu_seed={}){
+                std::optional<std::pair<float,uint8_t>> reset_depth={},bool defer=false,std::optional<uint32_t> uniform_seed={},std::shared_ptr<const Texture> cpu_seed={},const NativeDepthSeed* depth_seed=nullptr){
         prune_aliases();
         // Only hybrid deferred draws can reuse a native color result.
         // Reset of a real, valid depth plane is never elided. Cold
         // depth-free draws leave depth logically invalid as before.
         std::optional<NativePassKey> key;
-        if(defer&&(!reset_depth||!preserve)&&!cpu_seed&&spec.width>=64&&spec.height>=64){
+        if(defer&&!depth_seed&&(!reset_depth||!preserve)&&!cpu_seed&&spec.width>=64&&spec.height>=64){
             try{key=fixed_replay_key(f,spec.width,spec.height,uniform_seed?uniform_seed:
                 (!preserve?std::optional<uint32_t>(0xff000000u):std::nullopt));}
             catch(const std::bad_alloc&){}
@@ -1843,7 +1925,12 @@ public:
             sceGxmDepthStencilSurfaceSetBackgroundDepth(&t.depth,seed.first);
             sceGxmDepthStencilSurfaceSetBackgroundStencil(&t.depth,seed.second);}
         sceGxmDepthStencilSurfaceSetForceLoadMode(&t.depth,preserve&&!reset_depth?SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED:SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
-        scene(&f,t.rt,&t.color[next],&t.depth,t.color_sync[next],spec.width,spec.height,seed,restore&&!cpu_seed?&t.image[t.current]:nullptr,defer,uniform_seed.value_or(0xff000000),restore?cpu_seed:nullptr);
+        std::optional<Frame> combined;
+        if(depth_seed){
+            combined=f;
+            if(!prepend_native_depth_seed(*combined,*depth_seed))throw std::logic_error("depth seed batch bounds");
+        }
+        scene(combined?&*combined:&f,t.rt,&t.color[next],&t.depth,t.color_sync[next],spec.width,spec.height,seed,restore&&!cpu_seed?&t.image[t.current]:nullptr,defer,uniform_seed.value_or(0xff000000),restore?cpu_seed:nullptr);
         t.current=next;t.valid=true;t.gpu_written[next]=true;
         if(key)store_pass(fixed_replay,std::move(*key),t);
     }
@@ -2523,6 +2610,7 @@ struct GxmBackend::Impl {
     unsigned preview_factor=0;
 #endif
     size_t preview_draws=0,preview_gpu_attempts=0,preview_gpu_draws=0;
+    size_t depth_seed_passes=0,depth_seed_rectangles=0,depth_seed_rejects=0;
     size_t native_draws=0,cpu_draws=0,transfers=0,uniform_seeds=0,frames=0,dual_draws=0,triple_draws=0,cpu_lowered=0,fast_clears=0,clip_draws=0,alpha_draws=0,msaa_draws=0;
     NativeGraphCache material_cache;
     size_t graph_attempts=0,graph_compiled=0,graph_draws=0,graph_dep_compiled=0,graph_dep_draws=0,depth_only_elided=0,depth_only_journaled=0;uint64_t graph_us=0;
@@ -2611,6 +2699,8 @@ struct GxmBackend::Impl {
                 (unsigned long long)mc.hits,(unsigned long long)mc.misses,(unsigned long long)mc.stores,
                 (unsigned long long)mc.evictions,(unsigned long long)mc.bypasses);
             std::fprintf(log,"GPU GRAPH attempts=%u compiled=%u draws=%u dependent_compiled=%u dependent_draws=%u us=%llu\n",unsigned(graph_attempts),unsigned(graph_compiled),unsigned(graph_draws),unsigned(graph_dep_compiled),unsigned(graph_dep_draws),(unsigned long long)graph_us);
+            std::fprintf(log,"GPU NATIVE DEPTH SEED enabled=%u passes=%u rectangles=%u rejected=%u\n",
+                unsigned(renderer.can_seed_depth()),unsigned(depth_seed_passes),unsigned(depth_seed_rectangles),unsigned(depth_seed_rejects));
             std::fprintf(log,"GPU UNIFORM DEPTH fast=%u resolves=%u elided_scenes=%u solid_tiles=%u dense_tiles=%u archive_bytes=%u\n",unsigned(shadow.uniform_depth_fast()),unsigned(shadow.uniform_depth_resolves()),unsigned(depth_only_elided),unsigned(shadow.backing_solid_tiles()),unsigned(shadow.backing_dense_tiles()),unsigned(shadow.backing_bytes()));
             std::fprintf(log,"GPU EDRAM PROJECTIONS count=%u bytes=%u hits=%u materialized=%u replaced=%u\n",
                 unsigned(shadow.backing_projections()),unsigned(shadow.backing_projected_bytes()),unsigned(shadow.backing_projection_hits()),
@@ -2890,6 +2980,7 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
              (!gpu||native_reads_depth(lowered[end])==native_reads_depth(lowered[first]))&&
              (gpu||!frame.draws[end].programmable||frame.draws[end].count!=6))))++end;
         std::optional<std::pair<float,uint8_t>> seed;
+        std::optional<NativeDepthSeed> dense_seed;
         auto existing=b.find(spec);
         if(gpu){
             native.draws.clear();
@@ -2907,7 +2998,15 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
                     // nonuniform. No readback or metadata replay needed.
                     seed=fully_overwrites_depth_stencil(native)?std::optional<std::pair<float,uint8_t>>{{1.f,0}}:
                         b.shadow.uniform_depth(spec);
-                    if(!seed)gpu=false; // preserve nonuniform depth via reference path
+                    if(!seed&&b.renderer.can_seed_depth()){
+                        try{dense_seed=b.shadow.native_depth_seed(spec);}catch(const std::bad_alloc&){}
+                        if(dense_seed&&(dense_seed->geometry.vertices.size()>max_vertices-native.vertices.size()||
+                            dense_seed->geometry.indices.size()>max_indices-native.indices.size()||
+                            dense_seed->geometry.draws.size()>max_draws-native.draws.size()))dense_seed.reset();
+                        if(dense_seed)seed=dense_seed->background;
+                        else ++b.depth_seed_rejects;
+                    }
+                    if(!seed)gpu=false; // retain exact reference fallback for unrepresentable depth
                     // Do not submit against unseeded native depth. M40
                     // entered this path during the now-black movie.
                     if(!needs_depth&&seed)++b.depth_write_only;
@@ -2944,13 +3043,14 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
             // texture, never CPU-write a GXM color-surface allocation.
             // Native depth validity is independent of color ownership.
             auto reset=cold&&!seed?std::optional<std::pair<float,uint8_t>>{{1.f,0}}:seed;
-            try{b.renderer.submit(spec,batch,!cold,reset,true,clear,std::move(cpu_seed));}
+            try{b.renderer.submit(spec,batch,!cold,reset,true,clear,std::move(cpu_seed),dense_seed?&*dense_seed:nullptr);}
             catch(const NativeReadbackUnavailable& e){
                 if(cold)b.renderer.discard(spec);
                 gpu=false;
                 if(log_)std::fprintf(log_,"GPU NATIVE READBACK REJECT %s\n",e.what());
             }
             if(gpu){
+            if(dense_seed){++b.depth_seed_passes;b.depth_seed_rectangles+=dense_seed->geometry.indices.size()/6;}
             if(cold)b.native_targets.push_back({{bool(seed),true,false},spec});
             else existing->native_written(bool(seed));
             // Metadata raster never executes a guest fragment shader.

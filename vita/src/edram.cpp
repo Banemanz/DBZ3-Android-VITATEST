@@ -793,6 +793,13 @@ std::optional<std::pair<float,uint8_t>> ReferenceTargetRenderer::uniform_depth(c
     }
     throw std::invalid_argument("unknown native depth target");
 }
+std::optional<NativeDepthSeed> ReferenceTargetRenderer::native_depth_seed(const TargetSpec& t){
+    for(auto& e:targets_)if(e.spec==t){
+        flush_metadata(e);materialize_depth(e);
+        return make_native_depth_seed(e.surface,t.width,t.height);
+    }
+    throw std::invalid_argument("unknown native depth target");
+}
 bool ReferenceTargetRenderer::all_color_samples_written(const TargetSpec& t) const{
     for(const auto& e:targets_)if(e.spec==t){
         if(!t.samples_log2||!backing_||e.full_color)return true;
@@ -1216,8 +1223,8 @@ bool EdramBridge::present(const GpuRing& r,uint32_t physical,uint32_t w,uint32_t
             unsigned(resolved_texture_hits()-last_diag_resolve_hits_),unsigned(submissions_-last_diag_submissions_));
         last_diag_decodes_=texture_decodes();last_diag_resolve_hits_=resolved_texture_hits();last_diag_submissions_=submissions_;
         const auto lazy=r.deferred_stats();
-        std::fprintf(log_,"GPU TEX WORKING SET entries=%u evictions=%u bytes=%u\n",
-            unsigned(pending_.cached_texture_count()),unsigned(pending_.texture_evictions()),unsigned(pending_.cached_texture_bytes()));
+        std::fprintf(log_,"GPU TEX WORKING SET entries=%u evictions=%u bytes=%u hot_hits=%u\n",
+            unsigned(pending_.cached_texture_count()),unsigned(pending_.texture_evictions()),unsigned(pending_.cached_texture_bytes()),unsigned(pending_.texture_protected_hits()));
         std::fprintf(log_,"GPU RGBA CANONICAL hits=%u raw_bytes_avoided=%u\n",unsigned(pending_.canonical_texture_hits()),unsigned(pending_.canonical_texture_bytes_saved()));
         std::fprintf(log_,"GPU RESOLVE PROJECTION installed=%llu replaced=%llu materialized=%llu hits=%llu pending=%u bytes=%llu\n",
             (unsigned long long)lazy.installed,(unsigned long long)lazy.replaced,(unsigned long long)lazy.materialized,

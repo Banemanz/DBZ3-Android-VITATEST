@@ -704,6 +704,39 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
             break;
         default:break;
     }
+    switch(id){
+        case 0x125:case 0x141:case 0x130:{
+            uint32_t p=a[0];
+            auto acquire=[&](){
+                if(p&3u)memory_.check_write(p,28,4);
+                auto window=memory_.aot_window(p,28,Access::write);
+                if(!window.data)memory_.check_write(p,28,4);
+                return window;
+            };
+            auto window=acquire();
+            auto read=[&](uint32_t offset){return memory_.window_load<uint32_t>(window,offset);};
+            auto write=[&](uint32_t offset,uint32_t value){memory_.window_store<uint32_t>(window,offset,value);};
+            uint32_t owner=read(24),depth=read(20);
+            if(id==0x130){
+                if(owner!=cur.kthread||!depth)throw std::runtime_error("critical section not owned");
+                --depth;write(20,depth);
+                write(16,depth-1);
+                if(!depth)write(24,0);
+                r.writes_r3=false;return true;
+            }
+            if(owner&&owner!=cur.kthread){
+                if(id==0x141){r.value=0;return true;}
+                auto ok=scheduler_.wait([&]()->std::optional<uint32_t>{
+                    return memory_.load<uint32_t>(p+24)==0?std::optional<uint32_t>(0):std::nullopt;
+                },{});
+                if(ok)throw std::runtime_error("critical section scheduling deadlock");
+                window=acquire();owner=read(24);depth=read(20);
+            }
+            if(depth==UINT32_MAX||(!owner&&depth))throw std::runtime_error("invalid critical section state");
+            ++depth;write(16,depth-1);write(20,depth);
+            write(24,cur.kthread);r.value=1;r.writes_r3=id==0x141;return true;}
+        default:break;
+    }
     KernelObjects::Result object_result;
     if(objects_.invoke(id,a,object_result)||rtl_.invoke(id,a,object_result)){r={object_result.value,object_result.writes_r3};return true;}
     switch(id){
@@ -1000,27 +1033,6 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
             memory_.store<uint8_t>(p,1);memory_.store<uint8_t>(p+1,uint8_t(id==0x12f?std::min<uint64_t>((uint64_t(a[1])+255)/256,255):0));
             memory_.store<uint32_t>(p+8,p+8);memory_.store<uint32_t>(p+12,p+8);
             memory_.store<uint32_t>(p+16,UINT32_MAX);r.writes_r3=id==0x12f;break;}
-        case 0x125:case 0x141:case 0x130:{
-            uint32_t p=a[0];memory_.check_write(p,28,4);
-            uint32_t owner=memory_.load<uint32_t>(p+24),depth=memory_.load<uint32_t>(p+20);
-            if(id==0x130){
-                if(owner!=cur.kthread||!depth)throw std::runtime_error("critical section not owned");
-                --depth;memory_.store<uint32_t>(p+20,depth);
-                memory_.store<uint32_t>(p+16,depth-1);
-                if(!depth)memory_.store<uint32_t>(p+24,0);
-                r.writes_r3=false;break;
-            }
-            if(owner&&owner!=cur.kthread){
-                if(id==0x141){r.value=0;break;}
-                auto ok=scheduler_.wait([&]()->std::optional<uint32_t>{
-                    return memory_.load<uint32_t>(p+24)==0?std::optional<uint32_t>(0):std::nullopt;
-                },{});
-                if(ok)throw std::runtime_error("critical section scheduling deadlock");
-                owner=memory_.load<uint32_t>(p+24);depth=memory_.load<uint32_t>(p+20);
-            }
-            if(depth==UINT32_MAX||(!owner&&depth))throw std::runtime_error("invalid critical section state");
-            ++depth;memory_.store<uint32_t>(p+16,depth-1);memory_.store<uint32_t>(p+20,depth);
-            memory_.store<uint32_t>(p+24,cur.kthread);r.value=1;r.writes_r3=id==0x141;break;}
         case 0x66:r.value=memory_.load<uint8_t>(cur.kthread+0x73);break;
         case 0x83:r.value=50000000;break;
         case 0x84:if(a[0])memory_.store<uint64_t>(a[0],filetime());r.writes_r3=false;break;

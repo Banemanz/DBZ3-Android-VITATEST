@@ -225,6 +225,75 @@ bool targets_overlap(const TargetSpec& a,const TargetSpec& b){
         if(x<y+bn&&y<x+an)return true;
     return false;
 }
+std::optional<NativeDepthSeed> make_native_depth_seed(const ReferenceSurface& s,uint32_t w,uint32_t h,size_t limit){
+    if(!bounded_surface(w,h)||s.depth.size()!=size_t(w)*h||s.stencil.size()!=s.depth.size()||
+       limit>max_vertices/4||limit>max_indices/6)return {};
+    // Choose the most frequent sampled pair as the clear value; this is
+    // only a compression heuristic, never a correctness assumption.
+    using Pair=std::pair<float,uint8_t>;
+    auto at=[&](size_t i){return Pair{s.depth[i],s.stencil[i]};};
+    std::array<Pair,64> sample{};
+    for(unsigned i=0;i<sample.size();++i)
+        sample[i]=at((size_t(i)*s.depth.size())/sample.size());
+    Pair background=sample.front();unsigned best=0;
+    for(const auto& v:sample){unsigned n=unsigned(std::count(sample.begin(),sample.end(),v));if(n>best){background=v;best=n;}}
+    if(!std::isfinite(background.first)||background.first<0||background.first>1)return {};
+    struct Rect {uint32_t x0,x1,y0,y1;Pair value;};
+    std::vector<Rect> rects;std::vector<size_t> last,row;
+    rects.reserve(std::min<size_t>(limit,256));
+    for(uint32_t y=0;y<h;++y){
+        row.clear();size_t prior=0;
+        for(uint32_t x=0;x<w;){
+            auto v=at(size_t(y)*w+x);
+            if(!std::isfinite(v.first)||v.first<0||v.first>1)return {};
+            uint32_t end=x+1;while(end<w&&at(size_t(y)*w+end)==v)++end;
+            if(v!=background){
+                while(prior<last.size()&&rects[last[prior]].x0<x)++prior;
+                if(prior<last.size()&&rects[last[prior]].x0==x&&rects[last[prior]].x1==end&&rects[last[prior]].value==v){
+                    rects[last[prior]].y1=y+1;row.push_back(last[prior++]);
+                }else{
+                    if(rects.size()>=limit)return {};
+                    row.push_back(rects.size());rects.push_back({x,end,y,y+1,v});
+                }
+            }
+            x=end;
+        }
+        last.swap(row);
+    }
+    NativeDepthSeed seed{background,{}};auto& f=seed.geometry;
+    std::stable_sort(rects.begin(),rects.end(),[](const auto& a,const auto& b){return a.value.second<b.value.second;});
+    for(const auto& r:rects){
+        if(f.draws.empty()||f.draws.back().stencil_front.reference!=r.value.second){
+            Draw d{uint32_t(f.indices.size()),0,Material::color,Blend::opaque,true};
+            d.color_mask=0;d.depth=Depth::always;
+            d.stencil_front.reference=r.value.second;d.stencil_front.write_mask=255;
+            d.stencil_front.pass=StencilOp::replace;d.stencil_back=d.stencil_front;
+            f.draws.push_back(d);
+        }
+        const auto v=uint16_t(f.vertices.size());
+        auto px=[&](uint32_t x){return 2.f*float(x)/float(w)-1.f;};
+        auto py=[&](uint32_t y){return 1.f-2.f*float(y)/float(h);};
+        const auto z=r.value.first;
+        f.vertices.insert(f.vertices.end(),{{px(r.x0),py(r.y0),z,0xffffffff,0,0},
+            {px(r.x1),py(r.y0),z,0xffffffff,0,0},{px(r.x1),py(r.y1),z,0xffffffff,0,0},
+            {px(r.x0),py(r.y1),z,0xffffffff,0,0}});
+        for(unsigned i:{0,1,2,0,2,3})f.indices.push_back(uint16_t(v+i));
+        f.draws.back().count+=6;
+    }
+    return seed;
+}
+bool prepend_native_depth_seed(Frame& f,const NativeDepthSeed& seed){
+    const auto& g=seed.geometry;
+    if(g.vertices.size()>max_vertices-f.vertices.size()||g.indices.size()>max_indices-f.indices.size()||
+       g.draws.size()>max_draws-f.draws.size())return false;
+    const auto base=f.vertices.size(),first=f.indices.size();
+    f.vertices.insert(f.vertices.end(),g.vertices.begin(),g.vertices.end());
+    for(auto i:g.indices)f.indices.push_back(uint16_t(base+i));
+    auto draws=g.draws;
+    for(auto& d:draws)d.first+=uint32_t(first);
+    f.draws.insert(f.draws.begin(),draws.begin(),draws.end());
+    return true;
+}
 Frame clear_frame(uint32_t color){
     Frame f;
     quad(f,-1,1,2,2,1,color,Material::color,Blend::opaque,false);

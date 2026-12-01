@@ -2364,3 +2364,8 @@ unverified. For compact builds use VITA_AOT_OPT=s.
 ### M62 AOT RAM windows, GXM fragment completion and shader register packing
 
 [Design, latest log analysis and regression evidence](../new%20chat/M62_AOT_WINDOWS_GXM_COMPLETION_AND_SHADER_PACKING.md). Checked single-page AOT transaction windows with unchanged original fallback; per-flight fragment completion gated by full-image startup oracles and scoped immutable generations; scalar lane packing with legacy allocator fallback, proven arithmetic and exact static uniform dependency keys. All 45 owner-local units compile with unchanged symbol inventories. New synthetic memory, completion and shader machine differentials; asset-free benchmark compares fragment finish vs gated notification. Extended M61 log identifies CPU nonuniform-depth fallback cascade; prioritize exact depth preservation and native masked geometry next. M62 device results remain unverified.
+
+
+### M63 mesh DMA, scan-resistant textures, ARMv7 and native depth restoration
+
+[Design, owner-log analysis and synthetic regression methodology](../new%20chat/M63_MESH_DMA_CACHE_AND_DEPTH_RESTORATION.md). U16 DMA alignment at all validation layers; extended whole-AOT checked memory transactions; bounded protected cache with admission history, exact validity unchanged; scalar liveness and masked/depth-only native lowering; hardware-gated nonuniform depth/stencil restoration and layered color oracle. No device speed or complete model-rendering claim.

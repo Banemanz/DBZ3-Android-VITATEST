@@ -86,6 +86,7 @@ class StaticAotTests(unittest.TestCase):
     def test_compiled_ram_window(self):
         source="""DEFINE_REX_FUNC(fixture) {
     ctx.r4.u64 = REX_LOAD_U32(ctx.r1.u32 + -8);
+    ctx.r4.u64 = ctx.r4.u64 + 17;
     REX_STORE_U16(ctx.r1.u32 + 3, ctx.r4.u32);
     ctx.r5.u64 = REX_LOAD_U64(ctx.r1.u32 + 16);
     ctx.r1.u64 = REX_LOAD_U32(ctx.r1.u32 + 4);
@@ -93,6 +94,7 @@ class StaticAotTests(unittest.TestCase):
 """
         transformed, stats=opt.rewrite(source)
         self.assertEqual(stats["ram_window_operations"],4)
+        self.assertEqual(stats["ram_window_bridged_assignments"],1)
         root=pathlib.Path(__file__).resolve().parents[2]
         prelude=r"""
 #include "vita_recomp/guest_memory.hpp"

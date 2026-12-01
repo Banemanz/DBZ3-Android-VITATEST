@@ -195,6 +195,36 @@ std::shared_ptr<const ShaderProgram> decode_program(const GpuRing::Shader& words
     p->decoded_issues.reserve(p->ops.size());
     p->decoded_fetches.reserve(p->ops.size());
     for(const auto& i:p->ops){p->decoded_issues.push_back(decode_issue(i));p->decoded_fetches.push_back(decode_fetch(i));}
+    // Scalar previous (PS) is private to a shader invocation. Backward
+    // liveness removes scalar ALU work when it has neither a destination,
+    // predicate/address/kill side effect nor a future PS consumer. Join
+    // skipped predicated instructions and skipped conditional clauses
+    // conservatively; never eliminate a fetch or vector side effect.
+    bool previous_live=false;
+    for(auto ci=p->clauses.rbegin();ci!=p->clauses.rend();++ci){
+        const bool skip_live=previous_live;
+        for(unsigned n=ci->count;n>0;--n){
+            const auto at=ci->first+n-1;const auto& op=p->ops[at];
+            if(op.fetch)continue;
+            auto& issue=p->decoded_issues[at];const unsigned sop=issue.sop,vop=issue.vop;
+            const bool side=sop==23||sop==24||(sop>=27&&sop<=39);
+            const bool uses_previous=sop==1||sop==3||sop==4||sop==26||sop==50;
+            issue.scalar_live=side||issue.masks||previous_live;
+            if(sop==50&&!issue.masks)issue.scalar_live=false; // PS retained
+            const bool before=previous_live;
+            previous_live=issue.scalar_live?uses_previous:(sop==50&&previous_live);
+            if(op.b&(1u<<28))previous_live|=before;
+            unsigned sources=0;
+            if(issue.maskv||(vop>=20&&vop<=27)||vop==29){
+                sources|=1;
+                if(vop<=7||(vop>=11&&vop!=18&&vop!=19))sources|=2;
+                if((vop>=11&&vop<=14)||vop==17)sources|=4;
+            }
+            if(issue.scalar_live&&sop!=50&&sop!=33&&!(sop>=42&&sop<=47))sources|=4;
+            issue.source_read_mask=uint8_t(sources);
+        }
+        if(ci->kind&3)previous_live|=skip_live;
+    }
     return p;
 }
 uint32_t active_texture_mask(const ShaderProgram& p,const ShaderUniforms& u) noexcept{
@@ -291,8 +321,8 @@ ShaderResult execute_program(const ShaderProgram& p,const ShaderBindings& bindin
             // have completed, so these pointers retain pre-ALU semantics.
             struct Source {const ShaderVec* values;unsigned swizzle;bool absolute,negative;};
             const ShaderVec zero{};
-            Source sources[3];
-            for(unsigned n=0;n<3;++n){
+            Source sources[3]{};
+            for(unsigned n=0;n<3;++n)if(issue->source_read_mask&(1u<<n)){
                 const auto& operand=issue->sources[n];
                 const ShaderVec* values;
                 if(operand.temporary)values=&r[operand.raw&63];
@@ -353,6 +383,7 @@ ShaderResult execute_program(const ShaderProgram& p,const ShaderBindings& bindin
                 }
             }
             float x=0,y=0,s=previous;
+            if(issue->scalar_live){
             if(sop>=42&&sop<=47){
                 unsigned t=(sop&1)|((i.c>>28)&2)|(sw(2)&0x3c);
                 x=constant(cidx(2),comp(sw(2),3));y=r[t][comp(sw(2),0)];
@@ -380,6 +411,7 @@ ShaderResult execute_program(const ShaderProgram& p,const ShaderBindings& bindin
                 case 35:case 36:case 37:case 38:case 39:s=float(sop==35?x==0:sop==36?x>0:sop==37?x>=0:sop==38?x!=0:x==1);if(s)result.discarded=true;break;
                 case 40:s=std::sqrt(x);break;case 48:s=std::sin(x);break;case 49:s=std::cos(x);break;case 50:break;
                 default:throw std::invalid_argument("unsupported scalar ALU");
+            }
             }
             // Both units read the pre-instruction register file, then commit
             // vector writes followed by scalar writes. Scalar previous is

@@ -20,12 +20,12 @@ bool compare(uint32_t op,uint32_t value,uint32_t ref){
         case 6:return value>ref;default:return true;}
 }
 }
-uint32_t GpuRing::mapped(uint32_t p,uint32_t bytes,bool writable)const{
-    if(!bytes||(p&3)||uint64_t(p)+bytes>0x20000000||physical_.physical_address(0xa0000000+p)!=p)
+uint32_t GpuRing::mapped(uint32_t p,uint32_t bytes,bool writable,uint32_t alignment)const{
+    if(!bytes||(p&(alignment-1))||uint64_t(p)+bytes>0x20000000||physical_.physical_address(0xa0000000+p)!=p)
         throw std::invalid_argument("GPU physical range");
     uint32_t address=0xa0000000+p;
-    if(writable)(void)memory_.raw_write(address,bytes,4);
-    else (void)memory_.raw_read(address,bytes,4);
+    if(writable)(void)memory_.raw_write(address,bytes,alignment);
+    else (void)memory_.raw_read(address,bytes,alignment);
     return address;
 }
 bool GpuRing::valid_scaler(const Scaler& s)noexcept{
@@ -259,12 +259,18 @@ std::vector<uint32_t> GpuRing::indices(const DrawPacket& d)const{
     std::vector<uint32_t> out(d.count);
     if(d.source==2){for(uint32_t i=0;i<d.count;++i)out[i]=i;}
     else if(d.source==0){
-        uint32_t size=(d.count*d.index_bytes+3)&~3u;
-        if(d.dma_words<d.count||uint64_t(d.dma_words)*d.index_bytes>0x20000000||d.address&3)
+        // U16 streams in a mesh may begin at either halfword of a dword.
+        // Only the legacy cross-dword endian modes require dword alignment
+        // and padding. Ordinary BE U16 (8-in-16) reads exactly count*2 bytes.
+        const bool cross_word=d.index_bytes==2&&d.endian>=2;
+        const uint32_t size=cross_word?(d.count*2+3)&~3u:d.count*d.index_bytes;
+        if(d.dma_words<d.count||uint64_t(d.dma_words)*d.index_bytes>0x20000000||
+           (d.address&((cross_word?4u:d.index_bytes)-1)))
             throw std::invalid_argument("GPU index DMA range");
-        // Round to a whole dword even for odd U16 index counts; byte
+        // Cross-word modes round up even for odd U16 index counts; byte
         // exchange can read the adjacent halfword of the final dword.
-        auto p=physical_read(d.address,size);
+        const uint32_t alignment=cross_word?4u:d.index_bytes;
+        auto p=memory_.raw_read(mapped(d.address,size,false,alignment),size,alignment);
         constexpr uint32_t xor_mask[]={0,1,3,2};
         for(uint32_t i=0;i<d.count;++i){
             uint32_t v=0;
@@ -281,6 +287,7 @@ std::vector<uint32_t> GpuRing::indices(const DrawPacket& d)const{
     return out;
 }
 bool GpuRing::accept_draw(uint32_t op,uint32_t count){
+    draw_error_="draw packet descriptor";
     uint32_t at=1;
     if(op==0x22){if(count<2||word(at++))return false;}
     if(at>count)return false;
@@ -293,12 +300,16 @@ bool GpuRing::accept_draw(uint32_t op,uint32_t count){
         d.address=word(at++);uint32_t dma=word(at++);
         if(dma&0x3f000000u)return false;
         d.dma_words=dma&0xffffff;d.endian=dma>>30;
-        if(d.dma_words<d.count||d.address&3)return false;
-        (void)physical_read(d.address,(d.count*d.index_bytes+3)&~3u);
+        const bool cross_word=d.index_bytes==2&&d.endian>=2;
+        if(d.dma_words<d.count||uint64_t(d.dma_words)*d.index_bytes>0x20000000||
+           (d.address&((cross_word?4u:d.index_bytes)-1))){draw_error_="index DMA descriptor/alignment";return false;}
+        (void)mapped(d.address,cross_word?(d.count*2+3)&~3u:d.count*d.index_bytes,false,cross_word?4u:d.index_bytes);
     }
     uint32_t mode=0;
     (void)read_register(0x2208,mode);
-    if(at!=count+1||!sink_||(mode!=6&&(!shaders_[0]||(mode!=5&&mode!=0&&!shaders_[1])))||!sink_->draw(*this,d))return false;
+    if(at!=count+1||!sink_||(mode!=6&&(!shaders_[0]||(mode!=5&&mode!=0&&!shaders_[1]))))return false;
+    draw_error_=nullptr;
+    if(!sink_->draw(*this,d))return false;
     store_register(0x21fc,d.initiator);
     if(d.source==0){
         store_register(0x21fa,d.address);
@@ -330,7 +341,8 @@ std::string GpuRing::pending_packet()const{
     // repeated speculative emulator builds with a useful minimal capture.
     if(draw_failed_){
         info+="\nGPU DRAW REJECT";
-        if(sink_&&*sink_->failure_detail()){info+=" ";info+=sink_->failure_detail();}
+        if(draw_error_){info+=" ";info+=draw_error_;}
+        else if(sink_&&*sink_->failure_detail()){info+=" ";info+=sink_->failure_detail();}
         info+="\nGPU STATE";
         constexpr uint32_t regs[]={0x2000,0x2001,0x2002,0x200e,0x200f,0x2080,0x2081,0x2082,
             0x2100,0x2101,0x2102,0x2104,0x210c,0x210d,0x210f,0x2110,0x2111,0x2112,0x2113,0x2114,

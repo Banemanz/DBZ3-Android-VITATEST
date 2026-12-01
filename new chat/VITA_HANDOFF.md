@@ -2424,3 +2424,8 @@ Read [M61_NATIVE_TEXTURE_STREAMING_AND_SYNTHETIC_REGRESSION.md](M61_NATIVE_TEXTU
 ## M62 continuation (2026-12-01)
 
 Read [M62_AOT_WINDOWS_GXM_COMPLETION_AND_SHADER_PACKING.md](M62_AOT_WINDOWS_GXM_COMPLETION_AND_SHADER_PACKING.md) first. Whole-corpus checked RAM windows, three-slot fragment completion with hardware gate, native shader temporary packing and precise dependency cache. Latest M61 trace reaches 3750 presents; unsupported masked/blended geometry triggers CPU depth ownership and 2803 downstream depth rejects. Prioritize exact nonuniform depth seed/hybrid preservation, native geometry and scan-resistant cache. No M62 device FPS claim. Private binaries never committed.
+
+
+## M63 continuation (2026-12-01)
+
+Read [M63_MESH_DMA_CACHE_AND_DEPTH_RESTORATION.md](M63_MESH_DMA_CACHE_AND_DEPTH_RESTORATION.md) first. Corrected logged model DMA rejection at U16 halfword alignment; broadened whole-AOT memory windows; protected exact texture cache and bounded eviction history; native depth-only shader lowering, masked blends and gated sparse rectangle depth restoration; synthetic destination-layer probe. M62's later phase is native, not CPU raster: 40 decodes/present and repeated full GXM waits. No M63 device FPS or actual model/UI claim. Private binaries never committed.

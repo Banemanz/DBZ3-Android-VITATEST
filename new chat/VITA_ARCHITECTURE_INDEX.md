@@ -1,6 +1,8 @@
-# Vita native architecture: source-of-truth index (M62)
+# Vita native architecture: source-of-truth index (M63)
 
 Read this before rediscovering the stack.
+
+**M63:** [M63_MESH_DMA_CACHE_AND_DEPTH_RESTORATION.md](M63_MESH_DMA_CACHE_AND_DEPTH_RESTORATION.md) — U16 mesh DMA alignment, 45-unit broader checked ARMv7 windows, scan-resistant exact cache, scalar liveness, depth/stencil seed gate and UI layer probe. M62 log isolates severe texture churn and residual synchronization.
 
 **M62:** [M62_AOT_WINDOWS_GXM_COMPLETION_AND_SHADER_PACKING.md](M62_AOT_WINDOWS_GXM_COMPLETION_AND_SHADER_PACKING.md) — 45-unit checked RAM-window AOT pass, device-gated fragment completion, native shader register packing and referenced-uniform keys. Extended trace identifies nonuniform depth fallback cascade.
 

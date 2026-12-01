@@ -838,13 +838,45 @@ static NativeLower lower_native_draw_impl(const Frame& source,const Draw& d,Fram
     lowered=d;
     if(!d.programmable)return NativeLower::supported;
     const auto& p=*d.programmable;
+    if(p.vertices.empty())return NativeLower::unsupported;
+    // A depth/stencil-only draw with no alpha test or kill does not observe
+    // the pixel shader color, texture or varying. Reuse the same projected
+    // position profile and coverage restrictions as ordinary color draws.
+    if(!d.color_mask&&!d.alpha_test&&(!p.pixel||!p.pixel->may_discard)){
+        if(d.viewport){auto v=*d.viewport;if(v.xs<=0||v.ys>=0||v.zs<0||v.zo<0||v.zs+v.zo>1)return NativeLower::unsupported;}
+        if(uint64_t(p.first_vertex)+p.vertices.size()>destination.vertices.size()||
+           uint64_t(p.first_vertex)+p.vertices.size()>source.vertices.size())return NativeLower::unsupported;
+        std::vector<Vertex> vertices;vertices.reserve(p.vertices.size());
+        for(const auto& v:p.vertices){
+            const auto& q=v.position;
+            if(!(q[3]>=1e-5f)||!std::isfinite(q[3]))return NativeLower::unsupported;
+            const float x=q[0]/q[3],y=q[1]/q[3],z=q[2]/q[3];
+            if(!std::isfinite(x)||!std::isfinite(y)||!std::isfinite(z)||
+               std::abs(x)>1e6f||std::abs(y)>1e6f||std::abs(z)>1e6f||
+               (d.depth_clamp&&(z<0||z>1)))return NativeLower::unsupported;
+            vertices.push_back({x,y,z,0xffffffff,0,0});
+        }
+        std::copy(vertices.begin(),vertices.end(),destination.vertices.begin()+p.first_vertex);
+        lowered.programmable.reset();lowered.transform=identity;lowered.material=Material::color;
+        lowered.clip_position=false;lowered.float_color=false;lowered.depth_clamp=false;
+        lowered.tinted=false;lowered.texture_slot=0;lowered.affine_texture=false;
+        lowered.texture_combine=TextureCombine::none;
+        return NativeLower::supported;
+    }
     auto plan=baked?point_bake_plan(p,d,views):pixel_plan(p);
     if(!baked&&(!plan||std::any_of(plan->color.begin(),plan->color.end(),[](const Lane& a){return a.kind==Kind::invalid;})))
         if(auto graph=compiled_affine_plan(p,views))plan=std::move(graph);
     if(!plan)return NativeLower::unsupported;
     if(plan->always_discard)return NativeLower::invisible;
     if((plan->mask&d.color_mask)!=d.color_mask||((d.alpha_test||plan->kill)&&!(plan->mask&8)))return NativeLower::unsupported;
-    const unsigned needed=(d.color_mask&&effective_blend_word(d)!=0x00010001?15u:d.color_mask)|((d.alpha_test||plan->kill)?8u:0u);
+    unsigned needed=d.color_mask|((d.alpha_test||plan->kill)?8u:0u);
+    // The blend equation observes only the enabled channel, plus source
+    // alpha when an enabled RGB channel uses an alpha-dependent factor.
+    // MIN/MAX ignore factors. Disabled color lanes need not be exported.
+    const auto blend=effective_blend_word(d);
+    auto alpha_factor=[](unsigned f){return f==6||f==7||f==16;};
+    if((d.color_mask&7)&&((blend>>5)&7)!=2&&((blend>>5)&7)!=3&&
+       (alpha_factor(blend&31)||alpha_factor((blend>>8)&31)))needed|=8;
     if((plan->mask&needed)!=needed)return NativeLower::unsupported;
     // Stock shaders use float3 position + a matrix. With one common W,
     // dividing every position preserves both raster and interpolator math.

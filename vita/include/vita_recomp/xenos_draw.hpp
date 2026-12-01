@@ -35,6 +35,7 @@ public:
     size_t cached_texture_count() const noexcept{return textures_.size();}
     size_t texture_evictions() const noexcept{return texture_evictions_;}
     size_t cached_texture_bytes() const noexcept{return texture_bytes_;}
+    size_t texture_protected_hits()const noexcept{return protected_hits_;}
     size_t canonical_texture_hits()const noexcept{return canonical_hits_;}
     size_t canonical_texture_bytes_saved()const noexcept{return canonical_saved_;}
     bool complete()const noexcept override{return !in_flight_&&frame_.draws.empty();}
@@ -54,7 +55,7 @@ public:
     bool unchanged_resolve(const TextureFetch&,const uint8_t*,uint32_t,const Texture&) const;
     void remember_resolve(const TextureFetch&,const uint8_t*,uint32_t,std::shared_ptr<const Texture>);
 private:
-    struct TextureCache {TextureFetch desc;RenderBuffer<uint8_t> bytes;std::shared_ptr<const Texture> texture;bool resolved=false;bool canonical=false;};
+    struct TextureCache {TextureFetch desc;RenderBuffer<uint8_t> bytes;std::shared_ptr<const Texture> texture;bool resolved=false;bool canonical=false;bool hot=false;uint64_t admission_stamp=0;};
     struct ProgramCache {GpuRing::Shader code;bool vertex;std::shared_ptr<const ShaderProgram> program;std::string error;};
     std::vector<ProgramCache> programs_;
     std::shared_ptr<const ShaderProgram> cached_program(const GpuRing::Shader&,bool vertex);
@@ -69,7 +70,14 @@ private:
     std::vector<PlanCache> plans_;
     const std::optional<NativeShaderPlan>& cached_plan(const GpuRing::Shader&,const GpuRing::Shader&,bool depth_only);
     std::vector<TextureCache> textures_;
-    size_t canonical_hits_=0,canonical_saved_=0;
+    // Admission history stores no pixel data and owns no allocation.
+    // A sampled stamp can influence eviction but never authorize a hit.
+    struct TextureGhost {TextureFetch desc{};uint64_t stamp=0;bool valid=false;};
+    std::array<TextureGhost,128> texture_ghosts_{};
+    size_t texture_ghost_next_=0;
+    size_t canonical_hits_=0,canonical_saved_=0,protected_hits_=0;
+    void touch_texture(size_t index);
+    void evict_for(size_t bytes,size_t budget);
     size_t texture_bytes_=0,texture_evictions_=0,frame_bytes_=0,translations_=0,decodes_=0,resolve_hits_=0,null_bindings_=0;
     // Two bounded alternate views: keep a derived texture stable without
     // retaining unbounded old native generations.

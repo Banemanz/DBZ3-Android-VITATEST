@@ -51,6 +51,41 @@ struct Temp {
 };
 }
 int main(int argc,char** argv){
+    {
+        using namespace vita_recomp::render;
+        constexpr uint32_t w=129,h=91;
+        auto base=clear_frame(0xff293b55);
+        ReferenceSurface expected,actual;
+        reference_submit(base,expected,w,h,false);
+        for(uint32_t y=0;y<h;++y)for(uint32_t x=0;x<w;++x){
+            auto i=size_t(y)*w+x;
+            if(x>12&&x<60&&y>4&&y<75){expected.depth[i]=.25f;expected.stencil[i]=3;}
+            if(x>=80&&y>=20){expected.depth[i]=.75f;expected.stencil[i]=9;}
+        }
+        auto seed=make_native_depth_seed(expected,w,h);
+        check(bool(seed)&&seed->geometry.indices.size()==12,"M63 nonuniform depth/stencil compressed to two rectangles");
+        if(seed){
+            auto replay=base;check(prepend_native_depth_seed(replay,*seed),"M63 seed prepends geometry with independent index offsets");
+            reference_submit(base,actual,w,h,false);
+            std::fill(actual.depth.begin(),actual.depth.end(),seed->background.first);
+            std::fill(actual.stencil.begin(),actual.stencil.end(),seed->background.second);
+            reference_submit(replay,actual,w,h,true);
+            bool same_depth=std::equal(expected.depth.begin(),expected.depth.end(),actual.depth.begin(),[](float a,float b){return std::abs(a-b)<2e-6f;});
+            check(same_depth&&expected.stencil==actual.stencil&&expected.color.rgba==actual.color.rgba,
+                  "M63 restored depth/stencil and preserved masked color at odd surface dimensions");
+            auto overlay=clear_frame(0xff5ab8de);for(auto& v:overlay.vertices)v.z=.5f;
+            auto& d=overlay.draws.front();d.depth=Depth::less;d.stencil_front.test=Depth::equal;
+            d.stencil_front.reference=9;d.stencil_back=d.stencil_front;
+            reference_submit(overlay,expected,w,h,true);reference_submit(overlay,actual,w,h,true);
+            check(expected.color.rgba==actual.color.rgba&&expected.stencil==actual.stencil,
+                  "M63 restored state drives subsequent depth/stencil tests");
+            if(argc==2){std::ofstream ppm(std::string(argv[1])+".m63-depth-seed.ppm",std::ios::binary);
+                ppm<<"P6\n"<<w<<" "<<h<<"\n255\n";for(auto c:actual.color.rgba){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}
+                check(bool(ppm),"M63 depth seed reference image");}
+        }
+        for(size_t i=0;i<expected.depth.size();++i)expected.depth[i]=float(i)/float(expected.depth.size());
+        check(!make_native_depth_seed(expected,w,h,64),"M63 high-entropy depth retains bounded reference fallback");
+    }
     Temp tmp;
     constexpr unsigned S=2048;
     std::vector<uint8_t> disc(40*S);
@@ -1893,6 +1928,17 @@ int main(int argc,char** argv){
         check(ring.pump().state==GpuRing::State::idle&&sink.data==std::vector<uint32_t>({1,2,3,4}),
               "DMA U16 8-in-32 byte exchange and draw sink dispatch");
         rejects([&]{ring.initialize(p,5);},"ring reset cannot discard accepted unretired work");
+        // M63: model draw reproducer, odd-sized BE16 triangle strip,
+        // base at the upper halfword, exactly at a mapped page end.
+        sink.done=true;
+        std::vector<uint32_t> strip;
+        for(unsigned i=0;i<473;++i){
+            uint16_t index=uint16_t((i*19+7)%311);strip.push_back(index);
+            mem->store<uint16_t>(v+0x3000-946+i*2,index);
+        }
+        packet(0x22,{0,(473u<<16)|6u,p+0x3000-946,473u|(1u<<30)});
+        check(ring.pump().state==GpuRing::State::idle&&sink.data==strip,
+              "M63 odd U16 upper-halfword mesh DMA exact index strip");
         auto rptr=ring.read_pointer();
         packet(0x58,{3,(p+0x2008)|2,0xabcdef12});
         check(ring.pump().state==GpuRing::State::blocked&&ring.read_pointer()==rptr&&mem->load<uint32_t>(v+0x2008)==0,
@@ -2359,6 +2405,37 @@ int main(int argc,char** argv){
                     check(bool(ppm),"M33 synthetic native-lowering reference image");
                 }
             }
+            // Shader executes only for observably written color or discard.
+            // Depth and stencil survive lowering even for varying W.
+            for(auto& v:p->vertices){const float w=1.f+v.varying[0][0];for(unsigned i=0;i<4;++i)v.position[i]*=w;}
+            Draw depth_draw=d;depth_draw.color_mask=0;f.draws.back()=depth_draw;lowered=f;
+            auto depth_plan=lower_native_draw(f,depth_draw,lowered,native);
+            check(depth_plan==NativeLower::supported&&!native.programmable&&native.color_mask==0,"M63 depth-only shader eliminated for perspective geometry");
+            if(depth_plan==NativeLower::supported){
+                lowered.draws.back()=native;ReferenceSurface a,b;
+                reference_submit(f,a,64,64,false,true);reference_submit(lowered,b,64,64,false,true);
+                bool depth_equal=std::equal(a.depth.begin(),a.depth.end(),b.depth.begin(),[](float x,float y){return std::abs(x-y)<2e-6f;});
+                check(a.color.rgba==b.color.rgba&&depth_equal&&a.stencil==b.stencil&&a.writes==b.writes,
+                      "M63 depth-only lowering matches every color/depth/stencil/write plane");
+            }
+            for(auto& v:p->vertices){float w=v.position[3];for(auto& x:v.position)x/=w;}
+            f.draws.back()=d;
+            auto partial=decode_program(shader({
+                1u|(2u<<12)|(1u<<16),0x2000u,0,
+                1u|(2u<<12)|(1u<<19)|(1u<<28),0x0002f688u,0x4000u,
+                write_export|(7u<<16)|retain,0,(2u<<16)|(2u<<8)|maxv|(3u<<30)}),false,error);
+            if(partial){
+                p->pixel=partial;Draw masked=d;masked.color_mask=7;masked.blend_word=0x00010101;
+                f.draws.back()=masked;lowered=f;
+                const auto mr=lower_native_draw(f,masked,lowered,native,{},nullptr);
+                check(mr==NativeLower::supported,"M63 partial RGB export with independent additive blend lowers without alpha");
+                if(mr==NativeLower::supported){lowered.draws.back()=native;
+                    check(reference_draw(f,64,64)==reference_draw(lowered,64,64),"M63 masked partial export preserves destination alpha and RGB");}
+                masked.blend_word=0x00010706;
+                check(lower_native_draw(f,masked,lowered,native,{},nullptr)==NativeLower::unsupported,
+                    "M63 partial RGB export cannot bypass source-alpha dependency");
+                p->pixel=single;f.draws.back()=d;
+            }else check(false,"M63 partial RGB fixture decodes");
             p->vertices.back().position[3]=2;
             check(lower_native_draw(f,d,lowered,native)==NativeLower::unsupported,"M33 varying W cannot lower to stock shader");
             HybridValidity planes{true,true,false};
@@ -3424,6 +3501,63 @@ int main(int argc,char** argv){
         }
         check(render_storage_stats().used==before.used&&render_storage_stats().largest_free==before.largest_free,
               "M47 fragmented pool restores contiguous free span");
+    }
+    {
+        using namespace render;
+        // Reused 8 MiB set plus a scan stream that exceeds the entire budget.
+        // An LRU would lose every hot identity on each pass. One changing
+        // address is deliberate: admission cannot use descriptor identity
+        // alone, and external leases must retain old pixels.
+        constexpr unsigned hot=8,extent=512*512*4;
+        GuestMemory mem((hot+1)*extent+65536);
+        PhysicalArena physical(mem);GpuRing ring(mem,physical);
+        auto v=physical.allocate((hot+1)*extent,4,0,0xffffffff,4096);
+        auto pa=physical.physical_address(v);
+        XenosDrawBridge bridge;std::array<TextureFetch,hot+1> fetch{};
+        std::array<std::shared_ptr<const Texture>,hot> held{};
+        std::vector<uint32_t> raw(extent/4);
+        for(unsigned i=0;i<=hot;++i){
+            auto& d=fetch[i];d.physical=pa+i*extent;d.width=d.height=d.pitch=512;d.format=TextureFormat::rgba8;d.swizzle=0x688;
+            raw.assign(raw.size(),0xff112200u+i);mem.write(v+i*extent,raw.data(),extent);
+            if(i<hot)held[i]=bridge.scanout(ring,d);
+        }
+        for(unsigned i=0;i<hot;++i)bridge.scanout(ring,fetch[i]);
+        bool exact=true;unsigned cold=0;
+        for(unsigned pass=0;pass<4;++pass){
+            for(unsigned j=0;j<29;++j){
+                raw[0]=0xffc00000u+(++cold);mem.write(v+hot*extent,raw.data(),extent);
+                auto image=bridge.scanout(ring,fetch[hot]);exact&=image->rgba[0]==raw[0];
+            }
+            for(unsigned i=0;i<hot;++i)exact&=bridge.scanout(ring,fetch[i])==held[i];
+        }
+        check(exact&&bridge.texture_decodes()==hot+cold&&bridge.texture_protected_hits()>=4*hot&&
+              bridge.cached_texture_bytes()<=20*1024*1024,
+              "M63 protected cache survives 116 MiB scan and maintains immutable hot identity");
+    }
+    {
+        using namespace render;
+        // M62 observed a repeated 40-image scan exceeding the byte
+        // budget with no resident hits. Synthetic over-budget cycles
+        // must begin preserving recurring identities by the third pass.
+        constexpr unsigned count=24,extent=512*512*4;
+        GuestMemory mem(count*extent+65536);PhysicalArena physical(mem);GpuRing ring(mem,physical);
+        auto v=physical.allocate(count*extent,4,0,0xffffffff,4096);auto pa=physical.physical_address(v);
+        XenosDrawBridge bridge;std::array<TextureFetch,count> fetch{};
+        std::vector<uint32_t> pixels(extent/4);bool exact=true;size_t second=0,third=0;
+        for(unsigned i=0;i<count;++i){
+            auto& d=fetch[i];d.physical=pa+i*extent;d.width=d.height=d.pitch=512;d.format=TextureFormat::rgba8;d.swizzle=0x688;
+            std::fill(pixels.begin(),pixels.end(),0xff121200u+i);
+            mem.write(v+i*extent,pixels.data(),extent);
+        }
+        for(unsigned pass=0;pass<4;++pass){
+            auto before=bridge.texture_decodes();
+            for(unsigned i=0;i<count;++i)exact&=bridge.scanout(ring,fetch[i])->rgba[0]==0xff121200u+i;
+            if(pass==1)second=bridge.texture_decodes()-before;
+            if(pass==2)third=bridge.texture_decodes()-before;
+        }
+        check(exact&&second<=count&&third<=count-8&&bridge.texture_protected_hits()>=16,
+              "M63 recurring over-budget cyclic working set recovers at least eight hits per pass");
+        std::printf("M63 cyclic cache: cold=%u second=%zu third=%zu total=%zu protected=%zu\n",count,second,third,bridge.texture_decodes(),bridge.texture_protected_hits());
     }
     {
         using namespace render;

@@ -40,6 +40,8 @@ struct ShaderProgram {
         std::array<DecodedOperand,3> sources{};
         uint8_t vop=0,sop=0,vm=0,sm=0,maskv=0,masks=0;
         bool export_value=false;
+        bool scalar_live=true;
+        uint8_t source_read_mask=7;
     };
     // Decode resource operands once, including full/mini vertex fetch
     // state and signed offsets. These remain independent of dynamic index.

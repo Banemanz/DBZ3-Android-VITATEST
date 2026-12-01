@@ -45,11 +45,20 @@ WINDOW_STORE = re.compile(
     r"[ \t]*REX_STORE_U(?P<bits>8|16|32|64)\(ctx\.(?P<base>r(?:[0-9]|[12][0-9]|3[01]))\.u32 \+ "
     r"(?P<offset>-?\d+), (?P<value>ctx\.r(?:[0-9]|[12][0-9]|3[01])\.[us](?:8|16|32|64))\);[ \t]*")
 
+# A straight-line integer assignment cannot observe memory/guest scheduling.
+# Do not carry a token over a write to its base, or a call, branch, label,
+# MMIO, unknown expression, signed division, or any possible memory access.
+PURE_REG = r"ctx\.r(?:[0-9]|[12][0-9]|3[01])\.[us](?:8|16|32|64)"
+PURE_ATOM = rf"(?:{PURE_REG}|-?(?:0[xX][0-9a-fA-F]+|[0-9]+)(?:[uUlL]{{0,3}}))"
+PURE_ASSIGN = re.compile(rf"[ \t]*(?P<dst>{PURE_REG})\s*=\s*{PURE_ATOM}(?:\s*(?:[+&|^-])\s*{PURE_ATOM})?;[ \t]*")
+
 def window_rewrites(body, original):
     """Fuse >=3 consecutive RAM operations; return local nonoverlapping edits."""
     run, edits = [], []
+    bridges = 0
     stats = collections.Counter()
     def flush():
+        nonlocal bridges
         if len(run) >= 3:
             lo = min(int(m["offset"]) for _, _, m, _ in run)
             hi = max(int(m["offset"])+int(m["bits"])//8 for _, _, m, _ in run)
@@ -73,8 +82,10 @@ def window_rewrites(body, original):
                 edits.append((a,b,prologue+"".join(changed)+"\n\t}"))
                 stats["ram_windows"] += 1
                 stats["ram_window_operations"] += len(run)
+                stats["ram_window_bridged_assignments"] += sum(1 for a,b in zip(run,run[1:]) for line in body[a[1]:b[0]].splitlines() if PURE_ASSIGN.fullmatch(line))
                 stats["ram_window_page_walks_avoided"] += len(run)-1
         run.clear()
+        bridges = 0
     pos = 0
     boundary = True
     for line in body.splitlines(keepends=True):
@@ -88,12 +99,18 @@ def window_rewrites(body, original):
             if run and (m["base"] != run[-1][2]["base"] or len(run)>=64):
                 flush()
             run.append((pos,end,m,store))
+            bridges=0
             # Writing the address register terminates the window AFTER the
             # load. All preceding addresses still refer to the old base.
             if not store and m["dst"].startswith("ctx."+m["base"]+"."):
                 flush()
         elif line.strip() or (original[pos:end].strip() and not original[pos:end].lstrip().startswith("//")):
-            flush()
+            pure=PURE_ASSIGN.fullmatch(body[pos:end])
+            if (run and boundary and pure and bridges<12 and original[pos:end]==body[pos:end]
+                    and not pure["dst"].startswith("ctx."+run[-1][2]["base"]+".")):
+                bridges+=1
+            else:
+                flush()
         if line.strip():
             boundary = line.rstrip().endswith((";", "{", "}", ":"))
         pos += len(line)

@@ -274,6 +274,15 @@ struct ReferenceSurface {
     // bits8..15 stencil write bits. Used by physical EDRAM backing.
     std::vector<uint16_t> writes;
 };
+// Exact representative-depth reconstruction using integer pixel-aligned
+// rectangles. Bounded complexity; dense/sloped depth returns no plan.
+struct NativeDepthSeed {
+    std::pair<float,uint8_t> background;
+    Frame geometry;
+};
+std::optional<NativeDepthSeed> make_native_depth_seed(const ReferenceSurface&,uint32_t w,uint32_t h,
+    size_t rectangle_limit=4096);
+bool prepend_native_depth_seed(Frame&,const NativeDepthSeed&);
 void reference_submit(const Frame&,ReferenceSurface&,uint32_t w,uint32_t h,bool preserve,bool track_writes=false,bool metadata_only=false,bool track_color=false,bool compile_fragments=true,unsigned raster_workers=3);
 // Bounded exact memoization for expensive programmable draw packets. Cache
 // input planes only when consumed, and replay the independently rasterized

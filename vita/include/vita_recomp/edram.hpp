@@ -197,6 +197,7 @@ private:
     FILE* log_=nullptr;
     uint64_t draw_us_=0,submit_us_=0,resolve_us_=0,present_us_=0;
     unsigned timed_frames_=0,sync_calls_=0;
+    size_t last_diag_decodes_=0,last_diag_resolve_hits_=0,last_diag_submissions_=0;
     size_t address_free_events_=0,address_free_pending_=0;
     unsigned resolve_trace_frame_=~0u;
     std::array<unsigned,2> black_scanout_{},scanout_count_{};

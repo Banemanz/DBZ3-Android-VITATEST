@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Owner-local whole-AOT compiler: no profiles and no generated assets in Git.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+: "${VITASDK:?Set pinned VitaSDK}"
+: "${VITA_REXSDK:?Set pinned ReXGlue SDK}"
+: "${1:?Usage: compile-armv7-aot.sh SCHEDULED BASE_OBJECTS NEW_DIR [HOOK_OVERLAY]}"
+: "${2:?Pass previous complete object inventory}"
+: "${3:?Pass new private output directory}"
+src=$(realpath "$1"); base=$(realpath "$2"); out=$(realpath -m "$3")
+[[ ! -e "$out" && "$out/" != "$src/"* && "$out/" != "$base/"* ]] || { echo "Output must be new and outside inputs" >&2; exit 1; }
+overlay=()
+if [[ -n "${4:-}" ]]; then overlay=(--overlay "$(realpath "$4")"); fi
+jobs=${VITA_AUDIT_JOBS:-4}
+[[ "$jobs" =~ ^[1-9][0-9]*$ ]] && (( jobs <= 16 )) || { echo "Invalid job count" >&2; exit 1; }
+opt=${VITA_AOT_OPT:-2}
+[[ "$opt" == 2 || "$opt" == 3 || "$opt" == s ]] || { echo "Invalid AOT optimization tier" >&2; exit 1; }
+mkdir -p "$(dirname "$out")"
+work=$(mktemp -d "$(dirname "$out")/.armv7-aot-XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+python3 tools/vita/optimize_armv7_aot.py "$src" "$work/source" "${overlay[@]}" --report "$work/report.json"
+python3 tools/vita/prepare_sdk_headers.py "$VITA_REXSDK" "$work/sdk-headers"
+mkdir "$work/objects"
+export AOT_CXX="$VITASDK/bin/arm-vita-eabi-g++" AOT_NM="$VITASDK/bin/arm-vita-eabi-nm" AOT_SIZE="$VITASDK/bin/arm-vita-eabi-size"
+export AOT_HEADERS="$work/sdk-headers" AOT_INC="$PWD/vita/include" AOT_SIMDE="$VITA_REXSDK/thirdparty/simde" AOT_OUT="$work/objects" AOT_BASE="$base" AOT_OPT="$opt"
+shopt -s nullglob
+files=("$work/source"/*_init.cpp "$work/source"/*_recomp.*.cpp)
+(( ${#files[@]} > 1 )) || exit 1
+for f in "${files[@]}"; do test -f "$base/$(basename "$f").o"; done
+printf '%s\0' "${files[@]}" | xargs -0 -P "$jobs" -n1 bash -c '
+    set -euo pipefail
+    f=$1; name=$(basename "$f"); target="$AOT_OUT/$name.o"
+    "$AOT_CXX" -std=c++23 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
+        -O"$AOT_OPT" -ffunction-sections -fdata-sections -ffp-contract=off -fno-strict-aliasing -Wno-psabi \
+        -I "$AOT_INC" -isystem "$AOT_HEADERS" -isystem "$AOT_SIMDE" -c "$f" -o "$target.part"
+    for variant in before after; do
+        object="$AOT_BASE/$name.o"; [[ "$variant" == before ]] || object="$target.part"
+        "$AOT_NM" --defined-only -g -P "$object" | awk '\''$1 ~ /^(sub_|__imp__|__save|__rest)/ {print $1,$2}'\'' | LC_ALL=C sort > "$target.$variant"
+    done
+    diff "$target.before" "$target.after"
+    rm "$target.before" "$target.after"
+    mv "$target.part" "$target"
+    "$AOT_SIZE" "$AOT_BASE/$name.o" "$target"
+    echo "PASS $name"
+' _
+mv "$work" "$out"
+trap - EXIT
+echo "Whole-AOT object cache: $out/objects"

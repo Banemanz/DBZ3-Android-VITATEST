@@ -85,6 +85,14 @@ if [[ "${VITA_TEST_SIMDE_NEON:-0}" == 1 ]]; then
     "$CXX" "${FLAGS[@]}" "${NEON_OBJECTS[@]}" vita/tests/test_loader.cpp "${CODEC_LIBS[@]}" -o "$OUT/host-loader-neon"
     "$OUT/host-loader-neon" "$OUT/host-neon-screen.ppm"
 fi
+# Whole-AOT runtime dispatch: compare dense/sparse exact addresses, holes,
+# root boundaries, unaligned targets and transactional install/extend.
+"$CXX" "${FLAGS[@]}" vita/tests/test_dispatch_index.cpp vita/src/guest_memory.cpp -o "$OUT/test-dispatch-index"
+"$OUT/test-dispatch-index"
+# Decode vertex/fragment ALU operands once; compare bitwise against
+# dynamic issue decoding for diverse source/relative address encodings.
+"$CXX" "${FLAGS[@]}" "${OBJECTS[@]}" vita/tests/test_shader_issues.cpp "${CODEC_LIBS[@]}" -o "$OUT/test-shader-issues"
+"$OUT/test-shader-issues"
 python3 -m unittest discover -s vita/tests -p 'test_*.py' -v
 
 "$CXX" "${FLAGS[@]}" -Droundevenf=vita_test_roundevenf -c vita/src/armv7_math.cpp -o "$OUT/armv7-math.o"

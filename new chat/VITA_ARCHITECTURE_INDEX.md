@@ -1,6 +1,8 @@
-# Vita native architecture: source-of-truth index (M59)
+# Vita native architecture: source-of-truth index (M60)
 
 Read this before rediscovering the stack.
+
+**M60:** [M60_WHOLE_AOT_ARMV7_OPTIMIZER.md](M60_WHOLE_AOT_ARMV7_OPTIMIZER.md) — independent whole-AOT ARMv7 normalization, all-unit optimized compile with symbol checks, exact indexed dispatch, cached shader ALU metadata, and corrected per-window evidence.
 
 **M59:** [M59_COMPACT_TEXTURE_INGEST_AND_FUSED_SCANOUT.md](M59_COMPACT_TEXTURE_INGEST_AND_FUSED_SCANOUT.md) — M58.1 trace through 2640, 19 device-gated compact texture profiles, native descriptor composition, byte-storage flight leases, single-pass RGBA and direct scanout, padding-aware identity, cadence and grid failure diagnostics, streaming hardware benchmark and source reference map.
 

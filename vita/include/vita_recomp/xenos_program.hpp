@@ -29,6 +29,18 @@ struct ShaderResult {
 struct ShaderProgram {
     struct Op {uint32_t a,b,c;bool fetch;};
     struct Clause {uint16_t first;uint8_t count,condition,kind;bool end;};
+    // Static operand interpretation is independent of live registers and
+    // constants. Vertex shaders and reference fragments repeatedly issue these against
+    // thousands of inputs; decode once, preserve predicate/address state at runtime.
+    struct DecodedOperand {
+        uint8_t raw=0,swizzle=0;
+        bool temporary=false,relative=false,absolute=false,negative=false;
+    };
+    struct DecodedIssue {
+        std::array<DecodedOperand,3> sources{};
+        uint8_t vop=0,sop=0,vm=0,sm=0,maskv=0,masks=0;
+        bool export_value=false;
+    };
     bool vertex=false,requires_vertex_patch=false,may_discard=false;
     uint16_t varying_mask=0;
     // Conservative mask of interpolators possibly read before a guaranteed full overwrite.
@@ -37,6 +49,7 @@ struct ShaderProgram {
     uint32_t texture_mask=0;
     std::vector<Clause> clauses;
     std::vector<Op> ops;
+    std::vector<DecodedIssue> decoded_issues;
 };
 std::shared_ptr<const ShaderProgram> decode_program(const GpuRing::Shader&,bool vertex,std::string& error,bool audit_unpatched=false);
 ShaderUniforms shader_uniforms(const GpuRing&,bool vertex);

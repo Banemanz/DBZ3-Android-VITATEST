@@ -30,15 +30,33 @@ public:
     // are kept in their respective domains. Hooks may override entries at
     // setup time. The sorted table avoids reserving a giant flat address range.
     bool install(const Mapping* entries, size_t count) {
-        if (!count) { functions_.clear(); return true; }
-        if (!entries) return false;
+        if (!count) { functions_.clear(); dispatch_ = {}; return true; }
+        if (!entries || count > UINT32_MAX) return false;
         std::vector<Mapping> candidate(entries, entries + count);
         std::sort(candidate.begin(), candidate.end(),
                   [](auto a, auto b){return a.guest < b.guest;});
         for (size_t i = 0; i < count; ++i)
             if (!candidate[i].guest || (candidate[i].guest & 3) || !candidate[i].host ||
                 (i && candidate[i-1].guest == candidate[i].guest)) return false;
+        // Each occupied 4 MiB region gets a compact immutable page-boundary
+        // index. No per-call allocation, mutation, guess or hash collision.
+        // The final sparse bucket contains the exact sorted guest addresses.
+        decltype(dispatch_) directory;
+        for (size_t begin=0; begin<count;) {
+            const auto root=candidate[begin].guest >> root_shift;
+            size_t end=begin+1;
+            while(end<count && candidate[end].guest>>root_shift==root) ++end;
+            auto index=std::make_unique<DispatchIndex>();
+            size_t cursor=begin;
+            for(size_t bucket=0;bucket<=buckets_per_root;++bucket){
+                while(cursor<end && ((candidate[cursor].guest & root_mask)>>bucket_shift)<bucket) ++cursor;
+                (*index)[bucket]=cursor;
+            }
+            directory[root]=std::move(index);
+            begin=end;
+        }
         functions_.swap(candidate);
+        dispatch_.swap(directory);
         return true;
     }
     // Add setup-time runtime exports without replacing previously installed
@@ -51,9 +69,21 @@ public:
         return install(candidate.data(),candidate.size());
     }
     Function lookup(uint32_t a) const noexcept {
-        auto it = std::lower_bound(functions_.begin(), functions_.end(), a,
+        if (a & 3) return nullptr;
+        const auto& root=dispatch_[a >> root_shift];
+        if(!root) return nullptr;
+        const auto bucket=(a & root_mask)>>bucket_shift;
+        const size_t first=(*root)[bucket],last=(*root)[bucket+1];
+        // Usually 0-3 entries (256-byte ranges). Larger buckets are still
+        // correct and bounded by the original binary-search algorithm.
+        if(last-first<=8){
+            for(size_t i=first;i<last;++i)
+                if(functions_[i].guest==a)return functions_[i].host;
+            return nullptr;
+        }
+        auto it = std::lower_bound(functions_.begin()+first, functions_.begin()+last, a,
                            [](const Mapping& m, uint32_t v){return m.guest < v;});
-        return it != functions_.end() && it->guest == a ? it->host : nullptr;
+        return it != functions_.begin()+last && it->guest == a ? it->host : nullptr;
     }
     // Called from generated function prologues. The token serializes the
     // counter across guest threads; no native timer interrupts guest code.
@@ -75,7 +105,12 @@ public:
         f(ctx,token());
     }
 private:
+    static constexpr unsigned root_shift=22,bucket_shift=8;
+    static constexpr uint32_t root_mask=(uint32_t(1)<<root_shift)-1;
+    static constexpr size_t buckets_per_root=size_t(1)<<(root_shift-bucket_shift);
+    using DispatchIndex=std::array<uint32_t,buckets_per_root+1>;
     std::vector<Mapping> functions_;
+    std::array<std::unique_ptr<DispatchIndex>,1024> dispatch_{};
     Checkpoint checkpoint_=nullptr;
     unsigned calls_=0;
     SiteCheckpoint site_checkpoint_=nullptr;

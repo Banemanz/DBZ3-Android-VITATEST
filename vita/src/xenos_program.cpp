@@ -66,6 +66,25 @@ bool validate_op(ShaderProgram& p,const ShaderProgram::Op& i,std::string& error,
     if(p.vertex&&((vop>=24&&vop<=27)||(sop>=35&&sop<=39)))return fail("vertex pixel kill");
     return true;
 }
+ShaderProgram::DecodedIssue decode_issue(const ShaderProgram::Op& i){
+    ShaderProgram::DecodedIssue issue{};
+    if(i.fetch)return issue;
+    issue.vop=(i.c>>24)&31;issue.sop=i.a>>26;issue.vm=(i.a>>16)&15;issue.sm=(i.a>>20)&15;
+    issue.export_value=i.a&0x8000;
+    issue.maskv=issue.export_value?issue.vm&~issue.sm:issue.vm;
+    issue.masks=issue.export_value?issue.sm&~issue.vm:issue.sm;
+    unsigned previous_constants=0;
+    for(unsigned n=0;n<3;++n){
+        auto& operand=issue.sources[n];
+        operand.raw=(i.c>>(16-8*n))&255;operand.swizzle=(i.b>>(16-8*n))&255;
+        operand.temporary=(i.c>>(31-n))&1;
+        operand.relative=!operand.temporary&&bool((i.b>>(previous_constants?30:31))&1)&&bool(i.b&(1u<<29));
+        operand.absolute=operand.temporary?bool(operand.raw&128):bool(i.a&128);
+        operand.negative=(i.b>>(26-n))&1;
+        previous_constants+=!operand.temporary;
+    }
+    return issue;
+}
 void write_fetch(ShaderVec& dst,const ShaderVec& src,unsigned sw){
     for(unsigned j=0;j<4;++j){
         unsigned c=(sw>>(3*j))&7;
@@ -140,6 +159,8 @@ std::shared_ptr<const ShaderProgram> decode_program(const GpuRing::Shader& words
         }
         p->input_read_mask=read;
     }
+    p->decoded_issues.reserve(p->ops.size());
+    for(const auto& i:p->ops)p->decoded_issues.push_back(decode_issue(i));
     return p;
 }
 uint32_t active_texture_mask(const ShaderProgram& p,const ShaderUniforms& u) noexcept{
@@ -178,6 +199,7 @@ ShaderResult execute_program(const ShaderProgram& p,const ShaderBindings& bindin
     int address=0;
     uint32_t last_index=0,last_slot=0,last_stride=0;
     float previous=0;
+    const bool prepared_issue=p.decoded_issues.size()==p.ops.size()&&!p.decoded_issues.empty();
     auto constant=[&](int n,unsigned c){return n>=0&&n<512?u.values[unsigned(n)][c]:0.f;};
     for(const auto& clause:p.clauses){
         unsigned kind=clause.kind&3;bool cond=(clause.kind&4)!=0;
@@ -209,17 +231,25 @@ ShaderResult execute_program(const ShaderProgram& p,const ShaderBindings& bindin
                 write_fetch(r[(i.a>>12)&63],val,i.b&4095);continue;
             }
             if((i.b&(1u<<28))&&predicate!=bool((i.b>>27)&1))continue;
-            unsigned vop=(i.c>>24)&31,sop=i.a>>26,vm=(i.a>>16)&15,sm=(i.a>>20)&15;
-            bool ex=i.a&0x8000;unsigned maskv=ex?vm&~sm:vm,masks=ex?sm&~vm:sm;
-            auto temp=[&](unsigned n){return bool((i.c>>(31-n))&1);};
-            auto raw=[&](unsigned n){return (i.c>>(16-8*n))&255;};
-            auto sw=[&](unsigned n){return (i.b>>(16-8*n))&255;};
-            auto neg=[&](unsigned n){return bool((i.b>>(26-n))&1);};
+            // Shared interpreter arithmetic and write order remain the
+            // oracle. Only the simple bit-field interpretation is cached.
+            ShaderProgram::DecodedIssue decoded{};
+            const auto* issue=prepared_issue?&p.decoded_issues[clause.first+ni]:&(decoded=decode_issue(i));
+            const unsigned vop=issue->vop,sop=issue->sop,vm=issue->vm,sm=issue->sm;
+            const bool ex=issue->export_value;
+            const unsigned maskv=issue->maskv,masks=issue->masks;
+            auto sw=[&](unsigned n){return unsigned(issue->sources[n].swizzle);};
+            auto neg=[&](unsigned n){return issue->sources[n].negative;};
             auto cidx=[&](unsigned n){
+                // Scalar constant-pair operations explicitly address a
+                // constant even when the raw temporary flag is unusual;
+                // preserve their original relative-bit rule exactly.
+                const auto& operand=issue->sources[n];
+                if(!operand.temporary)return int(operand.raw)+(operand.relative?address:0);
                 unsigned preceding=0;
-                for(unsigned j=0;j<n;++j)preceding+=!temp(j);
-                bool rel=(i.b>>(preceding?30:31))&1;
-                return int(raw(n))+((rel&&(i.b&(1u<<29)))?address:0);
+                for(unsigned j=0;j<n;++j)preceding+=!issue->sources[j].temporary;
+                const bool rel=(i.b>>(preceding?30:31))&1;
+                return int(operand.raw)+((rel&&(i.b&(1u<<29)))?address:0);
             };
             // Resolve register/constant pointers, modifiers and swizzles
             // once per issued ALU, rather than once for each scalar lane.
@@ -229,14 +259,14 @@ ShaderResult execute_program(const ShaderProgram& p,const ShaderBindings& bindin
             const ShaderVec zero{};
             Source sources[3];
             for(unsigned n=0;n<3;++n){
-                const auto index=raw(n);
+                const auto& operand=issue->sources[n];
                 const ShaderVec* values;
-                if(temp(n))values=&r[index&63];
+                if(operand.temporary)values=&r[operand.raw&63];
                 else{
-                    const int ci=cidx(n);
+                    const int ci=int(operand.raw)+(operand.relative?address:0);
                     values=ci>=0&&ci<512?&u.values[unsigned(ci)]:&zero;
                 }
-                sources[n]={values,sw(n),bool(temp(n)?index&128:i.a&128),neg(n)};
+                sources[n]={values,operand.swizzle,operand.absolute,operand.negative};
             }
             auto src=[&](unsigned n,unsigned lane){
                 const auto& source=sources[n];

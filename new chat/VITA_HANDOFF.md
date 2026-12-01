@@ -2409,3 +2409,8 @@ are M59.1. Latest owner log to 4,393 frames demonstrates major late
 fallback/texture thrashing signal, not proven codec causality. Run exact
 and Preview4 privately, preserve original-disc gate. Use the profile
 compiler script to recompile only matched hot functions from new logs.
+
+
+## M60 whole-AOT continuation
+
+Read [M60_WHOLE_AOT_ARMV7_OPTIMIZER.md](M60_WHOLE_AOT_ARMV7_OPTIMIZER.md) first. All 45 owner-local AOT units compiled with preserved guest symbol inventories. No profile needed; new sparse dispatch and predecoded shader issue paths passed independent differentials. AOT TEXT grew ~4.69 MiB at -O2; test compact tier if memory/cache regresses. Latest M59.1 texture decode figures are cumulative, XMA decode was idle, and GPU waits still dominate a substantial fraction of wall. No console FPS or in-game model correctness claim.

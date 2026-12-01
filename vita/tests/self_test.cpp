@@ -957,8 +957,24 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
             t.expect("KfAcquireSpinLock records PCR and raises IRQL",arg(0xb1,{spin})==0&&
                 km->load<uint32_t>(spin)==th.pcr&&km->load<uint8_t>(th.pcr+0x18)==2);
             t.expect("try spinlock refuses same owner",arg(0xae,{spin})==0);
+            // Non-blocking imports must work at elevated IRQL. Blocking
+            // imports must still reject before accessing the object args.
+            auto rejected=[&](uint16_t id){
+                try{(void)arg(id,{});}catch(const std::runtime_error& e){
+                    return std::string(e.what())=="blocking import in guest critical region";
+                }
+                return false;
+            };
+            t.expect("nonblocking kernel import under raised IRQL",arg(0x66,{})==1);
+            t.expect("IRQL guard retains blocking import set",rejected(0x5a)&&rejected(0xaf)&&rejected(0xb0)&&
+                rejected(0xfd)&&rejected(0xfe)&&rejected(0xfc)&&rejected(0x101)&&rejected(0x125));
             arg(0xb4,{spin,0});
             t.expect("spinlock release restores IRQL",km->load<uint32_t>(spin)==0&&km->load<uint8_t>(th.pcr+0x18)==0);
+            {
+                auto hold=rex::thread::global_critical_region::AcquireDirect();
+                t.expect("native guest global lock guard retains wait",rejected(0xfd));
+                t.expect("nonblocking import under guest global lock",arg(0x66,{})==1);
+            }
             t.expect("IRQL raise returns previous level",arg(0x85,{})==0&&arg(0xae,{spin})==1);
             arg(0x89,{spin});arg(0xb3,{0});
             t.expect("raised spinlock release keeps independent IRQL",km->load<uint32_t>(spin)==0&&km->load<uint8_t>(th.pcr+0x18)==0);

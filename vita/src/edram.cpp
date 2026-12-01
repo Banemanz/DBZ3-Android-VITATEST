@@ -1208,6 +1208,13 @@ bool EdramBridge::present(const GpuRing& r,uint32_t physical,uint32_t w,uint32_t
             unsigned(resolve_us_/timed_frames_),unsigned(present_us_/timed_frames_),unsigned(texture_decodes()),unsigned(resolved_texture_hits()),
             (unsigned long long)(presents_>1?wall_us_/timed_frames_:0),
             (unsigned long long)(wait_us_/timed_frames_),sync_calls_,unsigned(submissions_),unsigned(pending_.null_texture_bindings()),unsigned(observed));
+        // The established totals are cumulative since boot, not rates.
+        // Record actual deltas separately to avoid misreading steady
+        // texture-cache hits as per-frame decoder work.
+        std::fprintf(log_,"GPU FRAME WINDOW frames=%u decode_delta=%u resolve_hit_delta=%u submission_delta=%u\n",
+            timed_frames_,unsigned(texture_decodes()-last_diag_decodes_),
+            unsigned(resolved_texture_hits()-last_diag_resolve_hits_),unsigned(submissions_-last_diag_submissions_));
+        last_diag_decodes_=texture_decodes();last_diag_resolve_hits_=resolved_texture_hits();last_diag_submissions_=submissions_;
         const auto lazy=r.deferred_stats();
         std::fprintf(log_,"GPU TEX WORKING SET entries=%u evictions=%u bytes=%u\n",
             unsigned(pending_.cached_texture_count()),unsigned(pending_.texture_evictions()),unsigned(pending_.cached_texture_bytes()));

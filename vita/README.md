@@ -2344,3 +2344,14 @@ reduced GXM graph; full-resolution numerical gates are unchanged and
 unsupported cases retain reference software rendering. Texture cache
 entries increased to 128 within unchanged byte limits. No gameplay
 FPS or graphics-correctness claim until tested on Vita/Vita3K.
+
+### M60 whole-AOT ARMv7 optimization
+
+[Compiler and continuation reference](../new%20chat/M60_WHOLE_AOT_ARMV7_OPTIMIZER.md):
+all 45 owner-generated units optimized independently of user logs, conservative
+PPC word rotation and integer CR-branch normalization, preserved hooks and
+symbol inventory. Native call lookup uses a sparse exact bucket directory;
+nonblocking imports skip unnecessary lock eligibility checks; validated shader
+ALU descriptors are decoded once. All private source/object caches stay local.
+Host tests pass; -O2 adds ~4.69 MiB AOT TEXT and hardware performance remains
+unverified. For compact builds use VITA_AOT_OPT=s.

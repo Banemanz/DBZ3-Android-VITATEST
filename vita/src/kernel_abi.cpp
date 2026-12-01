@@ -693,14 +693,16 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
     if(!cur.pcr)throw std::logic_error("kernel ABI requires initialized guest thread");
     r={};
     const auto irql=cur.pcr+0x18;
-    // Blocking while holding a raised-IRQL spinlock would deadlock the
-    // cooperative executor; decline invalid waits instead of switching.
-    if(memory_.load<uint8_t>(irql)>=2||guest_global_lock_held()){
-        switch(id){
+    // Only imports that may switch/park require this guard. Previously
+    // every import did a guest PCR read plus a Vita emulated TLS lookup,
+    // then discarded the result for non-blocking calls. Keep the exact
+    // existing blocking set and ordering; never bypass its lock/IRQL check.
+    switch(id){
         case 0x5a:case 0xaf:case 0xb0:case 0xfd:case 0xfe:case 0xfc:case 0x101:case 0x125:
-            throw std::runtime_error("blocking import in guest critical region");
+            if(memory_.load<uint8_t>(irql)>=2||guest_global_lock_held())
+                throw std::runtime_error("blocking import in guest critical region");
+            break;
         default:break;
-        }
     }
     KernelObjects::Result object_result;
     if(objects_.invoke(id,a,object_result)||rtl_.invoke(id,a,object_result)){r={object_result.value,object_result.writes_r3};return true;}

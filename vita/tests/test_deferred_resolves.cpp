@@ -266,6 +266,36 @@ void physical_color_generations(){
     check(threw&&retry.projected_count()==1&&!fail->cpu_resident(),"failed archive retains generation");
     retry.materialize_range(0,target_tiles(t));check(retry.read(0,0)==0xff654321&&retry.projected_count()==0,"archive retry exact");
 }
+void masked_native_projection(){
+    const TargetSpec t{0,512,80,80,16,2};
+    EdramBacking backing;
+    auto copies=std::make_shared<unsigned>(0);
+    const auto pixel=uint32_t(12*t.width+9);
+    for(unsigned sample=0;sample<4;++sample)
+        backing.write(edram_sample_address(t,false,9,12,sample),0xff112200u+sample,~0u,0);
+    std::vector<uint8_t> masks(size_t(t.width)*t.height,0);
+    masks[pixel]=2; // update green only; old per-sample R stays distinct
+    auto a=lazy_pattern(t.width,t.height,1,copies),b=lazy_pattern(t.width,t.height,2,copies);
+    check(backing.publish_color(t,a,masks)&&*copies==0,"masked archive lazy");
+    bool full=true;
+    check(backing.prepare_color(t,&full)==a&&!full&&*copies==0,"partial sample-zero seed remains native");
+    check(!backing.prepare_color(t),"partial is not all-sample seed");
+    check(backing.publish_color(t,b,masks)&&*copies==0,"same mask replaces producer without reading old surface");
+    auto want=pattern(t.width,t.height,2)->rgba[pixel];
+    for(unsigned sample=0;sample<4;++sample)
+        check(backing.read(edram_sample_address(t,false,9,12,sample),0)==
+              (((0xff112200u+sample)&~0xff00u)|(want&0xff00u)),"masked read retains sample-specific channels");
+    check(*copies==1,"one native observation for four samples");
+    backing.materialize_range(t.color_base,target_tiles(t));
+    for(unsigned sample=0;sample<4;++sample)
+        check(backing.read(edram_sample_address(t,false,9,12,sample),0)==
+              (((0xff112200u+sample)&~0xff00u)|(want&0xff00u)),"masked materialization parity");
+    // A superseting full generation can erase a previously unobserved mask.
+    auto c=lazy_pattern(t.width,t.height,3,copies);
+    check(backing.publish_color(t,c,masks),"mask reinstall");
+    auto d=lazy_pattern(t.width,t.height,4,copies);
+    check(backing.publish_color(t,d)&&*copies==1,"full overwrite retires masked native source");
+}
 void tile_ownership(){
     const TargetSpec msaa{0,1024,80,80,32,2};
     // 4x 80x32 and 1x 160x64 cover identical physical words.
@@ -350,11 +380,11 @@ void native_archive_roundtrip(){
     eager.discard(spec);native.discard(spec);
     eager.restore_edram_target(alias);native.restore_edram_target(alias);
     check(native.resolve_samples(alias,0,true)->rgba==eager.resolve_samples(alias,0,true)->rgba,"aliased depth resolve parity");
-    // 4x partially written targets may not publish a representative image.
+    // 4x partial targets now publish a masked physical projection.
     const TargetSpec msaa{0,512,80,80,16,2};
     ReferenceTargetRenderer samples(true);
     samples.restore_edram_target(msaa);
-    check(!samples.can_archive_native_color(msaa),"no full coverage proof for MSAA");
+    check(samples.can_archive_native_color(msaa),"partial MSAA can publish masked projection");
     samples.mark_full_native_color(msaa);
     check(samples.can_archive_native_color(msaa),"full MSAA lane proof");
     auto ms=lazy_pattern(80,16,3,copies);
@@ -454,4 +484,4 @@ void bench(const char* screenshot){
     }
 }
 }
-int main(int argc,char** argv){aliases();alternate_views();native_generation();bounds();depth_journal();physical_color_generations();tile_ownership();native_archive_roundtrip();bench_archive();bench_changed_grid();bench(argc>1?argv[1]:nullptr);std::cout<<checks<<" deferred physical/EDRAM checks passed\n";}
+int main(int argc,char** argv){aliases();alternate_views();native_generation();bounds();depth_journal();physical_color_generations();masked_native_projection();tile_ownership();native_archive_roundtrip();bench_archive();bench_changed_grid();bench(argc>1?argv[1]:nullptr);std::cout<<checks<<" deferred physical/EDRAM checks passed\n";}

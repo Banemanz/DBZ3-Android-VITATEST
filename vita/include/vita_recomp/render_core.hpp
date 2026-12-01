@@ -121,13 +121,16 @@ bool valid_blend_word(uint32_t) noexcept;
 // Immutable GPU-authored generation. CPU observation is a one-time
 // transaction shared by every copy of a texture descriptor. A failed
 // materializer leaves the source intact for a safe retry.
+struct Texture;
 class DeferredTexturePixels {
 public:
     using Read=std::function<RenderPixels()>;
-    DeferredTexturePixels(size_t count,Read read):count_(count),read_(std::move(read)) {
+    DeferredTexturePixels(size_t count,Read read,std::shared_ptr<const Texture> source={},uint16_t swizzle=0x688):count_(count),read_(std::move(read)),source_(std::move(source)),swizzle_(swizzle) {
         if(!count_||!read_)throw std::invalid_argument("missing deferred texture source");
     }
     size_t size()const noexcept{return count_;}
+    std::shared_ptr<const Texture> view_source()const noexcept{return source_.lock();}
+    uint16_t view_swizzle()const noexcept{return swizzle_;}
     bool ready()const noexcept{return ready_.load(std::memory_order_acquire);}
     const RenderPixels& pixels()const{
         if(!ready())std::call_once(once_,[this]{
@@ -145,6 +148,8 @@ private:
     mutable std::once_flag once_;
     mutable RenderPixels pixels_;
     mutable std::atomic<bool> ready_{false};
+    const std::weak_ptr<const Texture> source_;
+    const uint16_t swizzle_;
 };
 struct Texture {
     uint32_t width=0,height=0;RenderPixels rgba;
@@ -301,6 +306,7 @@ public:
     void draw(const Frame&);
     bool gpu_idle()const noexcept override;
     void wait_gpu() override;
+    void benchmark_native(FILE*);
     void trim_optional_caches() noexcept override;
     void submit(const TargetSpec&,const Frame&,bool preserve) override;
     void discard(const TargetSpec&) override;

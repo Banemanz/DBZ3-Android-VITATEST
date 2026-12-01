@@ -20,8 +20,8 @@ public:
     // A complete color plane can remain an immutable resource rather than
     // expand into 1280-word physical tiles. Padding is never overwritten.
     static constexpr size_t projection_budget=8*1024*1024;
-    bool publish_color(const TargetSpec&,std::shared_ptr<const Texture>);
-    std::shared_ptr<const Texture> prepare_color(const TargetSpec&);
+    bool publish_color(const TargetSpec&,std::shared_ptr<const Texture>,std::vector<uint8_t> masks={});
+    std::shared_ptr<const Texture> prepare_color(const TargetSpec&,bool* all_samples=nullptr);
     void materialize_range(size_t first,size_t count);
     size_t projected_count()const noexcept{return projections_.size();}
     size_t projected_bytes()const noexcept{return projected_bytes_;}
@@ -45,6 +45,7 @@ private:
     struct Projection {
         TargetSpec spec;std::shared_ptr<const Texture> image;size_t charge;
         std::bitset<tile_count> live;
+        std::vector<uint8_t> masks; // empty = complete physical plane
     };
     std::vector<Projection> projections_;
     size_t projected_bytes_=0,projection_hits_=0,projection_materializations_=0,projection_replacements_=0;
@@ -137,6 +138,7 @@ private:
         // Restored exact-layout physical color may be sampled directly.
         // The dense reference color array is only a placeholder until CPU observation.
         std::shared_ptr<const Texture> color_seed{};
+        bool color_seed_all_samples=true;
         bool color_backing_pending=false,depth_backing_pending=false;
     };
     std::vector<Entry> targets_;

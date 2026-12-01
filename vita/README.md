@@ -2275,3 +2275,17 @@ PM4 events may cross immutable draw batches; real memory/timestamp/idle
 fences still retire GPU work. The host tests exercise changed-grid projection,
 alias clears, alternate views and explicit fence ordering. See
 [M55 architecture notes](../new%20chat/M55_TILE_OWNERSHIP_AND_LOGICAL_EVENTS.md).
+
+### M56 native GXM benchmark (no original game data)
+
+Build the asset-free, auto-running benchmark with `VITA_GPU_BENCHMARK=1`,
+`VITA_GXM_SHADERS` pointing to the pinned libvita2d checkout, and
+`VITASDK` pointing to VitaSDK. Set a separate `VITA_BUILD_OUT`.
+The resulting VPK uses title ID VRTB00001. No local AOT or XMA codec
+inputs are accepted for this build. Run it on the console or Vita3K;
+it saves `ux0:data/vita-recomp-bench/benchmark.csv` and `gxm.log`.
+Actual offscreen GXM, warm timing samples at three resolutions,
+generated USSE graph and overdraw cases, queue parity and PM4 composite.
+No frame pacing inside the timed loops. Emulator timings are host
+backend timings, not physical GPU measurements. See the M56 handoff
+for methods and known execution-environment limitations.

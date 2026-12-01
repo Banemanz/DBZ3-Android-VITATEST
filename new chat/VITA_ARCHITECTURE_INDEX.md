@@ -276,3 +276,10 @@ packet/ring state and use byte-granular extraction. Pinned ReXGlue
 INVALIDATE_STATE are non-completion commands; actual observable fences
 remain strict. Advance the D3D boundary only after checking role counts
 and native resource ownership (GPU-to-GPU resolves before CPU visibility).
+
+## M56 hardware-measurement and ownership index
+See [M56](M56_MASKED_NATIVE_EDRAM_AND_HARDWARE_BENCH.md) for M55 trace,
+bounded masked EDRAM projections (edram.cpp), certified GXM graph
+flight queue and direct texture swizzles (gxm_renderer.cpp), benchmark
+build command, pinned reference repositories and current host limitations.
+The native benchmark ID VRTB00001 is independent of private title AOT.

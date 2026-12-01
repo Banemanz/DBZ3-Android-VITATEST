@@ -295,7 +295,13 @@ uint32_t EdramBacking::read(size_t address,uint32_t initial)const{
         auto tile=index-plane.base;
         const auto x=(tile%plane.pitch_tiles*80+word%80)>>plane.x_log;
         const auto y=(tile/plane.pitch_tiles*16+word/80)>>plane.y_log;
-        if(x<p.spec.width&&y<p.spec.height)return p.image->pixels()[y*p.spec.width+x];
+        if(x<p.spec.width&&y<p.spec.height){
+            const auto offset=y*p.spec.width+x;
+            const auto mask=p.masks.empty()?0xffffffffu:expand_color_mask(p.masks[offset]);
+            if(!mask)return read_unprojected(address,initial);
+            const auto value=p.image->pixels()[offset];
+            return mask==0xffffffffu?value:(read_unprojected(address,initial_color)&~mask)|(value&mask);
+        }
     }
     return read_unprojected(address,initial);
 }
@@ -321,11 +327,15 @@ std::optional<uint32_t> EdramBacking::uniform_tiles(size_t first,size_t count,ui
     }
     return value;
 }
-bool EdramBacking::publish_color(const TargetSpec& t,std::shared_ptr<const Texture> image){
+bool EdramBacking::publish_color(const TargetSpec& t,std::shared_ptr<const Texture> image,std::vector<uint8_t> masks){
     validate_target(t);
     if(!image||image->depth24||image->width!=t.width||image->height!=t.height||
        image->pixel_count()!=size_t(t.width)*t.height)throw std::invalid_argument("EDRAM projection shape");
-    const size_t charge=image->pixel_count()*sizeof(uint32_t);
+    if(!masks.empty()&&(masks.size()!=image->pixel_count()||
+       std::any_of(masks.begin(),masks.end(),[](uint8_t mask){return mask>15;})))
+        throw std::invalid_argument("EDRAM projection masks");
+    if(!masks.empty()&&std::all_of(masks.begin(),masks.end(),[](uint8_t m){return m==15;}))masks.clear();
+    const size_t charge=image->pixel_count()*sizeof(uint32_t)+masks.size();
     if(charge>projection_budget)return false;
     // Tile ownership, not logical target identity: each physical tile has
     // at most one projected producer. Complete covered rectangles can retire
@@ -334,7 +344,17 @@ bool EdramBacking::publish_color(const TargetSpec& t,std::shared_ptr<const Textu
     for(size_t i=0;i<projections_.size();++i){
         auto& old=projections_[i];
         if(same_color_projection(t,old.spec)&&old.live==live){
-            old.image=std::move(image);drop_covered_tiles(t);++projection_replacements_;return true;
+            bool replaces=masks.empty();
+            if(!replaces&&!old.masks.empty()){
+                replaces=true;
+                for(size_t n=0;n<masks.size();++n)if(old.masks[n]&~masks[n]){replaces=false;break;}
+            }
+            if(replaces&&projected_bytes_-old.charge+charge<=projection_budget){
+                projected_bytes_=projected_bytes_-old.charge+charge;
+                old.image=std::move(image);old.charge=charge;old.masks=std::move(masks);
+                if(old.masks.empty())drop_covered_tiles(t);
+                ++projection_replacements_;return true;
+            }
         }
     }
     // Reserve before mutating older ownership; installation must not
@@ -346,7 +366,7 @@ bool EdramBacking::publish_color(const TargetSpec& t,std::shared_ptr<const Textu
         const auto overlaps=projections_[i].live&live;
         for(size_t tile=0;tile<tile_count;++tile)if(overlaps[tile]){
             const auto a=coverage(t,tile),b=coverage(projections_[i].spec,tile);
-            if(a.cols<b.cols||a.rows<b.rows)materialize_tile(i,tile);
+            if(!masks.empty()||a.cols<b.cols||a.rows<b.rows)materialize_tile(i,tile);
         }
     }
     erase_empty_projections();
@@ -369,16 +389,18 @@ bool EdramBacking::publish_color(const TargetSpec& t,std::shared_ptr<const Textu
         if(retired.any()&&old.live.none())++projection_replacements_;
     }
     erase_empty_projections();
-    projections_.push_back({t,std::move(image),charge,live});projected_bytes_+=charge;drop_covered_tiles(t);
+    projections_.push_back({t,std::move(image),charge,live,std::move(masks)});projected_bytes_+=charge;
+    if(projections_.back().masks.empty())drop_covered_tiles(t);
     return true;
 }
-std::shared_ptr<const Texture> EdramBacking::prepare_color(const TargetSpec& t){
+std::shared_ptr<const Texture> EdramBacking::prepare_color(const TargetSpec& t,bool* all_samples){
     validate_target(t);
     // Binding alone observes neither plane. Exact complete color views
     // can be handed directly to GXM; mismatched views stay in physical
     // tile ownership until a real CPU or partial color consumer arrives.
     const auto live=color_tiles(t);
-    for(const auto& p:projections_)if(same_color_projection(t,p.spec)&&p.live==live){
+    for(const auto& p:projections_)if(same_color_projection(t,p.spec)&&p.live==live&&(p.masks.empty()||all_samples)){
+        if(all_samples)*all_samples=p.masks.empty();
         ++projection_hits_;return p.image;
     }
     return {};
@@ -429,7 +451,13 @@ void EdramBacking::materialize_tile(size_t i,size_t index){
     std::array<uint32_t,80> expanded{};
     for(unsigned y=0;y<rows;++y){
         const auto* row=pixels.data()+size_t((ty*16+y)>>plane.y_log)*t.width+((tx*80)>>plane.x_log);
-        if(plane.x_log){
+        if(!p.masks.empty()){
+            const auto* mask=p.masks.data()+size_t((ty*16+y)>>plane.y_log)*t.width+((tx*80)>>plane.x_log);
+            for(unsigned x=0;x<cols;++x){
+                const auto m=expand_color_mask(mask[x>>plane.x_log]);
+                if(m)write_unprojected(tile+y*80+x,row[x>>plane.x_log],m,initial_color);
+            }
+        }else if(plane.x_log){
             for(unsigned x=0;x<cols;++x)expanded[x]=row[x>>1];
             write_run(tile+y*80,expanded.data(),cols);
         }else write_run(tile+y*80,row,cols);
@@ -513,7 +541,7 @@ ReferenceTargetRenderer::Entry& ReferenceTargetRenderer::open_target(const Targe
     for(const auto& e:targets_)if(targets_overlap(t,e.spec))throw std::invalid_argument("reference target alias");
     Entry e{t,{},{},0,false,initial_color,{}};
     auto& s=e.surface;const size_t n=size_t(t.width)*t.height;
-    if(backing_)e.color_seed=backing_->prepare_color(t);
+    if(backing_)e.color_seed=backing_->prepare_color(t,&e.color_seed_all_samples);
     if(spare_surface_&&spare_surface_->color.rgba.size()==n)s=std::move(*spare_surface_);
     spare_surface_.reset();
     s.color.width=t.width;s.color.height=t.height;s.color.depth24=false;s.color.depth_swizzle=0x688;
@@ -570,12 +598,8 @@ void ReferenceTargetRenderer::materialize_depth(Entry& e){
     e.depth_backing_pending=false;++depth_restores_;
 }
 bool ReferenceTargetRenderer::can_archive_native_color(const TargetSpec& t){
-    if(!backing_||size_t(t.width)*t.height*4>EdramBacking::projection_budget)return false;
-    for(auto& e:targets_)if(e.spec==t){
-        if(!t.samples_log2)return true;
-        flush_metadata(e);
-        return std::all_of(e.surface.writes.begin(),e.surface.writes.end(),[](uint16_t m){return (m&15)==15;});
-    }
+    if(!backing_||size_t(t.width)*t.height*(t.samples_log2?5:4)>EdramBacking::projection_budget)return false;
+    for(auto& e:targets_)if(e.spec==t)return true;
     throw std::invalid_argument("unknown native archive target");
 }
 bool ReferenceTargetRenderer::discard_native_color(const TargetSpec& t,std::shared_ptr<const Texture> image){
@@ -583,7 +607,12 @@ bool ReferenceTargetRenderer::discard_native_color(const TargetSpec& t,std::shar
     auto it=std::find_if(targets_.begin(),targets_.end(),[&](const auto& e){return e.spec==t;});
     if(it==targets_.end())throw std::invalid_argument("unknown native archive target");
     flush_metadata(*it);
-    if(!backing_->publish_color(t,std::move(image)))return false;
+    std::vector<uint8_t> masks;
+    if(t.samples_log2&&!std::all_of(it->surface.writes.begin(),it->surface.writes.end(),[](uint16_t m){return (m&15)==15;})){
+        masks.reserve(it->surface.writes.size());
+        for(auto m:it->surface.writes)masks.push_back(uint8_t(m&15));
+    }
+    if(!backing_->publish_color(t,std::move(image),std::move(masks)))return false;
     archive(*it,true);
     spare_surface_=std::move(it->surface);targets_.erase(it);
     return true;
@@ -924,7 +953,7 @@ std::shared_ptr<const Texture> ReferenceTargetRenderer::capture(const TargetSpec
 std::shared_ptr<const Texture> ReferenceTargetRenderer::resolve_samples(const TargetSpec& t,uint8_t select,bool is_depth){
     auto it=std::find_if(targets_.begin(),targets_.end(),[&](const auto& e){return e.spec==t;});
     if(it==targets_.end())throw std::invalid_argument("unknown reference resolve source");
-    if(!is_depth&&(!backing_||!t.samples_log2||it->color_seed))return capture(t);
+    if(!is_depth&&(!backing_||!t.samples_log2||(it->color_seed&&it->color_seed_all_samples)))return capture(t);
     // Xenos sample selection is sanitized to the actual sample count.
     unsigned first=0,count=1;
     if(t.samples_log2==1){

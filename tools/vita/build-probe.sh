@@ -32,7 +32,7 @@ if [[ -n "${VITA_GXM_SHADERS:-}" ]]; then
     # Only MIT-licensed generic color/texture programs from pinned libvita2d.
     test "$(git -C "$VITA_GXM_SHADERS" rev-parse HEAD)" = a8f15ab09d5233f0a4e4ad0e8f6ade0da888cbed
     shader_dir="$VITA_GXM_SHADERS/libvita2d/shader/compiled"
-    FLAGS+=(-DVITA_RECOMP_GXM -isystem vita/third_party/open-shacccg)
+    FLAGS+=(-std=c++23 -DVITA_RECOMP_GXM -isystem vita/third_party/open-shacccg)
     EXTRA_SOURCES+=(vita/src/gxm_renderer.cpp vita/src/render_core.cpp vita/src/graphics_device.cpp vita/src/xenos_fetch.cpp vita/src/xenos_shader.cpp vita/src/xenos_program.cpp vita/src/native_lower.cpp vita/src/native_graph.cpp vita/third_party/open-shacccg/usse/usse.cpp vita/third_party/open-shacccg/gxp/gxp_writer.cpp vita/third_party/open-shacccg/gxp/gxp_reader.cpp vita/src/xenos_draw.cpp vita/src/edram.cpp)
     for name in color_v color_f texture_v texture_f texture_tint_f; do
         test -f "$shader_dir/${name}_gxp.o"
@@ -70,6 +70,12 @@ fi
 CXX_FLAGS=("${FLAGS[@]}" -O2 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard
   -pthread -ffp-contract=off -Wall -Wextra -Werror -I vita/include -I vita/tests)
 SOURCES=(vita/src/guest_memory.cpp vita/src/kernel_memory.cpp vita/src/gpu_ring.cpp vita/src/guest_scheduler.cpp vita/src/kernel_deferred.cpp vita/src/audio_transport.cpp vita/src/xma_device.cpp vita/src/kernel_hash.cpp vita/src/kernel_abi.cpp vita/src/kernel_objects.cpp vita/src/save_file.cpp vita/src/kernel_pool.cpp vita/src/platform_abi.cpp vita/src/kernel_content.cpp vita/src/kernel_module.cpp vita/src/kernel_rtl.cpp vita/src/kernel_format.cpp vita/src/disc_io.cpp vita/src/image_loader.cpp vita/src/xex_layout.cpp vita/src/data_check.cpp vita/src/media_install.cpp vita/src/screen.cpp vita/tests/self_test.cpp "${EXTRA_SOURCES[@]}" vita/src/vita_main.cpp)
+if [[ -n "${VITA_GPU_BENCHMARK:-}" ]]; then
+    [[ -n "${VITA_GXM_SHADERS:-}" && -z "${VITA_LOCAL_AOT_OBJECT_DIR:-}" && -z "${VITA_XMA_FFMPEG:-}" ]] ||
+        { echo "Benchmark requires GXM and forbids private AOT/codec inputs" >&2; exit 1; }
+    SOURCES=("${SOURCES[@]:0:${#SOURCES[@]}-1}" vita/tests/vita_benchmark.cpp)
+    EXTRA_LIBS+=(-lScePower_stub)
+fi
 OBJECTS=()
 mkdir -p "$OUT/runtime-objects"
 JOBS="${VITA_BUILD_JOBS:-1}"
@@ -111,13 +117,15 @@ grep -q 'Machine:.*ARM' "$OUT/armv7-probe-elf.txt"
 "$BIN/vita-make-fself" -s "$OUT/armv7-probe.velf" "$OUT/eboot.bin"
 APP_NAME="Vita Recomp Runtime Probe"
 SFO_FLAGS=()
+TITLE_ID=VRTP00001
+if [[ -n "${VITA_GPU_BENCHMARK:-}" ]]; then APP_NAME="Vita Recomp Native GXM Benchmark"; TITLE_ID=VRTB00001; fi
 if [[ -n "${VITA_LOCAL_AOT_OBJECT_DIR:-}" ]]; then
     APP_NAME="Vita Recomp Local AOT Test"
     # Retail Vita's +109 MiB game memory expansion mode; does not
     # change the separate CDRAM budget or the fixed C++ heap.
     SFO_FLAGS=(-d ATTRIBUTE2=12)
 fi
-"$BIN/vita-mksfoex" -s TITLE_ID=VRTP00001 "${SFO_FLAGS[@]}" "$APP_NAME" "$OUT/param.sfo"
+"$BIN/vita-mksfoex" -s TITLE_ID="$TITLE_ID" "${SFO_FLAGS[@]}" "$APP_NAME" "$OUT/param.sfo"
 "$BIN/vita-pack-vpk" -s "$OUT/param.sfo" -b "$OUT/eboot.bin" "${VPK_FILES[@]}" "$OUT/VitaRecompProbe.vpk"
 python3 - "$OUT/VitaRecompProbe.vpk" <<'PY'
 import sys, zipfile

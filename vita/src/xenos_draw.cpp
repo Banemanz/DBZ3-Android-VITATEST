@@ -184,7 +184,7 @@ std::shared_ptr<const Texture> XenosDrawBridge::cached_texture(const GpuRing& r,
                     output[i]=result;
                 }
                 return output;
-            });
+            },source,swizzle);
             ++projected_view_copies_;
             if(projection_views_.size()>=2)projection_views_.erase(projection_views_.begin());
             projection_views_.push_back({source,swizzle,image});return image;

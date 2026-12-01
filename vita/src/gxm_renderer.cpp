@@ -171,8 +171,21 @@ class Renderer {
     // At most one submitted scene. Retain its target until the actual
     // context fence, even after the logical EDRAM binding goes away.
     std::array<std::unique_ptr<NativeTarget>,max_targets> pending_discards{};
-    SceGxmRenderTarget* pending_rt=nullptr;
-    void* pending_color=nullptr;
+    // Bounded queue: graph vertex streams and all sampled owners remain
+    // immutable until a context-wide fence. Fixed scenes remain serial.
+    static constexpr unsigned flight_limit=3;
+    struct GenerationFence {bool complete=false;};
+    struct Flight {
+        SceGxmRenderTarget* rt=nullptr;
+        void* color=nullptr;
+        std::shared_ptr<GenerationFence> generation;
+        std::vector<std::shared_ptr<const Texture>> textures;
+        std::vector<std::shared_ptr<Block>> native;
+    };
+    std::array<Flight,flight_limit> flights{};
+    unsigned flight_count=0,flight_peak=0;
+    bool graph_queue_enabled=false,graph_flight=false;
+    size_t graph_queued=0,graph_hazard_waits=0,graph_saved_replay_waits=0;
     size_t parked_targets=0,unrelated_discards=0,scoped_reads=0,full_waits=0;
     size_t target_allocations=0,target_reuses=0;
     static constexpr size_t idle_target_budget=12*1024*1024;
@@ -186,7 +199,8 @@ class Renderer {
     NativeCapabilities caps{};
     FILE* probe_log=nullptr;
     Block *vertices=nullptr,*indices=nullptr,*texels=nullptr;
-    Block *graph_vertices=nullptr,*graph_indices=nullptr;
+    std::array<Block*,flight_limit> graph_streams{};
+    Block *graph_indices=nullptr;
     struct GraphPipeline {
         std::vector<uint8_t> vs,ps;
         std::vector<uint32_t> profile;
@@ -289,10 +303,13 @@ class Renderer {
     std::shared_ptr<GenerationCopyStats> generation_copy_stats=std::make_shared<GenerationCopyStats>();
     size_t native_scanout=0,native_export_pending=0;
     unsigned native_scanout_count[2]{},native_scanout_black[2]{};
-    struct GenerationFence {bool complete=false;};
-    std::shared_ptr<GenerationFence> pending_generation;
-    void retire_generation()noexcept{
-        if(pending_generation){pending_generation->complete=true;pending_generation.reset();}
+    Flight* producing(void* address)noexcept{
+        for(unsigned i=0;i<flight_count;++i)if(flights[i].color==address)return &flights[i];
+        return nullptr;
+    }
+    bool target_in_flight(SceGxmRenderTarget* rt)const noexcept{
+        for(unsigned i=0;i<flight_count;++i)if(flights[i].rt==rt)return true;
+        return false;
     }
     static constexpr size_t alias_budget=8*1024*1024;
     void forget_alias(size_t i){
@@ -312,6 +329,10 @@ class Renderer {
         for(auto& a:aliases)if(a.source.lock()==image)return &a;
         return nullptr;
     }
+    static constexpr std::array<uint16_t,3> view_swizzles{0x60a,0xa88,0xa0a};
+    static constexpr std::array<SceGxmTextureFormat,3> view_formats{
+        SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ARGB,SCE_GXM_TEXTURE_FORMAT_X8U8U8U8_1BGR,SCE_GXM_TEXTURE_FORMAT_X8U8U8U8_1RGB};
+    unsigned view_mask=0;size_t native_view_bindings=0,native_view_bytes=0;
     std::vector<CachedTexture> cache;
     void* mapped_pool=nullptr;
     bool pool_map_attempted=false,pool_probe_active=false,pool_direct_enabled=false;
@@ -367,13 +388,36 @@ class Renderer {
         }
         for(size_t i=0;i<count;++i){
             const auto& image=i<frame.textures.size()?frame.textures[i]:restore;
+            bool bound_view=false;
+            if(image->deferred){
+                const auto swizzle=image->deferred->view_swizzle();
+                for(unsigned j=0;j<view_swizzles.size();++j)if((view_mask&(1u<<j))&&swizzle==view_swizzles[j]){
+                    auto source=image->deferred->view_source();
+                    if(source&&source->width==image->width&&source->height==image->height){
+                        if(auto* native=find_alias(source)){
+                            if(producing(native->storage->data)){++graph_hazard_waits;finish_pending();}
+                            if(sceGxmTextureInitLinear(&descriptors[i+1],native->storage->data,view_formats[j],
+                                    image->width,image->height,0)>=0){
+                                scene_texture_leases.push_back(image);scene_native_leases.push_back(native->storage);
+                                ++native_view_bindings;native_view_bytes+=image->pixel_count()*4;bound_view=true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if(bound_view)continue;
+            }
             if(auto native=find_alias(image)){
+                // Producer/consumer hazards require visibility, even when
+                // the render targets are distinct. Do not assume emulator
+                // surface caches obey cross-scene texture dependencies.
+                if(producing(native->storage->data)){++graph_hazard_waits;finish_pending();}
                 descriptors[i+1]=native->texture;scene_texture_leases.push_back(image);
                 scene_native_leases.push_back(native->storage);++alias_samples;continue;
             }
             if(pooled_texture(image,descriptors[i+1]))continue;
             auto found=std::find_if(cache.begin(),cache.end(),[&](const auto& t){return t.source.lock()==image;});
-            if(found!=cache.end()){descriptors[i+1]=found->texture;continue;}
+            if(found!=cache.end()){descriptors[i+1]=found->texture;scene_texture_leases.push_back(image);continue;}
             size_t bytes=allocation_size(*image);
             // Uploads own immutable mapped storage. The prior scene has
             // completed, so expired weak owners can safely reuse allocations
@@ -385,11 +429,14 @@ class Renderer {
             if(reusable!=cache.end()){
                 upload_texture(*reusable->storage,reusable->texture,*image);
                 reusable->source=image;reusable->touched=frame_number;
-                descriptors[i+1]=reusable->texture;++cache_reuses;++cache_uploads;continue;
+                descriptors[i+1]=reusable->texture;scene_texture_leases.push_back(image);++cache_reuses;++cache_uploads;continue;
             }
             while(cache.size()>=max_frame_textures||cache_charge+bytes>cache_budget){
                 auto old=std::min_element(cache.begin(),cache.end(),[](auto& a,auto& b){return a.touched<b.touched;});
                 if(old==cache.end()||old->touched==frame_number)throw std::runtime_error("GPU texture cache budget");
+                // Never free a descriptor's backing until all recorded
+                // consumers have completed. Current-scene entries are marked.
+                finish_pending();
                 cache_bytes-=old->storage->bytes;cache_charge-=old->charge;cache.erase(old);
             }
             CachedTexture entry;
@@ -398,7 +445,7 @@ class Renderer {
             const bool prefer_cdram=bytes>=256*1024&&cache_bytes-cache_charge+cdram_bytes-bytes<=cdram_cache_slack;
             entry.storage=std::make_unique<Block>(uint32_t(bytes),SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::data,SCE_GXM_MEMORY_ATTRIB_READ,prefer_cdram);
             upload_texture(*entry.storage,entry.texture,*image);
-            descriptors[i+1]=entry.texture;
+            descriptors[i+1]=entry.texture;scene_texture_leases.push_back(image);
             cache_bytes+=entry.storage->bytes;cache_charge+=bytes;cache.push_back(std::move(entry));++cache_uploads;
 
         }
@@ -562,8 +609,12 @@ public:
     }
     bool idle()const noexcept{return !pending_scene;}
     void retire_scene()noexcept{
-        pending_scene=false;pending_rt=nullptr;pending_color=nullptr;
-        retire_generation();clear_scene_leases();
+        pending_scene=false;graph_flight=false;
+        for(unsigned i=0;i<flight_count;++i){
+            auto& f=flights[i];if(f.generation)f.generation->complete=true;
+            f=Flight{};
+        }
+        flight_count=0;
         for(auto& retired:pending_discards)if(retired){
             try{cache_retired(std::move(retired));}
             catch(...){retired.reset();} // optional cache only
@@ -574,11 +625,16 @@ public:
     void finish_for_color(const Block& b){
         // Native CPU observation only depends on its producer. If the
         // current scene writes another color backing, it cannot mutate b.
-        if(pending_scene&&pending_color==b.data)finish_pending();
+        if(producing(b.data))finish_pending();
         else if(pending_scene)++scoped_reads;
     }
-    void mark_pending(SceGxmRenderTarget* rt,SceGxmColorSurface* output){
-        pending_scene=true;pending_rt=rt;pending_color=output?sceGxmColorSurfaceGetData(output):nullptr;
+    void mark_pending(SceGxmRenderTarget* rt,SceGxmColorSurface* output,bool graph=false){
+        // Callers select the stream AFTER all potential fences.
+        auto& f=flights[flight_count++];
+        f.rt=rt;f.color=output?sceGxmColorSurfaceGetData(output):nullptr;
+        f.textures.swap(scene_texture_leases);f.native.swap(scene_native_leases);
+        pending_scene=true;graph_flight=graph;flight_peak=std::max(flight_peak,flight_count);
+        graph_queued+=graph&&flight_count>1;
     }
     void init(FILE* log=nullptr){
         probe_log=log;
@@ -693,6 +749,7 @@ public:
         vertices=&block((max_vertices+4)*sizeof(Vertex));indices=&block((max_indices+6)*sizeof(uint16_t));
         texels=&block(1024*1024*4);
         certify_readback();
+        probe_native_views();
         // A profile accepted by the patcher may still have an incompatible
         // interpolator or output layout. Exercise real GXM on a tiny
         // independently authored texture before enabling title draws.
@@ -722,7 +779,7 @@ public:
             }
             if(log)std::fprintf(log,"GPU MIXED PROFILES op=%u flat=%02x perspective=%02x\n",i,caps.mixed_flat[i-1],caps.mixed_perspective[i-1]);
         }
-        probe_graph_abi(false,Filter::point);
+        probe_graph_abi(false,Filter::point,false,32,32,nullptr,true);
         probe_graph_abi(true,Filter::point);
         probe_graph_abi(false,Filter::linear);
         probe_graph_abi(true,Filter::linear);
@@ -730,12 +787,45 @@ public:
         probe_graph_abi(true,Filter::linear,true);
         // Self-test programs aren't title pipeline entries and must not
         // occupy the bounded live graph cache.
+        finish_pending();
         for(auto& p:graph_cache)release_graph(*p);
         graph_cache.clear();
         pool_direct_enabled=probe_pooled_textures();
         if(log){std::fprintf(log,"GPU POOLED TEXTURE PROBE pass=%u\n",unsigned(pool_direct_enabled));std::fflush(log);}
         if(log){std::fprintf(log,"GPU NATIVE PROFILES clip_uv=%u alpha_cut=%u clip_alpha_cut=%u float_color=%u affine=%u clip_affine=%u dual_mask=%u affine_wide=%u clip_affine_wide=%u dual_flat_mask=%u combine_point=%u combine_point_flat=%u\n",
             unsigned(caps.clip_uv),unsigned(caps.alpha_cut),unsigned(caps.clip_alpha_cut),unsigned(caps.float_color),unsigned(caps.affine_texture),unsigned(caps.clip_affine_texture),unsigned(caps.texture_combine_mask),unsigned(caps.affine_wide),unsigned(caps.clip_affine_wide),unsigned(caps.texture_combine_flat_mask),unsigned(caps.texture_combine_point_mask),unsigned(caps.texture_combine_point_flat_mask));std::fflush(log);}
+    }
+    void probe_native_views(){
+        if(!readback_certified)return;
+        const TargetSpec a{0,8,32,32,32,0},b{16,24,32,32,32,0};
+        for(unsigned j=0;j<view_swizzles.size();++j){
+            bool passed=false;
+            try{
+                Texture input{32,32,RenderPixels(1024)};
+                for(unsigned i=0;i<input.rgba.size();++i)
+                    input.rgba[i]=uint32_t(i*19&255)|uint32_t(i*31&255)<<8|uint32_t(i*47&255)<<16|uint32_t(i*13&255)<<24;
+                submit(a,texture_frame(input),false);auto original=capture(a,true);
+                const auto sw=view_swizzles[j];
+                auto transform=[sw](uint32_t word){
+                    uint32_t out=0;
+                    for(unsigned k=0;k<4;++k){auto lane=(sw>>(3*k))&7;
+                        out|=(lane<4?((word>>(8*lane))&255):lane==5?255u:0u)<<(8*k);}
+                    return out;
+                };
+                auto image=std::make_shared<Texture>();image->width=32;image->height=32;
+                image->deferred=std::make_shared<DeferredTexturePixels>(1024,[original,transform]{
+                    RenderPixels out;out.reserve(1024);for(auto word:original->pixels())out.push_back(transform(word));return out;
+                },original,sw);
+                view_mask|=1u<<j;
+                const auto before=native_view_bindings;
+                submit(b,texture_frame(image),false);auto got=snapshot(b);
+                for(auto& x:input.rgba)x=transform(x);
+                passed=got.rgba==input.rgba&&native_view_bindings==before+1&&!image->cpu_resident();
+            }catch(const std::exception&){if(in_scene)throw;}
+            finish_pending();if(find(b))discard(b);if(find(a))discard(a);
+            if(!passed)view_mask&=~(1u<<j);
+            if(probe_log)std::fprintf(probe_log,"GPU NATIVE VIEW PROBE swizzle=%03x pass=%u\n",view_swizzles[j],unsigned(passed));
+        }
     }
     bool probe_pooled_textures(){
         // Device gate: two distinct, nonuniform CPU-authored pool textures
@@ -1242,7 +1332,7 @@ public:
                 // unreachable with max_targets live bindings. Fail safe.
                 finish_pending();cache_retired(std::move(retired));return;
             }
-            unrelated_discards+=pending_rt!=retired->rt;
+            unrelated_discards+=!target_in_flight(retired->rt);
             *slot=std::move(retired);++parked_targets;
         }else{
             try{cache_retired(std::move(retired));}
@@ -1265,7 +1355,7 @@ public:
     }
     void submit(const TargetSpec& spec,const Frame& f,bool preserve,
                 std::optional<std::pair<float,uint8_t>> reset_depth={},bool defer=false,std::optional<uint32_t> uniform_seed={},std::shared_ptr<const Texture> cpu_seed={}){
-        finish_pending();prune_aliases();
+        prune_aliases();
         // Only hybrid deferred draws can reuse a native color result.
         // Reset of a real, valid depth plane is never elided. Cold
         // depth-free draws leave depth logically invalid as before.
@@ -1277,6 +1367,10 @@ public:
         }
         bool match=key&&fixed_replay&&fixed_replay->key==*key;
         if(key&&!match)fixed_replay.reset();
+        if(match)if(auto* existing=find(spec);existing&&replay_color(*existing,fixed_replay)){
+            graph_saved_replay_waits+=pending_scene;++fixed_replays;return;
+        }
+        finish_pending();
         auto& t=ensure(spec,preserve,match?fixed_replay->storage.get():nullptr);
         if(preserve&&!t.valid&&!uniform_seed&&!cpu_seed)throw std::logic_error("native target has no prior contents");
         if(match&&replay_color(t,fixed_replay)){++fixed_replays;return;}
@@ -1299,8 +1393,8 @@ public:
         if(key)store_pass(fixed_replay,std::move(*key),t);
     }
     bool submit_graph(const TargetSpec& spec,const NativeGraphPacket& packet,bool depth_valid,
-                      const Frame& source,const Draw& draw,const std::vector<NativeGraphOracle>* probe_oracle=nullptr){
-        finish_pending();prune_aliases();
+                      const Frame& source,const Draw& draw,const std::vector<NativeGraphOracle>* probe_oracle=nullptr,bool no_replay=false){
+        prune_aliases();
         auto& p=graph_pipeline(packet);
         if(p.rejected)return false;
         ++p.uses;
@@ -1308,7 +1402,7 @@ public:
         // program across all subsequent texture/constant generations.
         if(p.uses<p.retry_at)return false;
         std::optional<NativePassKey> key;
-        if(!probe_oracle&&spec.width>=64&&spec.height>=64){
+        if(!no_replay&&!probe_oracle&&spec.width>=64&&spec.height>=64){
             try{key=graph_replay_key(packet);}
             catch(const std::bad_alloc&){}
         }
@@ -1319,6 +1413,10 @@ public:
         // the graph oracle was flat. New inputs still need parity; every
         // 120th use forces a real GPU submission and numerical check.
         if(match&&!p.failures&&p.uses%120!=0){
+            if(auto* existing=find(spec);existing&&replay_color(*existing,graph_replay)){
+                graph_saved_replay_waits+=pending_scene;++graph_replays;return true;
+            }
+            finish_pending();
             auto& t=ensure(spec,false,graph_replay->storage.get());
             if(replay_color(t,graph_replay)){++graph_replays;return true;}
         }
@@ -1328,9 +1426,10 @@ public:
         const unsigned rgb_tolerance=linear?5:2,alpha_tolerance=2;
         auto oracle=validate?(probe_oracle?*probe_oracle:native_graph_oracle(source,draw,spec.width,spec.height)):std::vector<NativeGraphOracle>{};
         if(validate&&oracle.size()<16){if(!had_target&&find(spec))discard(spec);return false;}
-        if(!graph_vertices){graph_vertices=&block(sizeof(packet.vertices));graph_indices=&block(6*sizeof(uint16_t));
+        if(pending_scene&&(!graph_queue_enabled||!graph_flight||validate||flight_count==flight_limit))
+            finish_pending();
+        if(!graph_indices){graph_indices=&block(6*sizeof(uint16_t));
             constexpr uint16_t order[]={0,1,2,3,4,5};std::memcpy(graph_indices->data,order,sizeof(order));}
-        std::memcpy(graph_vertices->data,packet.vertices.data(),sizeof(packet.vertices));
         Frame resources;std::array<unsigned,native_graph_max_reads> slots{};
         for(unsigned i=0;i<packet.reads.size();++i){
             auto& tex=packet.reads[i].texture;auto f=std::find(resources.textures.begin(),resources.textures.end(),tex);
@@ -1338,12 +1437,18 @@ public:
             else slots[i]=unsigned(f-resources.textures.begin()+1);
         }
         auto& t=ensure(spec,false);
+        if(target_in_flight(t.rt)){++graph_hazard_waits;finish_pending();}
         // Unverified shader validation must never overwrite the
         // authoritative current generation.
         unsigned next=target_color_slot(t,t.valid&&validate);
         if(!t.storage[next]||t.storage[next].use_count()!=1)t.allocate_color(next);
         prime_color_slot(t,next);
         std::vector<SceGxmTexture> descriptors;prepare_textures(resources,descriptors);
+        // Priming, a dependency, or cache eviction may have drained the
+        // earlier scenes. Choose the stream only after these operations.
+        auto*& graph_vertices=graph_streams[flight_count];
+        if(!graph_vertices)graph_vertices=&block(sizeof(packet.vertices));
+        std::memcpy(graph_vertices->data,packet.vertices.data(),sizeof(packet.vertices));
         sceGxmDepthStencilSurfaceSetForceLoadMode(&t.depth,depth_valid?SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED:SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
         constexpr uint32_t sentinel=0x7f19e3a5,gpu_sentinel=0xb16a29c4;
         // Never CPU-write into a previously GPU-authored candidate solely
@@ -1387,7 +1492,7 @@ public:
             check(sceGxmSetFragmentTexture(ctx,i,&desc),"graph bind query");
         }
         check(sceGxmDraw(ctx,SCE_GXM_PRIMITIVE_TRIANGLES,SCE_GXM_INDEX_FORMAT_U16,static_cast<const uint16_t*>(graph_indices->data),6),"graph draw");
-        check(sceGxmEndScene(ctx,nullptr,nullptr),"graph end scene");in_scene=false;mark_pending(t.rt,&t.color[next]);t.gpu_written[next]=true;
+        check(sceGxmEndScene(ctx,nullptr,nullptr),"graph end scene");in_scene=false;mark_pending(t.rt,&t.color[next],true);t.gpu_written[next]=true;
         bool flat_match=false;
         if(validate){
             ++graph_validation_draws;
@@ -1470,8 +1575,114 @@ public:
     // The dependent case exercises a non-affine query, two raw float2
     // interpolators, SA constants, VTST, low TEMP, SMP/WDF and PA export.
     // It locates failures before expensive title shaders are encountered.
-    void probe_graph_abi(bool dependent,Filter filter,bool stress=false){
-        const TargetSpec spec{0,8,32,32,32,0};bool passed=false;
+    void benchmark_graph_packet(const TargetSpec& a,const NativeGraphPacket& packet,
+        const Frame& source,const Draw& draw,FILE* bench,bool gate){
+        // Two independent render targets, different immutable samplers and
+        // distinct per-flight geometry. Compare the complete output against
+        // the individually fenced baseline; never certify on a flat image.
+        const auto n=target_tiles(a);
+        TargetSpec b{n*2,n*3,a.pitch,a.width,a.height,0};
+        auto other=packet;
+        for(auto& vertex:other.vertices)for(unsigned j=0;j<2*packet.varying_pairs;++j)
+            vertex.uv[j]=.11f+.73f*vertex.uv[j];
+        for(auto& read:other.reads){
+            auto image=read.texture->cpu_copy();
+            for(auto& px:image.rgba)px^=0x005aa53cu;
+            read.texture=std::make_shared<const Texture>(std::move(image));
+        }
+        auto submit_one=[&](const TargetSpec& t,const NativeGraphPacket& p){
+            if(!submit_graph(t,p,false,source,draw,nullptr,true))
+                throw std::runtime_error("benchmark graph rejected");
+        };
+        const bool previous=graph_queue_enabled;
+        graph_queue_enabled=false;
+        bool ok=false;
+        try{
+            // Periodic title oracle expects the original bindings; this
+            // short fixture avoids the periodic phase and uses full output
+            // parity from the same certified program instead.
+            submit_one(a,packet);finish_pending();submit_one(b,other);finish_pending();
+            auto expected_a=snapshot(a),expected_b=snapshot(b);
+            const bool distinct=expected_a.rgba!=expected_b.rgba;
+            graph_queue_enabled=gate||previous;
+            const auto before=graph_queued;
+            submit_one(a,packet);submit_one(b,other);finish_pending();
+            ok=distinct&&snapshot(a).rgba==expected_a.rgba&&snapshot(b).rgba==expected_b.rgba&&graph_queued>before;
+            if(gate&&probe_log)std::fprintf(probe_log,"GPU GRAPH QUEUE PROBE pass=%u distinct=%u enqueued=%u\n",
+                unsigned(ok),unsigned(distinct),unsigned(graph_queued-before));
+            if(bench){
+                for(unsigned mode=0;mode<2;++mode){
+                    if(mode&&!ok)continue;
+                    graph_queue_enabled=mode!=0;
+                    std::array<uint64_t,7> total{},submit_time{},wait_time{};
+                    const auto waits_before=full_waits,queued_before=graph_queued;
+                    for(unsigned i=0;i<total.size();++i){
+                        const auto start=PerfClock::now();
+                        submit_one(a,packet);
+                        if(!mode)finish_pending();
+                        submit_one(b,other);
+                        const auto recorded=PerfClock::now();
+                        finish_pending();
+                        const auto done=PerfClock::now();
+                        total[i]=std::chrono::duration_cast<std::chrono::microseconds>(done-start).count();
+                        submit_time[i]=std::chrono::duration_cast<std::chrono::microseconds>(recorded-start).count();
+                        wait_time[i]=std::chrono::duration_cast<std::chrono::microseconds>(done-recorded).count();
+                    }
+                    std::sort(total.begin(),total.end());std::sort(submit_time.begin(),submit_time.end());std::sort(wait_time.begin(),wait_time.end());
+                    const bool parity=snapshot(a).rgba==expected_a.rgba&&snapshot(b).rgba==expected_b.rgba;
+                    std::fprintf(bench,"graph_%u_%s,%u,%u,7,2,%llu,%llu,%llu,%u,%u,%s\n",
+                        unsigned(packet.reads.size()+packet.dependent_reads),mode?"queue":"serial",a.width,a.height,
+                        (unsigned long long)total[3],(unsigned long long)total[6],(unsigned long long)wait_time[3],
+                        unsigned(full_waits-waits_before),unsigned(graph_queued-queued_before),parity?"PASS":"FAIL");
+                    std::fflush(bench);
+                }
+            }
+        }catch(...){
+            if(in_scene)throw;
+            if(bench)std::fprintf(bench,"graph_queue_error,%u,%u,0,0,0,0,0,0,0,FAIL\n",a.width,a.height);
+            ok=false;
+        }
+        finish_pending();
+        if(find(b))discard(b);
+        graph_queue_enabled=gate?ok:previous;
+    }
+    // Real native timings: no vblank, no host reference raster in timed
+    // loops; all timed submissions terminate in an actual GXM fence.
+    void benchmark_native(FILE* out){
+        std::fprintf(out,"case,width,height,samples,scenes_per_sample,median_us,p95_us,terminal_wait_median_us,context_waits,queued,parity\n");
+        for(const auto& shape:{std::pair{480u,272u},std::pair{640u,480u},std::pair{960u,544u}}){
+            const auto [w,h]=shape;
+            for(bool stress:{false,true})
+                probe_graph_abi(stress,Filter::linear,stress,w,h,out);
+            TargetSpec t{0,0,w,w,h,0};t.depth_base=target_tiles(t);
+            auto image=std::make_shared<Texture>(Texture{w,h,RenderPixels(size_t(w)*h)});
+            for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x)
+                image->rgba[size_t(y)*w+x]=0xff000000u|((x*7+y*3)&255u)|(((x*3+y*11)&255u)<<8)|(((x+y*5)&255u)<<16);
+            Frame f=texture_frame(image);
+            for(unsigned layers:{1u,8u,32u}){
+                f.draws.resize(layers,f.draws.front());
+                submit(t,f,false);auto baseline=snapshot(t);
+                std::array<uint64_t,7> total{},wait{};
+                const auto before=full_waits;
+                for(unsigned i=0;i<total.size();++i){
+                    auto start=PerfClock::now();submit(t,f,false,{},true,{},image);auto recorded=PerfClock::now();
+                    finish_pending();auto done=PerfClock::now();
+                    total[i]=std::chrono::duration_cast<std::chrono::microseconds>(done-start).count();
+                    wait[i]=std::chrono::duration_cast<std::chrono::microseconds>(done-recorded).count();
+                }
+                std::sort(total.begin(),total.end());std::sort(wait.begin(),wait.end());
+                bool parity=snapshot(t).rgba==baseline.rgba&&baseline.rgba==image->rgba;
+                std::fprintf(out,"fixed_%u,%u,%u,7,1,%llu,%llu,%llu,%u,0,%s\n",layers,w,h,
+                    (unsigned long long)total[3],(unsigned long long)total[6],(unsigned long long)wait[3],
+                    unsigned(full_waits-before),parity?"PASS":"FAIL");
+                std::fflush(out);
+            }
+            discard(t);
+        }
+        if(probe_log)report_texture_cache(probe_log);
+    }
+    void probe_graph_abi(bool dependent,Filter filter,bool stress=false,unsigned w=32,unsigned h=32,FILE* bench=nullptr,bool queue_probe=false){
+        TargetSpec spec{0,0,w,w,h,0};spec.depth_base=target_tiles(spec);bool passed=false;
         std::string why;
         try{
             Frame frame;auto p=std::make_shared<ProgrammableDraw>();
@@ -1528,7 +1739,7 @@ public:
             }
             g.color[0]=node(O::add,node(O::mul,g.color[0],c),bias);
             if(dependent)g.color[2]=node(O::select_gt,node(O::sub,g.color[0],g.color[1]),g.color[2],g.color[1]);
-            auto packet=compile_native_graph_plan(frame,d,g,32,32,&why);
+            auto packet=compile_native_graph_plan(frame,d,g,w,h,&why);
             if(packet&&bool(packet->dependent_reads)==dependent&&(!dependent||packet->varying_pairs==2)){
                 ShaderBindings b{};b.context=p.get();
                 b.texture_fetch=[](const void* ctx,unsigned slot,float u,float v,int mag,int min,bool unnorm,float ox,float oy){
@@ -1536,8 +1747,9 @@ public:
                     return native_graph_uniform_sample(*static_cast<const ProgrammableDraw*>(ctx),f,u,v);
                 };
                 std::vector<NativeGraphOracle> oracle;std::vector<float> scratch;
-                for(unsigned y=3;y<29;y+=4)for(unsigned x=3;x<29;x+=4){
-                    float u=(x+.5f)/32.f,v=(y+.5f)/32.f;
+                for(unsigned iy=1;iy<=7;++iy)for(unsigned ix=1;ix<=7;++ix){
+                    unsigned x=(ix*w)/8-1,y=(iy*h)/8-1;
+                    float u=(x+.5f)/w,v=(y+.5f)/h;
                     ShaderVaryings in{};in[0]={.07f+.83f*u,.09f+.81f*v,.21f+.37f*u,.17f+.43f*v};
                     auto rgba=g.evaluate(b,in,scratch);uint32_t pixel=0;
                     for(unsigned lane=0;lane<4;++lane)pixel|=uint32_t(std::clamp(rgba[lane],0.f,1.f)*255.f+.5f)<<(8*lane);
@@ -1545,9 +1757,11 @@ public:
                 }
                 passed=submit_graph(spec,*packet,false,frame,d,&oracle);
                 if(!passed)why="patch/parity";
+                else if(queue_probe||bench)benchmark_graph_packet(spec,*packet,frame,d,bench,queue_probe);
             }else if(packet)why="unexpected shader tier/iterator count";
         }catch(const std::exception& e){if(in_scene)throw;why=e.what();}
-        if(find(spec))discard(spec);
+        finish_pending();if(find(spec))discard(spec);
+        if(bench&&!passed)std::fprintf(bench,"graph_%u,%u,%u,0,0,0,0,0,0,0,FAIL\n",stress?9u:dependent?2u:1u,w,h);
         if(probe_log){std::fprintf(probe_log,"GPU GRAPH ABI PROBE tier=%s filter=%u pass=%u reason=%s stress=%u\n",dependent?"dependent":"independent",unsigned(filter),unsigned(passed),passed?"ok":why.c_str(),unsigned(stress));std::fflush(probe_log);}
     }
     bool try_graph(const TargetSpec& spec,const NativeGraphPacket& packet,bool depth_valid,const Frame& source,const Draw& draw){
@@ -1630,9 +1844,9 @@ public:
         std::shared_ptr<const Texture> result;
         if(lazy){
             auto image=std::make_shared<Texture>();image->width=spec.width;image->height=spec.height;
-            const bool producing=pending_scene&&pending_color==storage->data;
-            if(producing&&!pending_generation)pending_generation=std::make_shared<GenerationFence>();
-            auto fence=producing?pending_generation:std::shared_ptr<GenerationFence>{};
+            auto* producer=producing(storage->data);
+            if(producer&&!producer->generation)producer->generation=std::make_shared<GenerationFence>();
+            auto fence=producer?producer->generation:std::shared_ptr<GenerationFence>{};
             auto pixels=size_t(spec.width)*spec.height;
             image->deferred=std::make_shared<DeferredTexturePixels>(pixels,
                 [this,storage,fence,stats=generation_copy_stats,w=spec.width,h=spec.height,pitch=t.pitch,pixels]{
@@ -1662,6 +1876,9 @@ public:
         }
         std::fprintf(log,"GPU SCENE OWNERSHIP waits=%u parked=%u unrelated_discards=%u scoped_reads=%u pending=%u\n",
             unsigned(full_waits),unsigned(parked_targets),unsigned(unrelated_discards),unsigned(scoped_reads),unsigned(pending_scene));
+        std::fprintf(log,"GPU NATIVE VIEWS mask=%x bindings=%u avoided_bytes=%llu\n",view_mask,unsigned(native_view_bindings),(unsigned long long)native_view_bytes);
+        std::fprintf(log,"GPU GRAPH QUEUE enabled=%u peak=%u queued=%u hazard_waits=%u replay_waits_avoided=%u\n",
+            unsigned(graph_queue_enabled),flight_peak,unsigned(graph_queued),unsigned(graph_hazard_waits),unsigned(graph_saved_replay_waits));
         std::fprintf(log,"GPU GRAPH CERTIFICATION validations=%u flat=%u challenges=%u challenge_passes=%u\n",
             unsigned(graph_validation_draws),unsigned(graph_flat_validations),unsigned(graph_challenges),unsigned(graph_challenge_passes));
         std::fprintf(log,"GPU NATIVE GENERATIONS exported=%u pending_exports=%u bytes=%llu cpu_copies=%u cpu_bytes=%llu direct_scanout=%u aliases=%u\n",
@@ -1814,6 +2031,38 @@ GxmBackend::~GxmBackend()=default;
 void GxmBackend::draw(const Frame& frame){ensure().renderer.draw(frame);}
 bool GxmBackend::gpu_idle()const noexcept{return !impl_||impl_->renderer.idle();}
 void GxmBackend::wait_gpu(){if(impl_)impl_->renderer.finish_pending();}
+void GxmBackend::benchmark_native(FILE* out){
+    if(!out)throw std::invalid_argument("benchmark output");
+    ensure().renderer.benchmark_native(out);
+    // End-to-end PM4 traffic (guest fetch, vertex/fragment translation,
+    // waits, resolve and sampling). Use no present/vblank in timed loops.
+    EdramFixture native(*this);
+    ReferenceTargetRenderer reference;
+    EdramFixture oracle(reference);
+    const auto expected=oracle.frame(.25f);
+    native.render(.25f);wait_gpu();
+    std::array<uint64_t,7> durations{},wait{};
+    for(unsigned i=0;i<durations.size();++i){
+        auto start=PerfClock::now();native.render(.25f);auto submitted=PerfClock::now();wait_gpu();auto done=PerfClock::now();
+        durations[i]=std::chrono::duration_cast<std::chrono::microseconds>(done-start).count();
+        wait[i]=std::chrono::duration_cast<std::chrono::microseconds>(done-submitted).count();
+    }
+    auto actual=snapshot(EdramFixture::big_target);
+    unsigned matched=0;
+    for(unsigned j=0;j<8;++j)for(unsigned i=0;i<8;++i){
+        const auto offset=size_t((2*j+1)*expected.height/16)*expected.width+(2*i+1)*expected.width/16;
+        bool same=true;
+        for(unsigned k=0;k<4;++k)same&=std::abs(int((expected.rgba[offset]>>(8*k))&255)-int((actual.rgba[offset]>>(8*k))&255))<=3;
+        matched+=same;
+    }
+    std::sort(durations.begin(),durations.end());std::sort(wait.begin(),wait.end());
+    std::fprintf(out,"pm4_resolve_composite,960,544,7,3,%llu,%llu,%llu,0,0,%s\n",
+        (unsigned long long)durations[3],(unsigned long long)durations[6],(unsigned long long)wait[3],
+        matched==64?"PASS":"FAIL");
+    if(log_)std::fprintf(log_,"BENCHMARK PM4 parity=%u/64 submissions=%u resolves=%u\n",matched,
+        unsigned(native.bridge().submissions()),unsigned(native.bridge().resolves()));
+    std::fflush(out);
+}
 void GxmBackend::trim_optional_caches() noexcept{if(impl_){impl_->shadow.trim_optional_caches();impl_->texture_views.trim();impl_->renderer.trim_idle();}}
 void GxmBackend::restore_edram_target(const TargetSpec& spec){
     if(!programmable_)throw std::logic_error("EDRAM transfer unavailable");

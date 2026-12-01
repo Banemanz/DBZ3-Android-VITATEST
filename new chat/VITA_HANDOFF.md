@@ -2341,3 +2341,13 @@ Tile-granular ownership, lazy plane restore, composed resolve fetch views and
 address-free PM4 ordering now replace avoidable work while keeping real fences.
 See [M55_TILE_OWNERSHIP_AND_LOGICAL_EVENTS.md](M55_TILE_OWNERSHIP_AND_LOGICAL_EVENTS.md)
 for source index, host test figures, exactness contracts and next priority.
+
+## M56 continuation
+Read M56_MASKED_NATIVE_EDRAM_AND_HARDWARE_BENCH.md first. M55 title
+trace through 1680 frames identifies 2.22 GB of CPU generation copies
+and no retained physical projections despite no guest resolve byte
+observers. M56 adds masked per-sample physical ownership, GXM graph
+queue gated by distinct-output parity, hardware swizzle views with
+separate gates and an auto-running asset-free device benchmark.
+No actual emulator timing available in this environment. Preserve
+private exact and Preview4 VPKs; source-only PR.

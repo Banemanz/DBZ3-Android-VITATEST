@@ -1,6 +1,8 @@
-# Vita native architecture: source-of-truth index (M60)
+# Vita native architecture: source-of-truth index (M61)
 
 Read this before rediscovering the stack.
+
+**M61:** [M61_NATIVE_TEXTURE_STREAMING_AND_SYNTHETIC_REGRESSION.md](M61_NATIVE_TEXTURE_STREAMING_AND_SYNTHETIC_REGRESSION.md) — exact single-copy RGBA caching, NEON row ingest and comparison, corrected compact-format gates, native fetch preparation, 24-texture synthetic pressure and GXM benchmark.
 
 **M60:** [M60_WHOLE_AOT_ARMV7_OPTIMIZER.md](M60_WHOLE_AOT_ARMV7_OPTIMIZER.md) — independent whole-AOT ARMv7 normalization, all-unit optimized compile with symbol checks, exact indexed dispatch, cached shader ALU metadata, and corrected per-window evidence.
 

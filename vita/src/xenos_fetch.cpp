@@ -6,6 +6,15 @@
 #include <stdexcept>
 #include <atomic>
 #include <mutex>
+#if defined(VITA_RECOMP_TEST_NEON)
+#include <simde/arm/neon.h>
+#define VITA_RGBA_NEON 1
+#define VITA_NEON(x) simde_##x
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#define VITA_RGBA_NEON 1
+#define VITA_NEON(x) x
+#endif
 namespace vita_recomp::render {
 namespace {
 uint32_t reg(const GpuRing& ring,uint32_t n){
@@ -65,6 +74,14 @@ std::array<float,4> read_vertex_fetch_bytes(const uint8_t* raw,const VertexFetch
     // applied after exponent adjustment. All packed formats use the
     // same conversion, including 32-bit normalized and integer inputs.
     std::array<float,4> v{},out{};
+    // Native float streams (including model position/UV/normal streams)
+    // need no integer-normalization or generic format dispatch. Retain
+    // finite validation and leave the generic exponent/swizzle path intact.
+    if((format==36||format==37||format==38||format==57)&&!exponent&&swizzle==0x688){
+        for(unsigned j=0;j<bytes/4;++j){auto w=word_le(data+j*4,f.endian);std::memcpy(&v[j],&w,4);
+            if(!std::isfinite(v[j]))throw std::invalid_argument("nonfinite vertex fetch");}
+        return v;
+    }
     auto convert=[&](uint32_t raw,unsigned bits){
         const uint64_t max=(uint64_t(1)<<bits)-1;
         uint32_t n=uint32_t(raw&max);
@@ -244,6 +261,82 @@ TextureLayout layout(const TextureFetch& f){
 }
 }
 uint32_t texture_extent(const TextureFetch& f){return f.unbound?0:layout(f).span;}
+namespace {
+using RgbaLanes=std::array<unsigned,4>;
+RgbaLanes rgba_lanes(const TextureFetch& f) {
+    RgbaLanes lanes{};
+    for(unsigned c=0;c<4;++c){
+        auto lane=(f.swizzle>>(3*c))&7;
+        if(lane>5)throw std::invalid_argument("texture swizzle");
+        lanes[c]=lane<4?lane^endian_xor[f.endian]:lane;
+    }
+    return lanes;
+}
+bool identity_lanes(const RgbaLanes& l){return l==RgbaLanes{0,1,2,3};}
+uint32_t rgba_word(const uint8_t* src,const RgbaLanes& l) {
+    uint32_t out=0;
+    for(unsigned c=0;c<4;++c)out|=uint32_t(l[c]<4?src[l[c]]:l[c]==5?255:0)<<(c*8);
+    return out;
+}
+// Process a whole contiguous row rather than four texels at a time.
+// vld4/vst4 deinterleave and compose endian+swizzle into one native
+// load/store pair. No temporary image, per-pixel branch or table load.
+#if VITA_RGBA_NEON
+using RgbaVectors=VITA_NEON(uint8x16x4_t);
+RgbaVectors rgba_vectors(const uint8_t* raw,const RgbaLanes& l){
+    const auto in=VITA_NEON(vld4q_u8)(raw);
+    RgbaVectors out{};
+    for(unsigned c=0;c<4;++c)out.val[c]=l[c]<4?in.val[l[c]]:VITA_NEON(vdupq_n_u8)(l[c]==5?255:0);
+    return out;
+}
+#endif
+void rgba_row(const uint8_t* raw,uint32_t* dst,size_t n,const RgbaLanes& l){
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    if(identity_lanes(l)){std::memcpy(dst,raw,n*4);return;}
+#endif
+    size_t i=0;
+#if VITA_RGBA_NEON && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    for(;i+16<=n;i+=16)VITA_NEON(vst4q_u8)(reinterpret_cast<uint8_t*>(dst+i),rgba_vectors(raw+i*4,l));
+#endif
+    for(;i<n;++i)dst[i]=rgba_word(raw+i*4,l);
+}
+bool rgba_row_matches(const uint8_t* raw,const uint32_t* dst,size_t n,const RgbaLanes& l){
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    if(identity_lanes(l))return std::memcmp(raw,dst,n*4)==0;
+#endif
+    // Cheap first-pixel rejection avoids large SIMD comparisons for a
+    // changing animation frame or genuinely different source contents.
+    if(n&&rgba_word(raw,l)!=dst[0])return false;
+    size_t i=0;
+#if VITA_RGBA_NEON && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    for(;i+16<=n;i+=16){
+        const auto a=rgba_vectors(raw+i*4,l),b=VITA_NEON(vld4q_u8)(reinterpret_cast<const uint8_t*>(dst+i));
+        auto match=VITA_NEON(vceqq_u8)(a.val[0],b.val[0]);
+        for(unsigned c=1;c<4;++c)match=VITA_NEON(vandq_u8)(match,VITA_NEON(vceqq_u8)(a.val[c],b.val[c]));
+        const auto words=VITA_NEON(vreinterpretq_u64_u8)(match);
+        if(VITA_NEON(vgetq_lane_u64)(words,0)!=UINT64_MAX||VITA_NEON(vgetq_lane_u64)(words,1)!=UINT64_MAX)return false;
+    }
+#endif
+    for(;i<n;++i)if(rgba_word(raw+i*4,l)!=dst[i])return false;
+    return true;
+}
+}
+bool linear_rgba_cacheable(const TextureFetch& f) noexcept{
+    if(f.unbound||f.tiled||f.format!=TextureFormat::rgba8||f.endian>3)return false;
+    for(unsigned c=0;c<4;++c)if(((f.swizzle>>(3*c))&7)>5)return false;
+    return true;
+}
+bool linear_rgba_matches(const TextureFetch& f,const uint8_t* raw,size_t extent,const Texture& image){
+    if(!raw||!linear_rgba_cacheable(f)||!image.cpu_resident()||image.depth24||
+       image.width!=f.width||image.height!=f.height||image.pixel_count()!=size_t(f.width)*f.height)return false;
+    const auto [cols,rows,unit,pitch_blocks,row_bytes,span,ox,oy]=layout(f);
+    if(extent!=span)return false;
+    const auto lanes=rgba_lanes(f);
+    const auto* pixels=image.pixels().data();
+    for(unsigned y=0;y<rows;++y)if(!rgba_row_matches(raw+size_t(y+oy)*row_bytes+ox*4,pixels+size_t(y)*cols,cols,lanes))return false;
+    return true;
+}
+
 bool texture_bytes_equal(const TextureFetch& f,const uint8_t* a,const uint8_t* b,size_t extent){
     if(!a||!b)return false;
     const auto [cols,rows,unit,pitch_blocks,row_bytes,span,ox,oy]=layout(f);
@@ -423,6 +516,14 @@ Texture read_texture(const GpuRing& ring,const TextureFetch& f){
             }
         };
         tex={f.width,f.height,RenderPixels(size_t(cols)*rows)};
+        if(!f.tiled){
+            auto linear=f;linear.swizzle=swizzle;
+            const auto lanes=rgba_lanes(linear);
+            for(uint32_t y=0;y<rows;++y)
+                rgba_row(raw+size_t(y+oy)*row_bytes+ox*4,tex.rgba.data()+size_t(y)*cols,cols,lanes);
+            if(f.format==TextureFormat::d24s8){tex.depth24=true;tex.depth_swizzle=uint16_t(f.swizzle);}
+            return tex;
+        }
         for(uint32_t y=0;y<rows;++y)for(uint32_t x=0;x<cols;){
             unsigned count=std::min(4u,cols-x);
             uint32_t at=f.tiled?xenos_tiled_offset(x+ox,y+oy,pitch_blocks,4):(y+oy)*row_bytes+(x+ox)*4;

@@ -682,16 +682,23 @@ FragmentValidation validate_draw_fragment(const ProgrammableDraw& p,const Fragme
 std::optional<FragmentPlan> prepare_draw_fragment(const ProgrammableDraw& p,bool fold_solid_textures){
     if(!p.pixel||p.vertices.empty())return {};
     FragmentSpecialization spec;
-    for(unsigned j=0;j<16;++j)for(unsigned k=0;k<4;++k){
-        const float a=(p.varying_mask&(1u<<j))?p.vertices.front().varying[j][k]:0.f;
-        bool uniform=true;float bound=std::abs(a);
-        if(p.varying_mask&(1u<<j))for(const auto& vertex:p.vertices){
-            const float b=vertex.varying[j][k];
-            uniform&=std::memcmp(&a,&b,sizeof(float))==0;
-            bound=std::max(bound,std::abs(b));
+    // Stream each vertex's contiguous varying bank once. The previous
+    // lane-major pass revisited the entire model vertex array 64 times.
+    // Compare float bits (signed zeros remain distinct), retain maxima
+    // in original per-lane vertex order, and never inspect absent lanes.
+    spec.constant_mask=UINT64_MAX;
+    for(unsigned j=0;j<16;++j)if(p.varying_mask&(1u<<j))for(unsigned k=0;k<4;++k){
+        const auto a=p.vertices.front().varying[j][k];
+        spec.constants[j][k]=a;spec.input_bounds[j][k]=std::abs(a);
+    }
+    for(const auto& vertex:p.vertices){
+        for(unsigned j=0;j<16;++j)if(p.varying_mask&(1u<<j)){
+            for(unsigned k=0;k<4;++k){
+                const auto b=vertex.varying[j][k],a=spec.constants[j][k];
+                if(std::memcmp(&a,&b,sizeof(float))!=0)spec.constant_mask&=~(uint64_t(1)<<(j*4+k));
+                spec.input_bounds[j][k]=std::max(spec.input_bounds[j][k],std::abs(b));
+            }
         }
-        spec.input_bounds[j][k]=bound;
-        if(uniform){spec.constant_mask|=uint64_t(1)<<(j*4+k);spec.constants[j][k]=a;}
     }
     if(fold_solid_textures)for(unsigned j=0;j<32;++j)if(p.pixel->texture_mask&(1u<<j)){
         const auto& s=p.samplers[j];

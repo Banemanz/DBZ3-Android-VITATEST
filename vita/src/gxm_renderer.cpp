@@ -1068,6 +1068,10 @@ public:
             try{
                 auto p=std::make_shared<CompactTexture>();p->profile=CompactProfile(i);
                 p->width=32;p->height=32;p->force_alpha=false;
+                // Small test textures previously used the ordinary heap
+                // (<64 KiB), so all compact binds missed before sampling.
+                // Charge real mapped storage without changing logical pitch.
+                p->bytes.reserve(64*1024);
                 if(i<unsigned(CompactProfile::bc1)){
                     p->format=i<unsigned(CompactProfile::rg00)?TextureFormat::r8:TextureFormat::rg8;
                     auto unit=texture_unit(p->format);p->pitch=32*unit;p->swizzle=components[i];
@@ -1110,6 +1114,7 @@ public:
                 auto count=compact_bindings;
                 submit(spec,texture_frame(image),false);
                 auto got=snapshot(spec);
+                if(compact_bindings==count&&probe_log)std::fprintf(probe_log,"GPU COMPACT UNEXERCISED profile=%u mapped=%u\n",i,unsigned(!image->cpu_resident()));
                 for(size_t n=0;n<got.rgba.size();++n)if(got.rgba[n]!=expected.rgba[n]){
                     if(mismatches<1&&probe_log)std::fprintf(probe_log,"GPU COMPACT PIXEL profile=%u index=%u actual=%08x expected=%08x\n",i,unsigned(n),got.rgba[n],expected.rgba[n]);
                     ++mismatches;
@@ -1117,6 +1122,7 @@ public:
                 pass=!mismatches&&compact_bindings>count&&!image->cpu_resident();
                 if(pass){
                     auto challenge=std::make_shared<CompactTexture>(*p);
+                    challenge->bytes.reserve(64*1024);
                     for(unsigned n=0;n<challenge->bytes.size();++n)
                         challenge->bytes[n]=uint8_t((n*137u+n/11u*29u)^0x93u);
                     auto reference=make_compact_texture(challenge)->cpu_copy();
@@ -2650,12 +2656,14 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
     // Pure full-plane solid clears are cheaper as the shadow's bulk fill
     // than a GPU scene + wait + readback. Never skip depth/stencil state.
     if(frame.draws.size()==1&&plans[0]==NativeLower::supported){
-        const auto& d=lowered[0];Frame clear=native;clear.draws={d};
-        if(d.material==Material::color&&!d.float_color&&!native_writes_depth(d)&&fully_overwrites_target(clear,spec.width,spec.height)){
-            uint32_t color=clear.vertices[clear.indices[d.first]].rgba;bool uniform=true;
-            for(uint32_t i=1;i<d.count;++i)uniform&=clear.vertices[clear.indices[d.first+i]].rgba==color;
+        const auto& d=lowered[0];
+        native.draws={d};
+        if(d.material==Material::color&&!d.float_color&&!native_writes_depth(d)&&fully_overwrites_target(native,spec.width,spec.height)){
+            uint32_t color=native.vertices[native.indices[d.first]].rgba;bool uniform=true;
+            for(uint32_t i=1;i<d.count;++i)uniform&=native.vertices[native.indices[d.first+i]].rgba==color;
             if(uniform){b.shadow.clear_region(spec,{0,0,spec.width,spec.height},color,{});b.cpu_written(spec,true,false);++b.fast_clears;return;}
         }
+        native.draws.clear();
     }
     size_t first=0;
     while(first<plans.size()){

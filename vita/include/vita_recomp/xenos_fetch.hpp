@@ -54,6 +54,10 @@ uint32_t xenos_tiled_offset(uint32_t x,uint32_t y,uint32_t pitch_blocks,uint32_t
 uint32_t texture_extent(const TextureFetch&);
 // Compare only bytes actually sampled by this base-level layout; padding is not texture content.
 bool texture_bytes_equal(const TextureFetch&,const uint8_t*,const uint8_t*,size_t extent);
+// Linear RGBA8 representations can use the immutable decoded image itself
+// as the exact cache key, eliminating the duplicate guest-byte snapshot.
+bool linear_rgba_cacheable(const TextureFetch&) noexcept;
+bool linear_rgba_matches(const TextureFetch&,const uint8_t*,size_t extent,const Texture&);
 // Texture ingestion profiles represent only exact, directly sampleable GXM
 // layouts. A renderer certifies each profile independently before guest use.
 enum class CompactProfile:uint8_t {

@@ -93,6 +93,21 @@ fi
 # dynamic issue decoding for diverse source/relative address encodings.
 "$CXX" "${FLAGS[@]}" "${OBJECTS[@]}" vita/tests/test_shader_issues.cpp "${CODEC_LIBS[@]}" -o "$OUT/test-shader-issues"
 "$OUT/test-shader-issues"
+# Stress the exact texture-cache working set in the bridge, plus the
+# independent scalar oracle. Exercise the Cortex-A9 NEON row implementation
+# via SIMDe even when the test host has no ARM hardware.
+"$CXX" "${FLAGS[@]}" "${OBJECTS[@]}" vita/tests/test_texture_streaming.cpp "${CODEC_LIBS[@]}" -o "$OUT/test-texture-streaming"
+"$OUT/test-texture-streaming"
+if [[ -n "${VITA_REXSDK:-}" ]]; then
+    "$CXX" "${FLAGS[@]}" -DVITA_RECOMP_TEST_NEON -c vita/src/xenos_fetch.cpp -o "$OUT/xenos-fetch-neon.o"
+    FETCH_NEON_OBJECTS=()
+    for obj in "${OBJECTS[@]}"; do
+        if [[ "$obj" == */xenos_fetch.cpp.o ]]; then FETCH_NEON_OBJECTS+=("$OUT/xenos-fetch-neon.o")
+        else FETCH_NEON_OBJECTS+=("$obj"); fi
+    done
+    "$CXX" "${FLAGS[@]}" "${FETCH_NEON_OBJECTS[@]}" vita/tests/test_texture_streaming.cpp "${CODEC_LIBS[@]}" -o "$OUT/test-texture-streaming-neon"
+    "$OUT/test-texture-streaming-neon"
+fi
 python3 -m unittest discover -s vita/tests -p 'test_*.py' -v
 
 "$CXX" "${FLAGS[@]}" -Droundevenf=vita_test_roundevenf -c vita/src/armv7_math.cpp -o "$OUT/armv7-math.o"

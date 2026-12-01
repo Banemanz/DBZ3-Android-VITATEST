@@ -3338,8 +3338,9 @@ int main(int argc,char** argv){
     {
         using namespace render;
         // The title trace repeatedly cleared a 12 MiB texture cache.
-        // Eight 512x512 RGBA images plus their exact guest bytes consume
-        // 16 MiB. Exercise 535 pressure notifications, with real byte
+        // Eight 512x512 RGBA images formerly needed 16 MiB with
+        // duplicate raw guest bytes. M61 stores only 8 MiB. Exercise 535
+        // pressure notifications, with real byte
         // checks rather than content hashes or generation assumptions.
         auto mem=std::make_unique<GuestMemory>(16*1024*1024);
         PhysicalArena physical(*mem);GpuRing ring(*mem,physical);
@@ -3371,7 +3372,7 @@ int main(int argc,char** argv){
             }
             const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count();
             check(exact&&bridge.texture_decodes()==count&&bridge.texture_evictions()==0&&
-                loaded.used>=before.used+2*count*extent,"M47 pooled cache survives 535 pressure events with exact guest bytes");
+                loaded.used==before.used+count*extent&&bridge.cached_texture_bytes()==count*extent,"M47/M61 pooled cache survives 535 pressure events with exact single-copy image keys");
             std::cout<<"M47 CACHE PRESSURE: "<<535*count<<" lookups, "<<bridge.texture_decodes()
                 <<" decodes, "<<bridge.texture_evictions()<<" evictions, "<<elapsed<<" ms\n";
             // Direct aliases must remain immutable when guest memory

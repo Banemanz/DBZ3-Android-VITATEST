@@ -85,6 +85,24 @@ ShaderProgram::DecodedIssue decode_issue(const ShaderProgram::Op& i){
     }
     return issue;
 }
+ShaderProgram::DecodedFetch decode_fetch(const ShaderProgram::Op& i){
+    ShaderProgram::DecodedFetch f{};
+    if(!i.fetch)return f;
+    f.vertex=(i.a&31)==0;
+    f.source=(i.a>>5)&63;f.dest=(i.a>>12)&63;f.swizzle=i.b&4095;
+    f.predicated=(i.b>>31)!=0;f.condition=(i.c>>31)!=0;
+    if(f.vertex){
+        f.mini=(i.b>>30)&1;f.rounded=(i.b&(1u<<15))!=0;
+        f.index_lane=i.a>>30;f.stride=(i.c&255)*4;f.slot=((i.a>>20)&31)*3+((i.a>>25)&3);
+        f.offset=sext((i.c>>8)&0x7fffff,23)*4;
+        f.format=(i.b>>16)&63;f.conversion=(i.b>>12)&7;f.exponent=int8_t(sext((i.b>>24)&63,6));
+    }else{
+        f.slot=(i.a>>20)&31;f.coord_u=(i.a>>26)&3;f.coord_v=(i.a>>28)&3;
+        f.mag=(i.b>>12)&3;f.min=(i.b>>14)&3;f.unnormalized=(i.a&(1u<<25))!=0;
+        f.offset_x2=int8_t(sext((i.c>>16)&31,5));f.offset_y2=int8_t(sext((i.c>>21)&31,5));
+    }
+    return f;
+}
 void write_fetch(ShaderVec& dst,const ShaderVec& src,unsigned sw){
     for(unsigned j=0;j<4;++j){
         unsigned c=(sw>>(3*j))&7;
@@ -160,7 +178,8 @@ std::shared_ptr<const ShaderProgram> decode_program(const GpuRing::Shader& words
         p->input_read_mask=read;
     }
     p->decoded_issues.reserve(p->ops.size());
-    for(const auto& i:p->ops)p->decoded_issues.push_back(decode_issue(i));
+    p->decoded_fetches.reserve(p->ops.size());
+    for(const auto& i:p->ops){p->decoded_issues.push_back(decode_issue(i));p->decoded_fetches.push_back(decode_fetch(i));}
     return p;
 }
 uint32_t active_texture_mask(const ShaderProgram& p,const ShaderUniforms& u) noexcept{
@@ -200,6 +219,7 @@ ShaderResult execute_program(const ShaderProgram& p,const ShaderBindings& bindin
     uint32_t last_index=0,last_slot=0,last_stride=0;
     float previous=0;
     const bool prepared_issue=p.decoded_issues.size()==p.ops.size()&&!p.decoded_issues.empty();
+    const bool prepared_fetch=p.decoded_fetches.size()==p.ops.size()&&!p.decoded_fetches.empty();
     auto constant=[&](int n,unsigned c){return n>=0&&n<512?u.values[unsigned(n)][c]:0.f;};
     for(const auto& clause:p.clauses){
         unsigned kind=clause.kind&3;bool cond=(clause.kind&4)!=0;
@@ -208,27 +228,26 @@ ShaderResult execute_program(const ShaderProgram& p,const ShaderBindings& bindin
         for(unsigned ni=0;ni<clause.count;++ni){
             const auto& i=p.ops[clause.first+ni];
             if(i.fetch){
-                if((i.b>>31)&&predicate!=bool(i.c>>31))continue;
+                ShaderProgram::DecodedFetch decoded{};
+                const auto& f=prepared_fetch?p.decoded_fetches[clause.first+ni]:(decoded=decode_fetch(i));
+                if(f.predicated&&predicate!=f.condition)continue;
                 ShaderVec val{};
-                if((i.a&31)==0){
-                    bool mini=(i.b>>30)&1;
-                    if(!mini){
-                        float idx=r[(i.a>>5)&63][i.a>>30];
-                        idx=std::floor(idx+((i.b&(1u<<15))?.5f:0.f));
+                if(f.vertex){
+                    if(!f.mini){
+                        float idx=r[f.source][f.index_lane];
+                        idx=std::floor(idx+(f.rounded?.5f:0.f));
                         if(!std::isfinite(idx)||idx<0||idx>16777215)throw std::invalid_argument("vertex fetch index");
-                        last_index=uint32_t(idx);last_stride=(i.c&255)*4;
-                        last_slot=((i.a>>20)&31)*3+((i.a>>25)&3);have_full=true;
+                        last_index=uint32_t(idx);last_stride=f.stride;last_slot=f.slot;have_full=true;
                     }
                     if(!have_full||!bindings.vertex_fetch)throw std::invalid_argument("missing vertex fetch resource");
-                    // Callback returns unswizzled source lanes.
-                    val=bindings.vertex_fetch(bindings.context,last_slot,last_index,last_stride,sext((i.c>>8)&0x7fffff,23)*4,(i.b>>16)&63,(i.b>>12)&7,int8_t(sext((i.b>>24)&63,6)));
+                    val=bindings.vertex_fetch(bindings.context,last_slot,last_index,last_stride,f.offset,f.format,f.conversion,f.exponent);
                 }else{
                     if(!bindings.texture_fetch)throw std::invalid_argument("missing texture resource");
-                    const auto& coord=r[(i.a>>5)&63];
-                    val=bindings.texture_fetch(bindings.context,(i.a>>20)&31,coord[(i.a>>26)&3],coord[(i.a>>28)&3],(i.b>>12)&3,(i.b>>14)&3,
-                        bool(i.a&(1u<<25)),.5f*sext((i.c>>16)&31,5),.5f*sext((i.c>>21)&31,5));
+                    const auto& coord=r[f.source];
+                    val=bindings.texture_fetch(bindings.context,f.slot,coord[f.coord_u],coord[f.coord_v],f.mag,f.min,
+                        f.unnormalized,.5f*f.offset_x2,.5f*f.offset_y2);
                 }
-                write_fetch(r[(i.a>>12)&63],val,i.b&4095);continue;
+                write_fetch(r[f.dest],val,f.swizzle);continue;
             }
             if((i.b&(1u<<28))&&predicate!=bool((i.b>>27)&1))continue;
             // Shared interpreter arithmetic and write order remain the

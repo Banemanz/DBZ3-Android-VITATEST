@@ -1,4 +1,6 @@
 #include "vita_recomp/xenos_program.hpp"
+#include "vita_recomp/xenos_fetch.hpp"
+#include "vita_recomp/render_core.hpp"
 #include <cmath>
 #include <cstring>
 #include <cstdio>
@@ -15,8 +17,98 @@ bool equal(const ShaderResult& a,const ShaderResult& b){
     for(unsigned i=0;i<16;++i)if(!bits_equal(a.vertex.varying[i],b.vertex.varying[i]))return false;
     return true;
 }
+// Independent full/mini fetch call log. Verify exact decoded fields
+// against the old instruction bit layout, not only cached-vs-uncached.
+void fetch_cases(){
+    unsigned cases=0;
+    for(unsigned n=0;n<256;++n){
+        const unsigned slot=n%96,format=n%2?57:36,mini_format=n%3?38:6;
+        const int offset=int(n%31)-15,mini_offset=int(n%63)-31,exponent=int(n%64)-32;
+        const unsigned stride=(n%64+1)*4,conversion=n%8;
+        uint32_t va=(1u<<12)|(1u<<19)|((slot/3)<<20)|((slot%3)<<25);
+        uint32_t vb=0xa88u|(format<<16)|(conversion<<12)|((unsigned(exponent)&63)<<24);
+        uint32_t vc=(stride/4)|((unsigned(offset)&0x7fffff)<<8);
+        uint32_t ma=(2u<<12)|(1u<<19)|(31u<<20)|(1u<<25);
+        uint32_t mb=0x688u|(mini_format<<16)|(1u<<30);
+        uint32_t mc=(unsigned(mini_offset)&0x7fffff)<<8;
+        const auto words=std::make_shared<const std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            1u|(3u<<12)|(5u<<16),0x2000u,0u,va,vb,vc,ma,mb,mc,
+            62u|0x8000u|(15u<<16)|(50u<<26),0,(2u<<16)|(2u<<8)|(2u<<24)|(3u<<30)});
+        std::string error;auto p=decode_program(words,true,error);check(bool(p));
+        check(p->decoded_fetches.size()==3);
+        const auto& f=p->decoded_fetches[0];const auto& m=p->decoded_fetches[1];
+        check(f.slot==slot&&f.dest==1&&f.stride==stride&&f.offset==offset*4&&f.exponent==exponent&&f.format==format&&f.conversion==conversion);
+        check(m.mini&&m.dest==2&&m.offset==mini_offset*4&&m.format==mini_format);
+        struct Call{unsigned slot,index,stride;int offset;unsigned format,conversion;int exponent;};
+        struct State{std::vector<Call> calls;};
+        State a,b;ShaderUniforms u;
+        auto cb=+[](const void* ctx,unsigned slot,uint32_t index,uint32_t stride,int32_t off,uint32_t fmt,uint8_t conv,int8_t exp){
+            auto* state=const_cast<State*>(static_cast<const State*>(ctx));
+            state->calls.push_back({slot,index,stride,off,fmt,conv,exp});
+            return ShaderVec{float(index),float(off),float(fmt),1.f};
+        };
+        ShaderProgram old=*p;old.decoded_fetches.clear();
+        for(unsigned index:{0u,1u,255u,65534u}){
+            a.calls.clear();b.calls.clear();
+            auto x=execute_program(*p,ShaderBindings{&u,&a,cb},index);
+            auto y=execute_program(old,ShaderBindings{&u,&b,cb},index);
+            check(equal(x,y)&&a.calls.size()==2&&b.calls.size()==2);
+            for(unsigned j=0;j<2;++j){
+                const auto& c=a.calls[j];const auto& d=b.calls[j];
+                check(c.slot==slot&&c.index==index&&c.stride==stride&&c.offset==(j?mini_offset:offset)*4&&
+                    c.format==(j?mini_format:format)&&c.conversion==(j?0:conversion)&&c.exponent==(j?0:exponent));
+                check(c.slot==d.slot&&c.index==d.index&&c.stride==d.stride&&c.offset==d.offset&&
+                    c.format==d.format&&c.conversion==d.conversion&&c.exponent==d.exponent);
+            }
+            ++cases;
+        }
+        // Explicit coordinate source, half-texel offsets, filtering,
+        // predication skip and unnormalized flag for fragment fetch.
+        const unsigned sx=n%4,sy=(n/4)%4,fs=n%32;
+        const int ox=int(n%32)-16,oy=int((n/3)%32)-16;
+        va=1u|(2u<<12)|(1u<<19)|(fs<<20)|(sx<<26)|(sy<<28)|(uint32_t(n&1)<<25);
+        vb=0x688u|((n&1?1u:3u)<<12)|((n&2?0u:3u)<<14);
+        vc=0x4000u|((unsigned(ox)&31)<<16)|((unsigned(oy)&31)<<21);
+        auto ps=std::make_shared<const std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            1u|(2u<<12)|(1u<<16),0x2000u,0u,va,vb,vc,
+            0x8000u|(15u<<16)|(50u<<26),0,(2u<<16)|(2u<<8)|(2u<<24)|(3u<<30)});
+        auto shader=decode_program(ps,false,error);check(bool(shader));
+        const auto& t=shader->decoded_fetches[0];
+        check(t.slot==fs&&t.coord_u==sx&&t.coord_v==sy&&t.offset_x2==ox&&t.offset_y2==oy&&t.unnormalized==bool(n&1));
+        struct Sample{unsigned calls=0,slot=0;float u=0,v=0,x=0,y=0;int mag=0,min=0;bool unnormalized=false;};
+        Sample sample;ShaderVaryings in{};in[0]={1,2,3,4};
+        auto sampler=+[](const void* ctx,unsigned slot,float u,float v,int mag,int min,bool un,float x,float y){
+            auto* s=const_cast<Sample*>(static_cast<const Sample*>(ctx));
+            *s={s->calls+1,slot,u,v,x,y,mag,min,un};return ShaderVec{u,v,x,y};
+        };
+        auto result=execute_program(*shader,ShaderBindings{&u,&sample,nullptr,sampler},0,&in);
+        check(sample.calls==1&&sample.slot==fs&&sample.u==in[0][sx]&&sample.v==in[0][sy]&&sample.x==.5f*ox&&sample.y==.5f*oy);
+        check(sample.mag==(n&1?1:3)&&sample.min==(n&2?0:3)&&sample.unnormalized==bool(n&1));
+        ShaderProgram oldps=*shader;oldps.decoded_fetches.clear();sample={};
+        check(equal(result,execute_program(oldps,ShaderBindings{&u,&sample,nullptr,sampler},0,&in)));
+        ++cases;
+    }
+    std::printf("M61 shader fetch: %u full/mini/fragment execution and independent operand checks PASS\n",cases);
+}
+void float_fetch_cases(){
+    // 4 native float layouts, all endian permutations and signed zeros.
+    const unsigned lanes[]={0,1,3,2};
+    const std::array<float,4> original{-.0f,1.125f,-17.25f,1023.5f};
+    unsigned cases=0;
+    for(unsigned endian=0;endian<4;++endian)for(unsigned fmt:{36u,37u,38u,57u}){
+        auto count=fmt==36?1u:fmt==37?2u:fmt==38?4u:3u;
+        std::array<uint8_t,32> data{};
+        for(unsigned j=0;j<count;++j){uint32_t bits;std::memcpy(&bits,&original[j],4);for(unsigned k=0;k<4;++k)data[4*j+(k^lanes[endian])]=uint8_t(bits>>(8*k));}
+        VertexFetch f{0,32,endian};
+        auto got=read_vertex_fetch_bytes(data.data(),f,0,16,0,fmt,0x688);
+        ShaderVec expected{};std::copy_n(original.begin(),count,expected.begin());
+        check(bits_equal(got,expected));++cases;
+    }
+    std::printf("M61 native float vertex fetch: %u endian/layout checks PASS\n",cases);
+}
 }
 int main(){
+    fetch_cases();float_fetch_cases();
     std::mt19937 rng(1968);unsigned cases=0;
     for(bool vertex:{false,true}){
         for(unsigned n=0;n<256;++n){

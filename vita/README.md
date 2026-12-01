@@ -2355,3 +2355,7 @@ nonblocking imports skip unnecessary lock eligibility checks; validated shader
 ALU descriptors are decoded once. All private source/object caches stay local.
 Host tests pass; -O2 adds ~4.69 MiB AOT TEXT and hardware performance remains
 unverified. For compact builds use VITA_AOT_OPT=s.
+
+### M61 native texture streaming and synthetic workloads
+
+[Design, latest evidence, and tests](../new%20chat/M61_NATIVE_TEXTURE_STREAMING_AND_SYNTHETIC_REGRESSION.md). Exact single-copy linear RGBA8 texture cache, Cortex-A9 NEON row conversion/comparison, mapped compact-format certification, cached vertex/fragment fetch metadata and locality improvements. Scalar and SIMDe synthetic workload checks 1.4M pixels and a 24-image working set without increasing cache budget; optional asset-free GXM benchmark runs the same workload with an independent readback oracle. No device FPS claim.

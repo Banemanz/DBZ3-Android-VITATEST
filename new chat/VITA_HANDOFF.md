@@ -2414,3 +2414,8 @@ compiler script to recompile only matched hot functions from new logs.
 ## M60 whole-AOT continuation
 
 Read [M60_WHOLE_AOT_ARMV7_OPTIMIZER.md](M60_WHOLE_AOT_ARMV7_OPTIMIZER.md) first. All 45 owner-local AOT units compiled with preserved guest symbol inventories. No profile needed; new sparse dispatch and predecoded shader issue paths passed independent differentials. AOT TEXT grew ~4.69 MiB at -O2; test compact tier if memory/cache regresses. Latest M59.1 texture decode figures are cumulative, XMA decode was idle, and GPU waits still dominate a substantial fraction of wall. No console FPS or in-game model correctness claim.
+
+
+## M61 texture streaming continuation
+
+Read [M61_NATIVE_TEXTURE_STREAMING_AND_SYNTHETIC_REGRESSION.md](M61_NATIVE_TEXTURE_STREAMING_AND_SYNTHETIC_REGRESSION.md) first. Latest owner trace has 634 decodes/30 presents and 12 retained textures, usually linear RGBA8. Single-copy canonical cache uses exact transformed pixel equality; 720 synthetic requests now need just 24 decodes vs 720 old, at identical byte budget. Native NEON row ingest, full/mini shader fetch predecode, floating vertex specialization, vertex-major varying analysis, and mapped storage fix for 19 compact probes. Expanded scalar/NEON tests and asset-free GXM benchmark; no actual title FPS or new native shader gate claim.

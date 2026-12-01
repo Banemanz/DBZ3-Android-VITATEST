@@ -41,6 +41,16 @@ struct ShaderProgram {
         uint8_t vop=0,sop=0,vm=0,sm=0,maskv=0,masks=0;
         bool export_value=false;
     };
+    // Decode resource operands once, including full/mini vertex fetch
+    // state and signed offsets. These remain independent of dynamic index.
+    struct DecodedFetch {
+        uint16_t swizzle=0,stride=0;
+        int32_t offset=0;
+        uint8_t source=0,dest=0,slot=0,format=0,conversion=0,index_lane=0;
+        int8_t exponent=0,offset_x2=0,offset_y2=0;
+        uint8_t mag=0,min=0,coord_u=0,coord_v=0;
+        bool vertex=false,mini=false,rounded=false,predicated=false,condition=false,unnormalized=false;
+    };
     bool vertex=false,requires_vertex_patch=false,may_discard=false;
     uint16_t varying_mask=0;
     // Conservative mask of interpolators possibly read before a guaranteed full overwrite.
@@ -50,6 +60,7 @@ struct ShaderProgram {
     std::vector<Clause> clauses;
     std::vector<Op> ops;
     std::vector<DecodedIssue> decoded_issues;
+    std::vector<DecodedFetch> decoded_fetches;
 };
 std::shared_ptr<const ShaderProgram> decode_program(const GpuRing::Shader&,bool vertex,std::string& error,bool audit_unpatched=false);
 ShaderUniforms shader_uniforms(const GpuRing&,bool vertex);

@@ -185,8 +185,10 @@ std::shared_ptr<const Texture> XenosDrawBridge::cached_texture(const GpuRing& r,
     }
     auto bytes=r.physical_read(desc.physical,extent);
     for(auto it=textures_.begin();it!=textures_.end();++it){
-        if(same_texture(it->desc,desc)&&it->bytes.size()==extent&&texture_bytes_equal(desc,bytes,it->bytes.data(),extent)){
+        if(same_texture(it->desc,desc)&&(it->canonical?linear_rgba_matches(desc,bytes,extent,*it->texture):
+           it->bytes.size()==extent&&texture_bytes_equal(desc,bytes,it->bytes.data(),extent))){
             if(it->resolved)++resolve_hits_;
+            if(it->canonical)++canonical_hits_;
             auto hit=std::move(*it);textures_.erase(it);textures_.push_back(std::move(hit));
             return textures_.back().texture;
         }
@@ -195,7 +197,8 @@ std::shared_ptr<const Texture> XenosDrawBridge::cached_texture(const GpuRing& r,
     // This is especially important when the CDRAM arena is nearly full:
     // decode-first otherwise momentarily duplicates the working set.
     const auto pool=render_storage_stats();
-    const size_t charge=extent+size_t(texture_pitch(desc.width))*desc.height*4u;
+    const bool canonical=linear_rgba_cacheable(desc);
+    const size_t charge=(canonical?0:extent)+size_t(texture_pitch(desc.width))*desc.height*4u;
     const size_t budget=pool.capacity>=24*1024*1024?20*1024*1024:12*1024*1024;
     if(charge<=budget)while(!textures_.empty()&&(texture_bytes_+charge>budget||textures_.size()>=texture_entry_limit)){
         ++texture_evictions_;texture_bytes_-=textures_.front().bytes.size()+texture_storage(*textures_.front().texture);
@@ -224,7 +227,8 @@ std::shared_ptr<const Texture> XenosDrawBridge::cached_texture(const GpuRing& r,
 }
 void XenosDrawBridge::cache_texture(const TextureFetch& desc,const uint8_t* bytes,uint32_t extent,
                                   std::shared_ptr<const Texture> tex,bool resolved){
-    size_t add=extent+texture_storage(*tex);
+    const bool canonical=!resolved&&linear_rgba_cacheable(desc)&&tex->cpu_resident();
+    size_t add=(canonical?0:extent)+texture_storage(*tex);
     const size_t cache_budget=render_storage_stats().capacity>=24*1024*1024?20*1024*1024:12*1024*1024;
     if(add>cache_budget)return; // do not reject a valid texture solely for an optional cache
     // Superseded resolve captures should stop pinning native surfaces.
@@ -240,7 +244,10 @@ void XenosDrawBridge::cache_texture(const TextureFetch& desc,const uint8_t* byte
         ++texture_evictions_;texture_bytes_-=textures_.front().bytes.size()+texture_storage(*textures_.front().texture);
         textures_.erase(textures_.begin());
     }
-    textures_.push_back({desc,RenderBuffer<uint8_t>(bytes,bytes+extent),std::move(tex),resolved});texture_bytes_+=add;
+    RenderBuffer<uint8_t> snapshot;
+    if(!canonical)snapshot.assign(bytes,bytes+extent);
+    textures_.push_back({desc,std::move(snapshot),std::move(tex),resolved,canonical});texture_bytes_+=add;
+    if(canonical)canonical_saved_+=extent;
 }
 void XenosDrawBridge::trim_optional_caches() noexcept{
     projection_views_.clear();

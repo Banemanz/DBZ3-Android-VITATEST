@@ -2331,3 +2331,13 @@ in-flight scene retires. Read
 for exact sample and padding contracts, Linux benchmarks, synchronization
 references, remaining gates and new diagnostics. Owner testing paused;
 continue architectural work without assuming a measured Vita speedup.
+
+## M55 continuation
+
+M54 Preview4 owner trace through frame 990: all dependent graph draws native,
+zero CPU draws, internal 377 ms wall average, 203 ms explicit wait, 1726
+physical projection materializations and 1733 native image CPU copies.
+Tile-granular ownership, lazy plane restore, composed resolve fetch views and
+address-free PM4 ordering now replace avoidable work while keeping real fences.
+See [M55_TILE_OWNERSHIP_AND_LOGICAL_EVENTS.md](M55_TILE_OWNERSHIP_AND_LOGICAL_EVENTS.md)
+for source index, host test figures, exactness contracts and next priority.

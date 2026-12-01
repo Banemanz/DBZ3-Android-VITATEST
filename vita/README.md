@@ -2264,3 +2264,14 @@ A logical target discarded during an outstanding scene stays alive until
 the existing context fence retires it. See
 [M54 architecture notes](../new%20chat/M54_PHYSICAL_NATIVE_COLOR_ARCHIVE.md)
 for the bounded ownership contract and host differential tests.
+
+### M55 — tile-granular EDRAM ownership and logical events
+
+Retire completely superseded physical tile projections even when target
+sample layouts differ. Nonuniform color/depth restoration is observation
+driven. Full-tile RGBA8 resolve fetches compose endian and channel swizzles
+without writing guest tiled bytes; true byte access remains exact. Address-free
+PM4 events may cross immutable draw batches; real memory/timestamp/idle
+fences still retire GPU work. The host tests exercise changed-grid projection,
+alias clears, alternate views and explicit fence ordering. See
+[M55 architecture notes](../new%20chat/M55_TILE_OWNERSHIP_AND_LOGICAL_EVENTS.md).

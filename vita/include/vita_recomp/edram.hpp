@@ -28,6 +28,8 @@ public:
     size_t projection_hits()const noexcept{return projection_hits_;}
     size_t projection_materializations()const noexcept{return projection_materializations_;}
     size_t projection_replacements()const noexcept{return projection_replacements_;}
+    size_t projection_tiles_retired()const noexcept{return projection_tiles_retired_;}
+    size_t projection_tiles_materialized()const noexcept{return projection_tiles_materialized_;}
     size_t bytes()const noexcept{return sizeof(tiles_)+dense_count_*sizeof(Dense)+projected_bytes_;}
     size_t solid_tiles()const noexcept{return solid_count_;}
     size_t dense_tiles()const noexcept{return dense_count_;}
@@ -40,9 +42,16 @@ private:
     std::array<Tile,tile_count> tiles_{};
     size_t dense_count_=0,solid_count_=0;
     Dense& materialize(Tile&);
-    struct Projection {TargetSpec spec;std::shared_ptr<const Texture> image;size_t charge;};
+    struct Projection {
+        TargetSpec spec;std::shared_ptr<const Texture> image;size_t charge;
+        std::bitset<tile_count> live;
+    };
     std::vector<Projection> projections_;
     size_t projected_bytes_=0,projection_hits_=0,projection_materializations_=0,projection_replacements_=0;
+    size_t projection_tiles_retired_=0,projection_tiles_materialized_=0;
+    void retire_tile(size_t tile);
+    void materialize_tile(size_t projection,size_t tile);
+    void erase_empty_projections() noexcept;
     void materialize_projection(size_t);
     void write_run(size_t,const uint32_t*,size_t);
     void drop_covered_tiles(const TargetSpec&) noexcept;
@@ -68,6 +77,10 @@ public:
     size_t backing_projection_hits()const noexcept{return backing_?backing_->projection_hits():0;}
     size_t backing_projection_materializations()const noexcept{return backing_?backing_->projection_materializations():0;}
     size_t backing_projection_replacements()const noexcept{return backing_?backing_->projection_replacements():0;}
+    size_t backing_projection_tiles_retired()const noexcept{return backing_?backing_->projection_tiles_retired():0;}
+    size_t backing_projection_tiles_materialized()const noexcept{return backing_?backing_->projection_tiles_materialized():0;}
+    size_t backing_color_restores()const noexcept{return color_restores_;}
+    size_t backing_depth_restores()const noexcept{return depth_restores_;}
     // Full-coverage native shader wrote every sample lane; color readback
     // remains deferred until an actual CPU consumer requests it.
     void mark_full_native_color(const TargetSpec&);
@@ -124,6 +137,7 @@ private:
         // Restored exact-layout physical color may be sampled directly.
         // The dense reference color array is only a placeholder until CPU observation.
         std::shared_ptr<const Texture> color_seed{};
+        bool color_backing_pending=false,depth_backing_pending=false;
     };
     std::vector<Entry> targets_;
     std::optional<ReferenceSurface> spare_surface_;
@@ -133,6 +147,8 @@ private:
     Entry& open_target(const TargetSpec&);
     void archive(Entry&,bool color_projected=false);
     void materialize_color(Entry&);
+    void materialize_depth(Entry&);
+    size_t color_restores_=0,depth_restores_=0;
     void flush_metadata(Entry&);
     void drop_metadata(Entry&);
     void invalidate_depth(Entry&);
@@ -151,6 +167,7 @@ public:
     bool complete()const noexcept override{return pending_.complete()&&backend_.gpu_idle();}
     const char* failure_detail()const noexcept override{return error_.c_str();}
     bool synchronize() override;
+    bool address_free_event(uint32_t) override;
     bool present(const GpuRing&,uint32_t,uint32_t,uint32_t) override;
     size_t presents()const noexcept{return presents_;}
     size_t submissions()const noexcept{return submissions_;}
@@ -176,6 +193,7 @@ private:
     FILE* log_=nullptr;
     uint64_t draw_us_=0,submit_us_=0,resolve_us_=0,present_us_=0;
     unsigned timed_frames_=0,sync_calls_=0;
+    size_t address_free_events_=0,address_free_pending_=0;
     unsigned resolve_trace_frame_=~0u;
     std::array<unsigned,2> black_scanout_{},scanout_count_{};
     uint64_t wait_us_=0,last_present_us_=0,wall_us_=0;

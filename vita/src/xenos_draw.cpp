@@ -158,11 +158,38 @@ void XenosDrawBridge::begin(uint32_t clear,uint32_t w,uint32_t h,bool seed){
 std::shared_ptr<const Texture> XenosDrawBridge::cached_texture(const GpuRing& r,const TextureFetch& desc){
     if(desc.unbound){static const auto missing=std::make_shared<const Texture>(Texture{1,1,{0}});return missing;}
     auto extent=texture_extent(desc);
-    if(auto key=resolve_projection_key(desc))
-        if(auto image=r.deferred_physical(desc.physical,extent,key)){
-            ++resolve_hits_;
-            return std::static_pointer_cast<const Texture>(std::move(image));
+    if(auto shape=resolve_projection_shape(desc)){
+        auto view=r.deferred_physical_view(desc.physical,extent,shape,~uint64_t(7));
+        if(view.payload){
+            auto source=std::static_pointer_cast<const Texture>(std::move(view.payload));
+            const auto swizzle=resolve_projection_swizzle(view.key,desc);
+            ++resolve_hits_;++projected_views_;
+            if(swizzle==0x688){++projected_view_identity_;return source;}
+            for(auto& cached:projection_views_)if(cached.source.lock()==source&&cached.swizzle==swizzle)return cached.image;
+            std::array<unsigned,4> lanes{};
+            for(unsigned c=0;c<4;++c){
+                lanes[c]=(swizzle>>(3*c))&7;
+                if(lanes[c]>5)throw std::invalid_argument("projected texture swizzle");
+            }
+            const auto count=source->pixel_count();
+            auto image=std::make_shared<Texture>();image->width=source->width;image->height=source->height;
+            image->deferred=std::make_shared<DeferredTexturePixels>(count,[source,lanes,count]{
+                const auto& input=source->pixels();
+                RenderPixels output(count);
+                // Resolve + fetch channel permutation without writing/reading
+                // the tiled guest image. No observation if never consumed.
+                for(size_t i=0;i<count;++i){
+                    const auto v=input[i];uint32_t result=0;
+                    for(unsigned c=0;c<4;++c)result|=(lanes[c]<4?((v>>(8*lanes[c]))&255u):lanes[c]==5?255u:0u)<<(8*c);
+                    output[i]=result;
+                }
+                return output;
+            });
+            ++projected_view_copies_;
+            if(projection_views_.size()>=2)projection_views_.erase(projection_views_.begin());
+            projection_views_.push_back({source,swizzle,image});return image;
         }
+    }
     auto bytes=r.physical_read(desc.physical,extent);
     for(auto it=textures_.begin();it!=textures_.end();++it){
         if(same_texture(it->desc,desc)&&it->bytes.size()==extent&&!std::memcmp(bytes,it->bytes.data(),extent)){
@@ -215,6 +242,7 @@ void XenosDrawBridge::cache_texture(const TextureFetch& desc,const uint8_t* byte
     textures_.push_back({desc,RenderBuffer<uint8_t>(bytes,bytes+extent),std::move(tex),resolved});texture_bytes_+=add;
 }
 void XenosDrawBridge::trim_optional_caches() noexcept{
+    projection_views_.clear();
     // Both exact raw bytes and decoded pixels can live outside the
     // C++ heap; evict only entries consuming significant heap memory.
     // Shader programs remain bounded by their independent LRU limits.

@@ -189,8 +189,8 @@ TextureFetch scanout_fetch(const GpuRing& ring,uint32_t physical,uint32_t w,uint
     for(unsigned i=0;i<4;++i)if(((f.swizzle>>(3*i))&7)>5)
         throw std::invalid_argument("unsupported swap channel swizzle");
     // No alpha blending on scanout. Decoder validates pitch and span.
-    const auto extent=texture_extent(f);const auto key=resolve_projection_key(f);
-    if(!key||!ring.deferred_physical(f.physical,extent,key))(void)ring.physical_read(f.physical,extent);
+    const auto extent=texture_extent(f);
+    if(!ring.physical_readable(f.physical,extent))throw std::invalid_argument("swap unmapped frontbuffer");
     return f;
 }
 uint32_t xenos_tiled_offset(uint32_t x,uint32_t y,uint32_t pitch,uint32_t bytes){

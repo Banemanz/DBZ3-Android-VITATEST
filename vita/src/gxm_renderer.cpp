@@ -1784,6 +1784,9 @@ struct GxmBackend::Impl {
             std::fprintf(log,"GPU EDRAM PROJECTIONS count=%u bytes=%u hits=%u materialized=%u replaced=%u\n",
                 unsigned(shadow.backing_projections()),unsigned(shadow.backing_projected_bytes()),unsigned(shadow.backing_projection_hits()),
                 unsigned(shadow.backing_projection_materializations()),unsigned(shadow.backing_projection_replacements()));
+            std::fprintf(log,"GPU EDRAM TILES retired=%u expanded=%u color_restores=%u depth_restores=%u\n",
+                unsigned(shadow.backing_projection_tiles_retired()),unsigned(shadow.backing_projection_tiles_materialized()),
+                unsigned(shadow.backing_color_restores()),unsigned(shadow.backing_depth_restores()));
             std::fprintf(log,"GPU DEPTH JOURNAL elided=%u\n",unsigned(depth_only_journaled));
             renderer.report_texture_cache(log);std::fflush(log);
         }

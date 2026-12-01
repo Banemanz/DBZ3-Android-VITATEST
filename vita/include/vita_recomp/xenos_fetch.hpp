@@ -21,13 +21,32 @@ struct TextureFetch {
 // Exact image view of a full RGBA8 resolve. Only complete 32x32 macro
 // tiles are eligible; padding, partial rectangles and other swizzles
 // require the ordinary guest byte projection. Sampler state is separate.
-inline uint64_t resolve_projection_key(const TextureFetch& f)noexcept{
+inline uint64_t resolve_projection_shape(const TextureFetch& f)noexcept{
     if(f.unbound||!f.tiled||f.format!=TextureFormat::rgba8||!f.width||!f.height||
        f.width%32||f.height%32||f.pitch!=f.width||f.width>max_surface_dimension||
-       f.height>max_surface_dimension||f.endian>3||(f.swizzle!=0x688&&f.swizzle!=0x60a))
-        return 0;
-    return 0x52534c5600000000ull|(uint64_t(f.width)<<20)|(uint64_t(f.height)<<8)|
-           (uint64_t(f.endian)<<1)|uint64_t(f.swizzle==0x60a);
+       f.height>max_surface_dimension||f.endian>3)return 0;
+    return 0x52534c5600000000ull|(uint64_t(f.width)<<20)|(uint64_t(f.height)<<8);
+}
+inline uint64_t resolve_projection_key(const TextureFetch& f)noexcept{
+    const auto shape=resolve_projection_shape(f);
+    if(!shape||(f.swizzle!=0x688&&f.swizzle!=0x60a))return 0;
+    return shape|(uint64_t(f.endian)<<1)|uint64_t(f.swizzle==0x60a);
+}
+// Four output lane selectors (0..3, constant zero, constant one).
+// Compose inverse fetch byte order with resolve byte order and RB swap.
+inline uint16_t resolve_projection_swizzle(uint64_t key,const TextureFetch& f)noexcept{
+    constexpr unsigned lanes[]={0,1,3,2};
+    unsigned endian=lanes[(key>>1)&3]^lanes[f.endian];
+    uint16_t result=0;
+    for(unsigned c=0;c<4;++c){
+        unsigned lane=(f.swizzle>>(3*c))&7;
+        if(lane<4){
+            lane^=endian;
+            if((key&1)&&!(lane&1))lane^=2;
+        }
+        result|=uint16_t(lane<<(3*c));
+    }
+    return result;
 }
 TextureFetch texture_fetch(const GpuRing&,unsigned slot,bool allow_null=false);
 TextureFetch scanout_fetch(const GpuRing&,uint32_t physical,uint32_t w,uint32_t h);

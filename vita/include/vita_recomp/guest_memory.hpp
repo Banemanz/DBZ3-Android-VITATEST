@@ -81,11 +81,16 @@ public:
     // The three A/C/E views are trapped together using the existing
     // null-data slow-path sentinel; no AOT object layout changes.
     using DeferredWriter=void(*)(uint8_t*,size_t,const void*,uint64_t);
-    struct DeferredStats {uint64_t installed=0,replaced=0,materialized=0,bytes=0,hits=0;size_t pending=0;};
+    struct DeferredStats {uint64_t installed=0,replaced=0,materialized=0,bytes=0,hits=0;size_t pending=0;
+        uint64_t reads=0,writes=0,mapping_changes=0,evictions=0,flushes=0,materialized_bytes=0;
+        uint32_t last_address=0,last_physical=0;uint64_t last_key=0;
+    };
+    struct DeferredView {std::shared_ptr<const void> payload;uint64_t key=0;};
     bool can_defer_physical(uint32_t physical,size_t bytes)const;
     bool defer_physical(uint32_t physical,size_t bytes,uint64_t key,
                         std::shared_ptr<const void> payload,DeferredWriter writer);
     std::shared_ptr<const void> deferred_physical(uint32_t physical,size_t bytes,uint64_t key)const;
+    DeferredView deferred_physical_view(uint32_t physical,size_t bytes,uint64_t key,uint64_t mask)const;
     void flush_deferred_physical();
     DeferredStats deferred_stats()const;
 
@@ -191,7 +196,8 @@ private:
     bool present(uint32_t address, size_t size) const;
     const Page& checked(uint32_t address, Access access) const;
     uint8_t* deferred_destination(uint32_t physical,size_t bytes)const;
-    void materialize_deferred(uint32_t address)const;
+    enum class DeferredReason {read,write,mapping};
+    void materialize_deferred(uint32_t address,DeferredReason reason)const;
     void publish_deferred_pages(uint32_t physical,size_t bytes,uint8_t* data)noexcept;
 
     void validate(uint32_t address, size_t size, Access access) const;

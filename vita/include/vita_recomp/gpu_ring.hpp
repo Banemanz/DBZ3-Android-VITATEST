@@ -30,6 +30,10 @@ public:
         virtual bool synchronize(){return complete();}
         // A successful swap must have actually presented the guest frontbuffer.
         virtual bool present(const GpuRing&,uint32_t,uint32_t,uint32_t){return false;}
+        // Address-free VGT_EVENT_INITIATOR has no memory result. A sink
+        // that owns immutable draw packets may hold them in order across
+        // this event. Default sinks retain the conservative real fence.
+        virtual bool address_free_event(uint32_t){return synchronize();}
     };
     void set_draw_sink(DrawSink* sink)noexcept{sink_=sink;}
     // Enqueue an ordered guest IRQ; never call into generated code under
@@ -45,6 +49,13 @@ public:
                               std::shared_ptr<const void> payload,GuestMemory::DeferredWriter writer)const;
     std::shared_ptr<const void> deferred_physical(uint32_t address,uint32_t bytes,uint64_t key)const{
         return memory_.deferred_physical(address,bytes,key);
+    }
+    GuestMemory::DeferredView deferred_physical_view(uint32_t address,uint32_t bytes,uint64_t key,uint64_t mask)const{
+        return memory_.deferred_physical_view(address,bytes,key,mask);
+    }
+    bool physical_readable(uint32_t p,uint32_t bytes)const{
+        return bytes&&p<0x20000000u&&uint64_t(p)+bytes<=0x20000000u&&
+            physical_.physical_address(0xa0000000u+p)==p&&memory_.mapped_readable(0xa0000000u+p,bytes);
     }
     GuestMemory::DeferredStats deferred_stats()const{return memory_.deferred_stats();}
     void flush_deferred_physical()const{memory_.flush_deferred_physical();}

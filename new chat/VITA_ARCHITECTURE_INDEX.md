@@ -1,6 +1,8 @@
-# Vita native architecture: source-of-truth index (M54)
+# Vita native architecture: source-of-truth index (M55)
 
 Read this before rediscovering the stack.
+
+**M55:** [M55_TILE_OWNERSHIP_AND_LOGICAL_EVENTS.md](M55_TILE_OWNERSHIP_AND_LOGICAL_EVENTS.md) — first M54 owner trace, physical tile ownership and lazy alias restoration, composed fetch views, attribution, address-free PM4 events and expanded external project index.
 
 **M54:** [M54_PHYSICAL_NATIVE_COLOR_ARCHIVE.md](M54_PHYSICAL_NATIVE_COLOR_ARCHIVE.md) — immutable EDRAM physical color archives, exact rebind, alias and padding contracts, logical/native scene lifetime separation, synthetic benchmark and next synchronization work.
 

@@ -104,7 +104,7 @@ bool GuestMemory::defer_physical(uint32_t p,size_t n,uint64_t key,
             auto& e=entries.front();
             e.writer(e.data,e.size,e.payload.get(),e.key);
             publish_deferred_pages(e.physical,e.size,e.data);bytes-=e.size;
-            entries.erase(entries.begin());++state.stats.materialized;
+            state.stats.materialized_bytes+=e.size;++state.stats.evictions;entries.erase(entries.begin());++state.stats.materialized;
         }
         entries.push_back({p,n,data,key,std::move(payload),writer});
         publish_deferred_pages(p,n,nullptr);++state.stats.installed;state.stats.bytes+=n;
@@ -117,7 +117,13 @@ std::shared_ptr<const void> GuestMemory::deferred_physical(uint32_t p,size_t n,u
         if(e.physical==p&&e.size==n&&e.key==key){++it->second.stats.hits;return e.payload;}
     return {};
 }
-void GuestMemory::materialize_deferred(uint32_t a)const{
+GuestMemory::DeferredView GuestMemory::deferred_physical_view(uint32_t p,size_t n,uint64_t key,uint64_t mask)const{
+    auto& r=deferred_registry();std::lock_guard lock(r.lock);
+    if(auto it=r.states.find(this);it!=r.states.end())for(auto& e:it->second.entries)
+        if(e.physical==p&&e.size==n&&(e.key&mask)==(key&mask)){++it->second.stats.hits;return {e.payload,e.key};}
+    return {};
+}
+void GuestMemory::materialize_deferred(uint32_t a,DeferredReason reason)const{
     auto& r=deferred_registry();std::lock_guard lock(r.lock);
     auto state=r.states.find(this);if(state==r.states.end())return;
     auto& entries=state->second.entries;
@@ -126,7 +132,12 @@ void GuestMemory::materialize_deferred(uint32_t a)const{
         if(!covered)continue;
         it->writer(it->data,it->size,it->payload.get(),it->key);
         const_cast<GuestMemory*>(this)->publish_deferred_pages(it->physical,it->size,it->data);
-        entries.erase(it);++state->second.stats.materialized;return;
+        auto& stats=state->second.stats;
+        stats.materialized_bytes+=it->size;stats.last_address=a;stats.last_physical=it->physical;stats.last_key=it->key;
+        if(reason==DeferredReason::read)++stats.reads;
+        else if(reason==DeferredReason::write)++stats.writes;
+        else ++stats.mapping_changes;
+        entries.erase(it);++stats.materialized;return;
     }
 }
 void GuestMemory::flush_deferred_physical(){
@@ -136,7 +147,7 @@ void GuestMemory::flush_deferred_physical(){
         while(!es.empty()){
             auto& e=es.back();e.writer(e.data,e.size,e.payload.get(),e.key);
             publish_deferred_pages(e.physical,e.size,e.data);
-            es.pop_back();++it->second.stats.materialized;
+            it->second.stats.materialized_bytes+=e.size;++it->second.stats.flushes;es.pop_back();++it->second.stats.materialized;
         }
     }
 }
@@ -333,7 +344,7 @@ bool GuestMemory::alias(uint32_t dst, uint32_t src, size_t n, bool writable) {
         for (size_t off = 0; off < n; off += page_size)
             if (!page(src + uint32_t(off))->writable) return false;
     // Ensure new aliases cannot bypass a deferred physical projection.
-    for(size_t off=0;off<n;off+=page_size){auto a=src+uint32_t(off);if(!page(a)->data)materialize_deferred(a);}
+    for(size_t off=0;off<n;off+=page_size){auto a=src+uint32_t(off);if(!page(a)->data)materialize_deferred(a,DeferredReason::mapping);}
     try { prepare_tables(dst,n); } catch (const std::bad_alloc&) { return false; }
     for (size_t off = 0; off < n; off += page_size) {
         auto p = *page(src + uint32_t(off));
@@ -347,7 +358,7 @@ bool GuestMemory::alias(uint32_t dst, uint32_t src, size_t n, bool writable) {
 bool GuestMemory::unmap(uint32_t a, size_t n) {
     if (!page_range(a,n) || !present(a,n)) return false;
     for (size_t off = 0; off < n; off += page_size) {
-        auto at=a+uint32_t(off);if(!page(at)->data)materialize_deferred(at);
+        auto at=a+uint32_t(off);if(!page(at)->data)materialize_deferred(at,DeferredReason::mapping);
         auto& p = *page(at);
         --p.block->refs;
         p = {};
@@ -363,7 +374,7 @@ bool GuestMemory::unmap(uint32_t a, size_t n) {
 }
 bool GuestMemory::protect(uint32_t a, size_t n, bool writable) {
     if (!page_range(a,n) || !present(a,n)) return false;
-    for (size_t off = 0; off < n; off += page_size){auto at=a+uint32_t(off);if(!page(at)->data)materialize_deferred(at);page(at)->writable=writable;}
+    for (size_t off = 0; off < n; off += page_size){auto at=a+uint32_t(off);if(!page(at)->data)materialize_deferred(at,DeferredReason::mapping);page(at)->writable=writable;}
     return true;
 }
 size_t GuestMemory::metadata_bytes() const noexcept {
@@ -377,7 +388,7 @@ const GuestMemory::Page& GuestMemory::checked(uint32_t a, Access access) const {
     auto p = page(a);
     if (!p || !p->block) throw Fault(FaultCode::unmapped,a,1);
     if (access == Access::write && !p->writable) throw Fault(FaultCode::protection,a,1);
-    if(!p->data)materialize_deferred(a);
+    if(!p->data)materialize_deferred(a,access==Access::read?DeferredReason::read:DeferredReason::write);
     if(!p->data)throw Fault(FaultCode::unmapped,a,1);
     return *p;
 }
@@ -423,12 +434,25 @@ bool GuestMemory::mapped_readable(uint32_t a,size_t n)const noexcept{
 void GuestMemory::check_read(uint32_t a,size_t n,size_t align)const{
     if(!n||!valid_range(a,n))throw Fault(FaultCode::range,a,n);
     if(!align||align>page_size||(align&(align-1))||(a&(align-1)))throw Fault(FaultCode::unaligned,a,n);
-    validate(a,n,Access::read);
+    for(size_t off=0;off<n;){
+        const auto at=a+uint32_t(off);
+        if(is_mmio(at))throw Fault(FaultCode::mmio,at,1);
+        const auto* p=page(at);
+        if(!p||!p->block)throw Fault(FaultCode::unmapped,at,1);
+        off+=std::min(n-off,page_size-(at&(page_size-1)));
+    }
 }
 void GuestMemory::check_write(uint32_t a,size_t n,size_t align)const{
     if(!n||!valid_range(a,n))throw Fault(FaultCode::range,a,n);
     if(!align||align>page_size||(align&(align-1))||(a&(align-1)))throw Fault(FaultCode::unaligned,a,n);
-    validate(a,n,Access::write);
+    for(size_t off=0;off<n;){
+        const auto at=a+uint32_t(off);
+        if(is_mmio(at))throw Fault(FaultCode::mmio,at,1);
+        const auto* p=page(at);
+        if(!p||!p->block)throw Fault(FaultCode::unmapped,at,1);
+        if(!p->writable)throw Fault(FaultCode::protection,at,1);
+        off+=std::min(n-off,page_size-(at&(page_size-1)));
+    }
 }
 void GuestMemory::read(uint32_t a, void* output, size_t n) const {
     validate(a,n,Access::read);

@@ -1854,6 +1854,22 @@ int main(int argc,char** argv){
         check(ring.pump().state==GpuRing::State::unsupported&&ring.read_pointer()==bad&&read(0x21f9)==6,
               "sample-count event cannot fabricate query result");
         mem->store<uint32_t>(v+4*bad,0xc0001000);ring.pump();
+        struct SnapshotSink final:GpuRing::DrawSink{
+            bool ready=false;unsigned events=0;
+            bool draw(const GpuRing&,const GpuRing::DrawPacket&)override{return false;}
+            bool complete()const noexcept override{return ready;}
+            bool address_free_event(uint32_t)override{++events;return true;}
+        } snapshots;
+        ring.set_draw_sink(&snapshots);
+        packet(0x46,{6});packet(0x46,{22});
+        check(ring.pump().state==GpuRing::State::idle&&snapshots.events==2&&!snapshots.ready&&read(0x21f9)==22,
+              "snapshot sink batches address-free events without fake completion");
+        const auto fence=at%64;packet(0x26,{0});
+        check(ring.pump().state==GpuRing::State::blocked&&ring.read_pointer()==fence,
+              "explicit wait remains a real fence after address-free events");
+        snapshots.ready=true;
+        check(ring.pump().state==GpuRing::State::idle,"explicit fence retires only on completion");
+        ring.set_draw_sink(&sink);
         ring.initialize(p,5);at=0;ring.enable_writeback(p+0x1000,2);
         pred(0x55,{0x2303,0x1234});
         check(ring.pump().state==GpuRing::State::idle&&read(0x2303)==0x1234,"reset restores default low-bit bin state");

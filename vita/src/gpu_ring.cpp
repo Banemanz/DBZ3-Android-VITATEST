@@ -423,18 +423,17 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
                 // The only supported context is zero. There is no native
                 // context switch or guest-visible completion here: later
                 // fence/resolve/swap packets still retire every prior draw.
-            }else if(op==0x46){ // Address-free EVENT_WRITE; retire before publishing.
+            }else if(op==0x46){ // address-free EVENT_WRITE (no completion address)
                 if(count!=1||!sink_)return unsupported();
                 const auto event=word(1);
-                // Deallocation, context completion and cache/tile flush
-                // are satisfied by retiring all ordered native work. Events
-                // with counters, query state or memory output need real
-                // implementations; don't silently synthesize those.
+                // ReXGlue CommandProcessor::ExecutePacketType3_EVENT_WRITE
+                // shadows initiator only for count==1. No memory result.
+                // Do not treat query/timestamp/counter events likewise.
                 switch(event){
                     case 0:case 1:case 5:case 6:case 9:case 15:case 22:break;
                     default:return unsupported();
                 }
-                if(!sink_->synchronize()){return blocked();}
+                if(!sink_->address_free_event(event)){return blocked();}
                 store_register(0x21f9,event);
             }else if(op==0x10){ /* documented NOP payload */ }
             else if(op==0x3b){ // INVALIDATE_STATE: no hardware state pointers.
@@ -442,7 +441,7 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
                 // cache in this implementation. Each draw owns immutable
                 // register/shader/vertex/texture inputs; guest cache hits
                 // revalidate content. No actual completion is published.
-                // Scratch writebacks, EVENT_WRITE, WAIT_FOR_IDLE and
+                // Scratch writebacks, memory events, WAIT_FOR_IDLE and
                 // explicit resolve/present retain their ordered fences.
                 if(count!=1||!sink_)return unsupported();
             }

@@ -190,6 +190,8 @@ class Renderer {
     // certified for fixed and graph producers and direct/swizzle edges.
     std::array<uint8_t,8> feedback_masks{};
     size_t feedback_edges=0;
+    uint16_t physical_grid_mask=0;
+    size_t grid_restore_bindings=0,grid_restore_bytes=0,shader_view_bindings=0,shader_view_bytes=0;
     size_t graph_queued=0,graph_hazard_waits=0,graph_saved_replay_waits=0;
     size_t parked_targets=0,unrelated_discards=0,scoped_reads=0,full_waits=0;
     size_t target_allocations=0,target_reuses=0;
@@ -761,6 +763,7 @@ public:
         texels=&block(1024*1024*4);
         certify_readback();
         probe_native_views();
+        probe_physical_grids();
         // A profile accepted by the patcher may still have an incompatible
         // interpolator or output layout. Exercise real GXM on a tiny
         // independently authored texture before enabling title draws.
@@ -836,6 +839,94 @@ public:
             finish_pending();if(find(b))discard(b);if(find(a))discard(a);
             if(!passed)view_mask&=~(1u<<j);
             if(probe_log)std::fprintf(probe_log,"GPU NATIVE VIEW PROBE swizzle=%03x pass=%u\n",view_swizzles[j],unsigned(passed));
+        }
+    }
+    static TargetSpec grid_spec(unsigned aa,unsigned w,unsigned h){
+        const unsigned sx=aa==2,sy=aa!=0;
+        return {0,1024,w>>sx,w>>sx,h>>sy,uint8_t(aa)};
+    }
+    // Use an independently generated nonuniform producer, and verify the
+    // exact point-sampled physical grid against CPU address arithmetic.
+    // The producer remains an immutable native generation.
+    bool grid_trial(unsigned src_aa,unsigned dst_aa,unsigned w,unsigned h,bool native,
+                    uint64_t* elapsed=nullptr,uint64_t* wait=nullptr){
+        const auto a=grid_spec(src_aa,w,h),b=grid_spec(dst_aa,w,h);
+        const unsigned sx=src_aa==2,sy=src_aa!=0,dx=dst_aa==2,dy=dst_aa!=0;
+        Texture pattern{a.width,a.height,RenderPixels(size_t(a.width)*a.height)};
+        for(unsigned y=0;y<a.height;++y)for(unsigned x=0;x<a.width;++x)
+            pattern.rgba[size_t(y)*a.width+x]=0xff000000u|((x*19+y*31)&255u)|(((x*7+y*17)&255u)<<8)|(((x*11+y*23)&255u)<<16);
+        auto overlay=clear_frame(0);
+        overlay.draws[0].color_mask=0;overlay.draws[0].depth_write=false;overlay.draws[0].depth=Depth::always;
+        auto begin=PerfClock::now();
+        submit(a,texture_frame(pattern),false,{},true);
+        auto original=capture(a,true);
+        EdramBacking backing;
+        if(!backing.publish_color(a,original))throw std::runtime_error("grid producer publish");
+        discard(a);
+        bool all=false;
+        auto logical=backing.prepare_color(b,&all);
+        if(!logical||!logical->deferred||!logical->deferred->physical_view())throw std::runtime_error("grid view missing");
+        const auto before=grid_restore_bindings;
+        if(!native){
+            // True old path: reconstruct the physical EDRAM grid, not
+            // merely the new view's cheaper CPU remap.
+            backing.materialize_range(a.color_base,target_tiles(a));
+            RenderPixels pixels(size_t(b.width)*b.height);
+            for(unsigned y=0;y<b.height;++y)for(unsigned x=0;x<b.width;++x)
+                pixels[size_t(y)*b.width+x]=backing.read(edram_sample_address(b,false,x,y),0xff000000u);
+            logical=std::make_shared<const Texture>(b.width,b.height,std::move(pixels));
+        }
+        submit(b,overlay,false,{},true,{},logical);
+        auto recorded=PerfClock::now();finish_pending();auto done=PerfClock::now();
+        if(elapsed)*elapsed=std::chrono::duration_cast<std::chrono::microseconds>(done-begin).count();
+        if(wait)*wait=std::chrono::duration_cast<std::chrono::microseconds>(done-recorded).count();
+        bool pass=!native||(grid_restore_bindings==before+1&&!logical->cpu_resident()&&!original->cpu_resident());
+        const auto got=snapshot(b);
+        for(unsigned y=0;y<b.height;++y)for(unsigned x=0;x<b.width;++x)
+            pass&=got.rgba[size_t(y)*b.width+x]==pattern.rgba[size_t((y<<dy)>>sy)*a.width+((x<<dx)>>sx)];
+        discard(b);return pass;
+    }
+    void probe_physical_grids(){
+        if(!readback_certified)return;
+        for(unsigned a=0;a<3;++a)for(unsigned b=0;b<3;++b)if(a!=b){
+            const unsigned x=unsigned(int(b==2)-int(a==2)+1),y=unsigned(int(b!=0)-int(a!=0)+1);
+            const unsigned bit=1u<<(x+3*y);
+            bool pass=false;physical_grid_mask|=bit;
+            try{pass=grid_trial(a,b,80,32,true);}
+            catch(const std::exception& e){
+                if(in_scene)throw;
+                if(probe_log)std::fprintf(probe_log,"GPU GRID REJECT %s\n",e.what());
+            }
+            finish_pending();
+            for(auto spec:{grid_spec(a,80,32),grid_spec(b,80,32)})if(find(spec))discard(spec);
+            if(!pass)physical_grid_mask&=~bit;
+            if(probe_log)std::fprintf(probe_log,"GPU GRID PROBE src=%u dst=%u pass=%u\n",a,b,unsigned(pass));
+        }
+    }
+    void benchmark_physical_grids(FILE* out){
+        for(auto direction:{std::pair{2u,0u},std::pair{0u,2u}}){
+            const auto [a,b]=direction;
+            const auto target=grid_spec(b,640,480);
+            const unsigned x=unsigned(int(b==2)-int(a==2)+1),y=unsigned(int(b!=0)-int(a!=0)+1);
+            for(bool native:{false,true}){
+                if(native&&!(physical_grid_mask&(1u<<(x+3*y)))){
+                    std::fprintf(out,"grid_%u_to_%u_gpu,%u,%u,0,0,0,0,0,0,0,UNAVAILABLE\n",a,b,target.width,target.height);continue;
+                }
+                std::array<uint64_t,7> times{},waits{};bool pass=true;
+                auto before=full_waits;
+                for(unsigned i=0;i<times.size();++i)
+                    pass&=grid_trial(a,b,640,480,native,&times[i],&waits[i]);
+                std::sort(times.begin(),times.end());std::sort(waits.begin(),waits.end());
+                std::fprintf(out,"grid_%u_to_%u_%s,%u,%u,7,2,%llu,%llu,%llu,%u,0,%s\n",a,b,native?"gpu":"cpu",target.width,target.height,
+                    (unsigned long long)times[3],(unsigned long long)times[6],(unsigned long long)waits[3],
+                    unsigned(full_waits-before),pass?"PASS":"FAIL");
+                if(probe_log){
+                    SceKernelFreeMemorySizeInfo mem{};mem.size=sizeof(mem);
+                    const int rc=sceKernelGetFreeMemorySize(&mem);
+                    std::fprintf(probe_log,"BENCH GRID MEMORY src=%u dst=%u native=%u rc=%08x user=%u cdram=%u\n",a,b,unsigned(native),unsigned(rc),unsigned(mem.size_user),unsigned(mem.size_cdram));
+                }
+                std::fflush(out);
+            }
         }
     }
     bool probe_pooled_textures(){
@@ -992,6 +1083,23 @@ public:
                bool seed,const SceGxmTexture* previous,bool defer=false,uint32_t clear_color=0xff000000,
                const std::shared_ptr<const Texture>& restore={}){
         finish_pending();
+        std::shared_ptr<const Texture> restore_binding=restore;
+        std::optional<std::array<float,4>> restore_uv;
+        if(seed&&restore&&restore->deferred&&restore->deferred->physical_view()){
+            const auto grid=*restore->deferred->physical_view();
+            const unsigned x=unsigned(int(grid.dest_x)-int(grid.source_x)+1);
+            const unsigned y=unsigned(int(grid.dest_y)-int(grid.source_y)+1);
+            // A nine-way profile (up/equal/down independently per axis).
+            if(x<3&&y<3&&(physical_grid_mask&(1u<<(x+3*y)))){
+                auto source=restore->deferred->view_source();
+                if(source&&find_alias(source)){
+                    auto u=physical_grid_uv(w,source->width,grid.dest_x,grid.source_x);
+                    auto v=physical_grid_uv(h,source->height,grid.dest_y,grid.source_y);
+                    restore_uv=std::array<float,4>{u[0],v[0],u[1],v[1]};
+                    restore_binding=std::move(source);++grid_restore_bindings;grid_restore_bytes+=restore->pixel_count()*4;
+                }
+            }
+        }
         std::vector<SceGxmTexture> descriptors;
         std::optional<Frame> clipped;
         if(frame&&std::any_of(frame->draws.begin(),frame->draws.end(),[&](const Draw& d){return d.scissor&&(d.scissor->left||d.scissor->top||d.scissor->right!=w||d.scissor->bottom!=h);})){
@@ -1008,7 +1116,7 @@ public:
             for(const auto& d:frame->draws)fragments.push_back(fragment(pipeline(d),d));
             std::memcpy(vertices->data,frame->vertices.data(),frame->vertices.size()*sizeof(Vertex));
             std::memcpy(indices->data,frame->indices.data(),frame->indices.size()*sizeof(uint16_t));
-            prepare_textures(*frame,descriptors,restore);
+            prepare_textures(*frame,descriptors,restore_binding);
             if(restore){
                 auto& desc=descriptors.back();
                 check(sceGxmTextureSetMinFilter(&desc,SCE_GXM_TEXTURE_FILTER_POINT),"restore min");
@@ -1019,7 +1127,7 @@ public:
             }
         }
         if(!frame&&restore){
-            Frame empty;prepare_textures(empty,descriptors,restore);
+            Frame empty;prepare_textures(empty,descriptors,restore_binding);
             auto& desc=descriptors.back();
             check(sceGxmTextureSetMinFilter(&desc,SCE_GXM_TEXTURE_FILTER_POINT),"restore min");
             check(sceGxmTextureSetMagFilter(&desc,SCE_GXM_TEXTURE_FILTER_POINT),"restore mag");
@@ -1036,6 +1144,10 @@ public:
                 {1,-1,1,clear_color,1,1},{-1,-1,1,clear_color,0,1}};
             constexpr uint16_t order[]={0,1,2,0,2,3};
             std::copy(std::begin(quad),std::end(quad),quad_v);
+            if(restore_uv)for(unsigned i=0;i<4;++i){
+                quad_v[i].u=(*restore_uv)[quad_v[i].u?2:0];
+                quad_v[i].v=(*restore_uv)[quad_v[i].v?3:1];
+            }
             std::copy(std::begin(order),std::end(order),quad_i);
         }
         check(sceGxmBeginScene(ctx,0,rt,nullptr,nullptr,object,output,ds),"begin scene");in_scene=true;
@@ -1445,7 +1557,9 @@ public:
             constexpr uint16_t order[]={0,1,2,3,4,5};std::memcpy(graph_indices->data,order,sizeof(order));}
         Frame resources;std::array<unsigned,native_graph_max_reads> slots{};
         for(unsigned i=0;i<packet.reads.size();++i){
-            auto& tex=packet.reads[i].texture;auto f=std::find(resources.textures.begin(),resources.textures.end(),tex);
+            const auto& read=packet.reads[i];
+            if(read.source){++shader_view_bindings;shader_view_bytes+=read.texture->pixel_count()*4;}
+            auto& tex=read.binding();auto f=std::find(resources.textures.begin(),resources.textures.end(),tex);
             if(f==resources.textures.end()){resources.textures.push_back(tex);slots[i]=unsigned(resources.textures.size());}
             else slots[i]=unsigned(f-resources.textures.begin()+1);
         }
@@ -1737,6 +1851,7 @@ public:
     // loops; all timed submissions terminate in an actual GXM fence.
     void benchmark_native(FILE* out){
         std::fprintf(out,"case,width,height,samples,scenes_per_sample,median_us,p95_us,terminal_wait_median_us,context_waits,queued,parity\n");
+        benchmark_physical_grids(out);
         for(const auto& shape:{std::pair{480u,272u},std::pair{640u,480u},std::pair{960u,544u}}){
             const auto [w,h]=shape;
             for(bool stress:{false,true})
@@ -1966,6 +2081,9 @@ public:
         }
         std::fprintf(log,"GPU SCENE OWNERSHIP waits=%u parked=%u unrelated_discards=%u scoped_reads=%u pending=%u\n",
             unsigned(full_waits),unsigned(parked_targets),unsigned(unrelated_discards),unsigned(scoped_reads),unsigned(pending_scene));
+        std::fprintf(log,"GPU NATIVE GRID mask=%03x restores=%u bytes=%llu shader_views=%u shader_view_bytes=%llu\n",
+            physical_grid_mask,unsigned(grid_restore_bindings),(unsigned long long)grid_restore_bytes,
+            unsigned(shader_view_bindings),(unsigned long long)shader_view_bytes);
         std::fprintf(log,"GPU NATIVE VIEWS mask=%x bindings=%u avoided_bytes=%llu\n",view_mask,unsigned(native_view_bindings),(unsigned long long)native_view_bytes);
         std::fprintf(log,"GPU GRAPH QUEUE enabled=%u peak=%u queued=%u hazard_waits=%u replay_waits_avoided=%u\n",
             unsigned(graph_queue_enabled),flight_peak,unsigned(graph_queued),unsigned(graph_hazard_waits),unsigned(graph_saved_replay_waits));
@@ -2099,6 +2217,7 @@ struct GxmBackend::Impl {
             std::fprintf(log,"GPU EDRAM PROJECTIONS count=%u bytes=%u hits=%u materialized=%u replaced=%u\n",
                 unsigned(shadow.backing_projections()),unsigned(shadow.backing_projected_bytes()),unsigned(shadow.backing_projection_hits()),
                 unsigned(shadow.backing_projection_materializations()),unsigned(shadow.backing_projection_replacements()));
+            std::fprintf(log,"GPU EDRAM GRID hits=%u\n",unsigned(shadow.backing_projection_grid_hits()));
             std::fprintf(log,"GPU EDRAM TILES retired=%u expanded=%u color_restores=%u depth_restores=%u\n",
                 unsigned(shadow.backing_projection_tiles_retired()),unsigned(shadow.backing_projection_tiles_materialized()),
                 unsigned(shadow.backing_color_restores()),unsigned(shadow.backing_depth_restores()));
@@ -2281,7 +2400,12 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
             auto packet=b.material_cache.compile(frame,original,spec.width,spec.height,&reason);
             if(packet){
                 ++b.graph_compiled;if(packet->dependent_reads)++b.graph_dep_compiled;auto state=b.find(spec);bool depth_valid=state!=b.native_targets.end()&&state->depth_valid;
-                if(b.renderer.try_graph(spec,*packet,depth_valid,frame,original)){
+                bool accepted=b.renderer.try_graph(spec,*packet,depth_valid,frame,original);
+                if(!accepted&&std::any_of(packet->reads.begin(),packet->reads.end(),[](const auto& r){return bool(r.source);})){
+                    auto fallback=b.material_cache.compile(frame,original,spec.width,spec.height,&reason,false);
+                    if(fallback&&b.renderer.try_graph(spec,*fallback,depth_valid,frame,original)){packet=std::move(fallback);accepted=true;}
+                }
+                if(accepted){
                     // This pass never reads/writes depth; retain its existing
                     // validity independently of the new native color generation.
                     if(state==b.native_targets.end())b.native_targets.push_back({{false,true,false},spec});

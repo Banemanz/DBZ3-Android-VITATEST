@@ -166,25 +166,7 @@ std::shared_ptr<const Texture> XenosDrawBridge::cached_texture(const GpuRing& r,
             ++resolve_hits_;++projected_views_;
             if(swizzle==0x688){++projected_view_identity_;return source;}
             for(auto& cached:projection_views_)if(cached.source.lock()==source&&cached.swizzle==swizzle)return cached.image;
-            std::array<unsigned,4> lanes{};
-            for(unsigned c=0;c<4;++c){
-                lanes[c]=(swizzle>>(3*c))&7;
-                if(lanes[c]>5)throw std::invalid_argument("projected texture swizzle");
-            }
-            const auto count=source->pixel_count();
-            auto image=std::make_shared<Texture>();image->width=source->width;image->height=source->height;
-            image->deferred=std::make_shared<DeferredTexturePixels>(count,[source,lanes,count]{
-                const auto& input=source->pixels();
-                RenderPixels output(count);
-                // Resolve + fetch channel permutation without writing/reading
-                // the tiled guest image. No observation if never consumed.
-                for(size_t i=0;i<count;++i){
-                    const auto v=input[i];uint32_t result=0;
-                    for(unsigned c=0;c<4;++c)result|=(lanes[c]<4?((v>>(8*lanes[c]))&255u):lanes[c]==5?255u:0u)<<(8*c);
-                    output[i]=result;
-                }
-                return output;
-            },source,swizzle);
+            auto image=channel_texture_view(source,swizzle);
             ++projected_view_copies_;
             if(projection_views_.size()>=2)projection_views_.erase(projection_views_.begin());
             projection_views_.push_back({source,swizzle,image});return image;
@@ -356,7 +338,52 @@ bool XenosDrawBridge::draw_programmable(const GpuRing& ring,const GpuRing::DrawP
             index=uint32_t(id);
         }
         std::vector<uint32_t> expanded;
-        if(packet.primitive==8){
+        const bool line=packet.primitive==2||packet.primitive==3||packet.primitive==12;
+        if(line){
+            // Xenos lines aren't triangles. Lower one-pixel raster-space
+            // strokes after vertex execution, preserving homogeneous W,
+            // depth and all smooth varyings. Clip the centerline against
+            // W and the enabled Z planes before computing its width.
+            // Triangle edge/join coverage can differ from native Xenos
+            // diamond-exit rules; this is a bounded compatibility path.
+            d.cull=Cull::none;d.stencil_back=d.stencil_front;
+            const auto segments=packet.primitive==2?packet.count/2:packet.count-1+(packet.primitive==12);
+            if(size_t(segments)*6>max_indices-frame_.indices.size())return full();
+            expanded.reserve(size_t(segments)*6);
+            auto mix=[](const ShaderVertex& a,const ShaderVertex& b,float t){
+                ShaderVertex out;
+                for(unsigned k=0;k<4;++k){
+                    out.position[k]=a.position[k]+(b.position[k]-a.position[k])*t;
+                    for(unsigned j=0;j<16;++j)out.varying[j][k]=a.varying[j][k]+(b.varying[j][k]-a.varying[j][k])*t;
+                }return out;
+            };
+            for(unsigned n=0;n<segments;++n){
+                const unsigned i=packet.primitive==2?2*n:n,j=(i+1)%packet.count;
+                auto a=verts[indices[i]],b=verts[indices[j]];
+                bool visible=true;
+                for(unsigned plane=0;plane<(d.depth_clamp?1u:3u);++plane){
+                    auto dist=[&](const ShaderVertex& v){return plane==0?v.position[3]-1e-5f:plane==1?v.position[2]:v.position[3]-v.position[2];};
+                    const float x=dist(a),y=dist(b);
+                    if(x<0&&y<0){visible=false;break;}
+                    if(x<0)a=mix(a,b,x/(x-y));else if(y<0)b=mix(a,b,x/(x-y));
+                }
+                if(!visible||raster.xs==0||raster.ys==0)continue;
+                const float dx=(b.position[0]/b.position[3]-a.position[0]/a.position[3])*raster.xs;
+                const float dy=(b.position[1]/b.position[3]-a.position[1]/a.position[3])*raster.ys;
+                const float len=std::hypot(dx,dy);
+                if(len<1e-6f)continue;
+                const float nx=-dy/(2.f*len*raster.xs),ny=dx/(2.f*len*raster.ys);
+                if(verts.size()+4>max_vertices-frame_.vertices.size()||
+                   sizeof(ProgrammableDraw)+(verts.size()+4)*sizeof(ShaderVertex)>max_program_bytes-program_bytes_)return full();
+                const auto id=uint32_t(verts.size());
+                for(auto endpoint:{a,b})for(float sign:{-1.f,1.f}){
+                    auto v=endpoint;v.position[0]+=sign*nx*v.position[3];v.position[1]+=sign*ny*v.position[3];
+                    checked_vertex(v);verts.push_back(v);
+                }
+                expanded.insert(expanded.end(),{id,id+1,id+2,id+2,id+1,id+3});
+            }
+            if(expanded.empty()){error_.clear();return true;}
+        }else if(packet.primitive==8){
             d.cull=Cull::none;
             for(uint32_t i=0;i<packet.count;i+=3){
                 std::array<ShaderVertex,3> v{verts[indices[i]],verts[indices[i+1]],verts[indices[i+2]]};
@@ -396,6 +423,14 @@ bool XenosDrawBridge::draw_programmable(const GpuRing& ring,const GpuRing::DrawP
         const auto live_textures=ps?active_texture_mask(*ps,prog->uniforms):0u;
         if(ps)for(unsigned j=0;j<32;++j)if(live_textures&(1u<<j)){
             auto desc=texture_fetch(ring,j,true);auto tex=cached_texture(ring,desc);
+            uint32_t raw_type=0;ring.read_register(0x4800+6*j,raw_type);
+            // First actual retained type-zero binding per slot. Keep the
+            // regular null counter distinct from this compatibility case.
+            if(!desc.unbound&&(raw_type&3)==0&&texture_log_){
+                static uint32_t retained_slots=0;
+                if(!(retained_slots&(1u<<j))){retained_slots|=1u<<j;
+                    std::fprintf(texture_log_,"GPU RETAINED TEX slot=%u address=%08x size=%ux%u\n",j,desc.physical,desc.width,desc.height);}
+            }
             if(desc.unbound){
                 ++null_bindings_;
                 if(texture_log_&&!(reported_null_&(1u<<j))){
@@ -427,11 +462,17 @@ bool XenosDrawBridge::draw(const GpuRing& ring,const GpuRing::DrawPacket& packet
     needs_retire_=false;
     error_="primitive/index/batch bounds";
     auto batch_full=[&]{needs_retire_=!frame_.draws.empty();error_="native draw batch budget";return false;};
-    if(!recording_||packet.count<3||packet.count>max_indices||
-       (packet.primitive!=4&&packet.primitive!=5&&packet.primitive!=6&&packet.primitive!=8&&packet.primitive!=13)||
+    const bool line=packet.primitive==2||packet.primitive==3||packet.primitive==12;
+    if(!recording_||packet.count<(line?2u:3u)||packet.count>max_indices||
+       (!line&&packet.primitive!=4&&packet.primitive!=5&&packet.primitive!=6&&packet.primitive!=8&&packet.primitive!=13)||
+       (packet.primitive==2&&packet.count%2)||
        ((packet.primitive==4||packet.primitive==8)&&packet.count%3)||
        (packet.primitive==13&&packet.count%4))return false;
     try{
+        if(line){
+            if(programmable_)return draw_programmable(ring,packet);
+            error_="line primitive requires programmable vertex evaluation";return false;
+        }
         auto vs=ring.shader(0),ps=ring.shader(1);
         const bool depth_only=mandatory(ring,0x2208)==5;
         const auto& plan=cached_plan(vs,ps,depth_only);

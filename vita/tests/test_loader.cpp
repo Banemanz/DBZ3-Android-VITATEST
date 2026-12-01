@@ -2825,6 +2825,28 @@ int main(int argc,char** argv){
                     check(!material_cache.compile(post,changed,640,480),"M57 partial coverage cannot hit a full-screen template");
                     auto invalid=pd;invalid.depth_write=true;
                     check(!material_cache.compile(post,invalid,640,480),"M57 depth state cannot hit a depth-independent template");
+                    NativeGraphCache channel_cache;
+                    auto a_view=channel_texture_view(original_texture,0x60a);
+                    p->samplers[0].texture=a_view;
+                    auto channel_first=channel_cache.compile(post,pd,640,480);
+                    auto changed_raw=std::make_shared<const Texture>(original_texture->cpu_copy());
+                    auto b_view=channel_texture_view(changed_raw,0x60a);
+                    p->samplers[0].texture=b_view;
+                    auto channel_second=channel_cache.compile(post,pd,640,480);
+                    check(channel_first&&channel_second&&channel_cache.stats().hits==1&&
+                        channel_first->ps==channel_second->ps&&channel_second->reads[0].binding()==changed_raw&&
+                        channel_second->reads[0].texture==b_view&&!b_view->cpu_resident(),"M58 shader channel template rebinds native generation");
+                    p->samplers[0].texture=channel_texture_view(changed_raw,0xa88);
+                    auto different_channels=channel_cache.compile(post,pd,640,480);
+                    check(different_channels&&channel_cache.stats().misses==2&&different_channels->reads[0].shader_swizzle==0xa88,
+                        "M58 different channel mapping cannot reuse shader");
+                    auto cpu_channels=channel_cache.compile(post,pd,640,480,nullptr,false);
+                    check(cpu_channels&&channel_cache.stats().misses==3&&cpu_channels->reads[0].shader_swizzle==0x688&&
+                        !cpu_channels->reads[0].source,"M58 fallback has separate cache key");
+                    auto channel_challenge=different_channels?native_graph_challenge(post,pd,*different_channels):std::nullopt;
+                    check(channel_challenge&&channel_challenge->packet.ps==different_channels->ps&&
+                        channel_challenge->packet.reads[0].shader_swizzle==0xa88,"M58 parity challenge preserves channel semantics");
+                    p->samplers[0].texture=original_texture;
                     auto t0=std::chrono::steady_clock::now();
                     for(unsigned k=0;k<200;++k)(void)compile_native_graph(post,pd,640,480);
                     auto t1=std::chrono::steady_clock::now();
@@ -3132,6 +3154,39 @@ int main(int argc,char** argv){
                 check(bool(ppm),"clip-disabled PM4 reference image");
             }
         }
+        // Exact logged New Game command (DRAW_INDX, auto indexed
+        // five-vertex LINE_STRIP). Use original synthetic shader/vertices,
+        // never the title microcode. Verify PM4 retirement and geometry.
+        const float outline[]={3,3,.3f,23,3,.3f,23,23,.3f,3,23,.3f,3,3,.3f};
+        for(unsigned n=0;n<5;++n){
+            for(unsigned k=0;k<3;++k)mem->store<uint32_t>(v+0x2000+16*n+4*k,bits(outline[3*n+k]));
+            mem->store<uint32_t>(v+0x2000+16*n+12,0x80604020);
+        }
+        set(0x4801,20u*4|2);
+        emit(0xc0012201);emit(0);emit(0x00050083);emit(0xc0002600);emit(0);
+        ring.submit(at%1024);status=ring.pump();
+        check(status.state==GpuRing::State::idle,"M58 exact five-vertex LINE_STRIP PM4 retires");
+        XenosDrawBridge lines;lines.enable_programmable();lines.begin(0xff000000,32,32,false);
+        GpuRing::DrawPacket line{};line.primitive=3;line.source=2;line.count=5;line.index_bytes=2;
+        check(lines.draw(ring,line),"M58 programmable line strip accepted");
+        auto stroked=lines.finish();lines.retire();
+        check(stroked.draws.size()==1&&stroked.indices.size()==24&&stroked.draws[0].programmable->vertices.size()==21,
+              "M58 four stroke quads preserve original five vertex evaluations");
+        auto stroke_pixels=reference_draw(stroked,32,32);
+        auto painted=std::count_if(stroke_pixels.begin(),stroke_pixels.end(),[](uint32_t c){return c!=0xff000000u;});
+        check(painted>=60&&painted<=100&&stroke_pixels[12*32+12]==0xff000000u,
+            "M58 strokes cover outline, not filled rectangle");
+        if(argc==2){
+            std::ofstream ppm(std::string(argv[1])+".m58-line-strip.ppm",std::ios::binary);
+            ppm<<"P6\n32 32\n255\n";
+            for(auto c:stroke_pixels){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}
+        }
+        for(unsigned primitive:{2u,12u}){
+            lines.begin(0xff000000,32,32,false);line.primitive=primitive;line.count=4;
+            check(lines.draw(ring,line),"M58 line list/loop supported");
+            auto result=lines.finish();lines.retire();
+            check(result.indices.size()==(primitive==2?12u:24u),"M58 line list/loop segment count");
+        }
         // Real register field layout, independently authored texture
         // headers: all two-dimensional clamp modes and level-zero filters.
         set(0x4801,0x1fb90086u);set(0x4802,639|(479u<<13));
@@ -3165,6 +3220,25 @@ int main(int argc,char** argv){
                 "M41 invalid/vertex/null texture yields transparent resource without dereference");
             rejects([&]{(void)texture_fetch(ring,0);},"M41 strict fixed-function path refuses unbound texture");
         }
+        // The title's type-zero SetTexture(NULL) descriptor retains a
+        // mapped texture. Android 0201 and ReXGlue keep sampling it.
+        const auto retained_address=paddr+0x4000;
+        auto* retained_bytes=ring.physical_write(retained_address,4096);
+        for(unsigned j=0;j<4096;++j)retained_bytes[j]=uint8_t(j*13+7);
+        set(0x4800,0x80404802u);set(0x4801,retained_address|6);
+        set(0x4802,31|(31u<<13));set(0x4803,(0x688u<<1));set(0x4804,0);set(0x4805,0x200);
+        auto valid_fetch=texture_fetch(ring,0);auto valid_image=read_texture(ring,valid_fetch);
+        set(0x4800,0x80404800u);
+        auto retained_fetch=texture_fetch(ring,0,true);
+        check(!retained_fetch.unbound&&retained_fetch.physical==retained_address&&
+            read_texture(ring,retained_fetch).rgba==valid_image.rgba,"M58 mapped type-zero texture keeps exact content");
+        check(!texture_fetch(ring,0).unbound,"M58 specialized shader may use retained texture too");
+        set(0x4802,31|(959u<<13));
+        rejects([&]{(void)texture_fetch(ring,0,true);},"M58 retained texture cannot overflow physical address bounds");
+        set(0x4802,31|(31u<<13));
+        set(0x4800,0x80404801u);check(texture_fetch(ring,0,true).unbound,"M58 invalid vertex type is not a retained texture");
+        set(0x4800,0x85000002u);set(0x4802,639|(479u<<13));
+        set(0x4803,(0x688u<<1));set(0x4804,(7u<<6)|(17u<<12));
         set(0x4800,0x85000002u);set(0x4801,0);set(0x4805,0);
         check(texture_fetch(ring,0,true).unbound,"M41 valid-type descriptor with no backing binds transparent null");
         set(0x4800,0x85000002u);set(0x4805,0x200);

@@ -403,6 +403,34 @@ std::shared_ptr<const Texture> EdramBacking::prepare_color(const TargetSpec& t,b
         if(all_samples)*all_samples=p.masks.empty();
         ++projection_hits_;return p.image;
     }
+    // Same physical tile pitch/base, different representative sample grid.
+    // A complete old projection may supply sample zero for every new
+    // pixel without expanding any tile. No arbitrary tile gather,
+    // uncovered edges, or partial old sample mask are inferred.
+    const PhysicalPlane dest(t,false);
+    for(const auto& p:projections_){
+        const PhysicalPlane src(p.spec,false);
+        if(src.base!=dest.base||src.pitch_tiles!=dest.pitch_tiles||
+           (live&~p.live).any()||!p.masks.empty()||
+           (uint64_t(t.width)<<dest.x_log)>(uint64_t(p.spec.width)<<src.x_log)||
+           (uint64_t(t.height)<<dest.y_log)>(uint64_t(p.spec.height)<<src.y_log))continue;
+        const bool all=dest.x_log<=src.x_log&&dest.y_log<=src.y_log;
+        if(!all&&!all_samples)continue;
+        auto source=p.image;
+        PhysicalColorView grid{uint8_t(src.x_log),uint8_t(src.y_log),uint8_t(dest.x_log),uint8_t(dest.y_log),all};
+        auto image=std::make_shared<Texture>();image->width=t.width;image->height=t.height;
+        auto w=t.width,h=t.height;
+        image->deferred=std::make_shared<DeferredTexturePixels>(size_t(w)*h,[source,w,h,grid]{
+            const auto& pixels=source->pixels();RenderPixels output(size_t(w)*h);
+            for(unsigned y=0;y<h;++y){
+                const auto row=size_t((y<<grid.dest_y)>>grid.source_y)*source->width;
+                for(unsigned x=0;x<w;++x)output[size_t(y)*w+x]=pixels[row+((x<<grid.dest_x)>>grid.source_x)];
+            }
+            return output;
+        },source,0x688,grid);
+        if(all_samples)*all_samples=all;
+        ++projection_hits_;++projection_grid_hits_;return image;
+    }
     return {};
 }
 void EdramBacking::erase_empty_projections() noexcept{
@@ -1025,6 +1053,12 @@ EdramBridge::Entry* EdramBridge::bind_transfer(const TargetSpec& spec,bool resto
     // draw/resolve. Eviction archives dirty sample words before a new
     // logical target can observe them. Unrelated planes survive.
     auto evict=[&](std::vector<Entry>::iterator it){
+        if(log_&&(presents_<4||(presents_%120==0&&presents_!=0))){
+            const auto& o=it->spec;
+            std::fprintf(log_,"GPU EDRAM TRANSITION old=%u/%u/%u/%ux%u/%u new=%u/%u/%u/%ux%u/%u restore=%u\n",
+                o.color_base,o.depth_base,o.pitch,o.width,o.height,unsigned(o.samples_log2),
+                spec.color_base,spec.depth_base,spec.pitch,spec.width,spec.height,unsigned(spec.samples_log2),unsigned(restore));
+        }
         backend_.discard(it->spec);
         if(active_&&*active_==it->spec)active_.reset();
         return targets_.erase(it);

@@ -2289,3 +2289,27 @@ generated USSE graph and overdraw cases, queue parity and PM4 composite.
 No frame pacing inside the timed loops. Emulator timings are host
 backend timings, not physical GPU measurements. See the M56 handoff
 for methods and known execution-environment limitations.
+
+### M58 native channel views and physical grid restores
+
+Channel-swizzled resolve views can bind their original image and perform
+selection/constants in emitted GXP instead of creating a temporary
+CPU image. Material cache and parity challenge include the mapping.
+Compatible complete physical EDRAM projections expose exact sample-zero
+views across 1x/2x/4x grids; native restore quad remaps UV only for
+boot-certified point-sampling directions. Nonmatching grids, unknown
+coverage or a failed GXM check retain exact fallback behavior.
+
+The asset-free benchmark additionally emits two-scene grid handoff rows
+with forced physical tile expansion versus GPU restore, under default and
+capped kernel-memory pressure. Collect benchmark.csv,
+benchmark-pressure.csv and gxm.log from ux0:data/vita-recomp-bench.
+The physical device is the timing authority; no Vita FPS inferred from
+Linux reference or emulator timing alone. Detailed trace analysis, scope,
+parity and next priorities: [M58 handoff](../new%20chat/M58_NATIVE_CHANNEL_AND_PHYSICAL_GRIDS.md).
+
+M58.1 supports line list/strip/loop via bounded one-pixel screen-space
+stroke triangles after programmable vertex evaluation (edge/join coverage
+is approximate) and retained type-zero texture fetch constants with fully
+mapped backing, per the Android 0201 patch and ReXGlue compatibility
+behavior. True null/vertex descriptors remain neutral or strictly rejected.

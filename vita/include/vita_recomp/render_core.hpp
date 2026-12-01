@@ -122,15 +122,22 @@ bool valid_blend_word(uint32_t) noexcept;
 // transaction shared by every copy of a texture descriptor. A failed
 // materializer leaves the source intact for a safe retry.
 struct Texture;
+// Sample-zero reinterpretation of equally pitched physical EDRAM grids.
+// Logarithms are at most one; shifts are applied before division.
+struct PhysicalColorView {
+    uint8_t source_x=0,source_y=0,dest_x=0,dest_y=0;
+    bool all_samples=false;
+};
 class DeferredTexturePixels {
 public:
     using Read=std::function<RenderPixels()>;
-    DeferredTexturePixels(size_t count,Read read,std::shared_ptr<const Texture> source={},uint16_t swizzle=0x688):count_(count),read_(std::move(read)),source_(std::move(source)),swizzle_(swizzle) {
+    DeferredTexturePixels(size_t count,Read read,std::shared_ptr<const Texture> source={},uint16_t swizzle=0x688,std::optional<PhysicalColorView> physical={}):count_(count),read_(std::move(read)),source_(std::move(source)),swizzle_(swizzle),physical_(physical) {
         if(!count_||!read_)throw std::invalid_argument("missing deferred texture source");
     }
     size_t size()const noexcept{return count_;}
     std::shared_ptr<const Texture> view_source()const noexcept{return source_.lock();}
     uint16_t view_swizzle()const noexcept{return swizzle_;}
+    const std::optional<PhysicalColorView>& physical_view()const noexcept{return physical_;}
     bool ready()const noexcept{return ready_.load(std::memory_order_acquire);}
     const RenderPixels& pixels()const{
         if(!ready())std::call_once(once_,[this]{
@@ -150,6 +157,7 @@ private:
     mutable std::atomic<bool> ready_{false};
     const std::weak_ptr<const Texture> source_;
     const uint16_t swizzle_;
+    const std::optional<PhysicalColorView> physical_;
 };
 struct Texture {
     uint32_t width=0,height=0;RenderPixels rgba;
@@ -170,6 +178,34 @@ struct Texture {
         :width(w),height(h),rgba(pixels.begin(),pixels.end()),depth24(depth),depth_swizzle(swizzle){}
 
 };
+// Preserve logical RGBA semantics while moving sampling channel selection
+// to a native fragment program. Only exact byte permutations/constants.
+inline uint32_t swizzle_rgba8(uint32_t v,uint16_t swizzle) noexcept {
+    uint32_t out=0;
+    for(unsigned c=0;c<4;++c){unsigned k=(swizzle>>(3*c))&7;
+        out|=(k<4?((v>>(8*k))&255u):k==5?255u:0u)<<(8*c);}
+    return out;
+}
+inline std::shared_ptr<const Texture> channel_texture_view(std::shared_ptr<const Texture> source,uint16_t swizzle){
+    if(!source||source->depth24)throw std::invalid_argument("invalid channel view source");
+    if(swizzle==0x688)return source;
+    for(unsigned c=0;c<4;++c)if(((swizzle>>(3*c))&7)>5)throw std::invalid_argument("invalid channel view lane");
+    auto image=std::make_shared<Texture>();image->width=source->width;image->height=source->height;
+    auto count=source->pixel_count();
+    image->deferred=std::make_shared<DeferredTexturePixels>(count,[source,swizzle,count]{
+        RenderPixels output(count);const auto& pixels=source->pixels();
+        for(size_t i=0;i<count;++i)output[i]=swizzle_rgba8(pixels[i],swizzle);
+        return output;
+    },source,swizzle);
+    return image;
+}
+// UV endpoints for a point-sampled restore quad. For downsampling select
+// the first physical sample, not the center of the sample group.
+inline std::array<float,2> physical_grid_uv(unsigned dest,unsigned source,unsigned dest_log,unsigned source_log) noexcept {
+    const float ratio=float(1u<<dest_log)/float(1u<<source_log);
+    const float bias=(ratio>1.f?.5f-.5f*ratio:0.f)/source;
+    return {bias,bias+float(dest)*ratio/source};
+}
 struct Frame {
     std::vector<Vertex> vertices;
     std::vector<uint16_t> indices;

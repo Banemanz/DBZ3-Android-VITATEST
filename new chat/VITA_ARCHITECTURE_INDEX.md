@@ -285,3 +285,13 @@ bounded masked EDRAM projections (edram.cpp), certified GXM graph
 flight queue and direct texture swizzles (gxm_renderer.cpp), benchmark
 build command, pinned reference repositories and current host limitations.
 The native benchmark ID VRTB00001 is independent of private title AOT.
+
+## M58 native channel and grid index
+Read [M58](M58_NATIVE_CHANNEL_AND_PHYSICAL_GRIDS.md) first for M57 trace
+at 2,640 frames, PSP-MIPS compatibility research, channel-swizzled graph
+emission and physical grid remaps, actual GXM benchmark and pressure mode.
+Files: render_core.hpp (deferred view metadata), native_graph.cpp
+(shader selection/cache/challenge), edram.cpp (physical sample mapping,
+transition signatures), gxm_renderer.cpp (device certification and binding),
+vita_benchmark.cpp (real kernel memory reservation). Compare per-frame
+counter deltas; exact native device parity and FPS still unmeasured.

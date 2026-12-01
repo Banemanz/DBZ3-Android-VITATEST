@@ -112,9 +112,10 @@ std::array<float,4> read_vertex_fetch(const GpuRing& ring,const VertexFetch& f,u
 TextureFetch texture_fetch(const GpuRing& ring,unsigned slot,bool allow_null){
     if(slot>=32)throw std::invalid_argument("texture fetch slot");
     uint32_t v[6];for(unsigned i=0;i<6;++i)v[i]=reg(ring,0x4800+slot*6+i);
-    // ReXGlue's Vulkan path uses transparent black for an invalid or
-    // absent resource. An unused sampler may overlap vertex fetch constants.
-    // Never attempt to dereference a vertex descriptor as texture memory.
+    // The Android fork's invalidate-fetch fix (0201) and ReXGlue's
+    // gpu_allow_invalid_fetch_constants retain a type-0 texture after
+    // SetTexture(NULL) when the remaining descriptor still describes it.
+    // Never interpret a vertex descriptor or unmapped page as a texture.
     const unsigned type=v[0]&3,dimension=(v[5]>>9)&3;
     auto reject=[&](const char* reason)->void{
         char detail[240];
@@ -122,10 +123,13 @@ TextureFetch texture_fetch(const GpuRing& ring,unsigned slot,bool allow_null){
             reason,slot,type,dimension,(v[0]>>2)&255,v[1]&63,v[0],v[1],v[2],v[3],v[4],v[5]);
         throw std::invalid_argument(detail);
     };
-    if(type!=2||(!(v[1]&0xfffff000u)&&!(v[5]&0xfffff000u))){
+    auto null_texture=[&]{
         if(!allow_null)reject("unbound texture descriptor");
         TextureFetch f{};f.unbound=true;f.width=f.height=1;f.swizzle=0x688;return f;
-    }
+    };
+    const auto base=v[1]&0xfffff000u;
+    const bool retained=type==0&&dimension==1&&base&&ring.physical_readable(base,4);
+    if((type!=2&&!retained)||(!base&&!(v[5]&0xfffff000u)))return null_texture();
     // Sign bits on source components eliminated by swizzle are inert.
     // Preserve strict rejection for actual unsupported conversions.
     for(unsigned i=0;i<4;++i){
@@ -173,6 +177,9 @@ TextureFetch texture_fetch(const GpuRing& ring,unsigned slot,bool allow_null){
     if(!f.physical||!bounded_surface(f.width,f.height)||f.pitch<f.width||f.physical>=0x20000000)
         throw std::invalid_argument("texture fetch dimensions/range");
     for(unsigned i=0;i<4;++i)if(((f.swizzle>>(3*i))&7)>5)throw std::invalid_argument("texture fetch swizzle");
+    // Demand the whole described level, not merely the first mapped
+    // byte; this also accepts a resident deferred GPU resolve.
+    if(retained&&!ring.physical_readable(f.physical,texture_extent(f)))return null_texture();
     return f;
 }
 TextureFetch scanout_fetch(const GpuRing& ring,uint32_t physical,uint32_t w,uint32_t h){

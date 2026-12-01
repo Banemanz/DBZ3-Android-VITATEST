@@ -2360,3 +2360,23 @@ with live generation rebinding, native ordinary D3D inline/ring
 allocation and a real-GXM-gated fixed/graph producer-to-graph consumer
 feedback queue. M55 remains the last supplied title trace. Host regression
 passes and private ARM packages verified; no measured title speedup.
+
+## M58 continuation — 2026-12-01
+Read [M58_NATIVE_CHANNEL_AND_PHYSICAL_GRIDS.md](M58_NATIVE_CHANNEL_AND_PHYSICAL_GRIDS.md)
+and [VITA_ARCHITECTURE_INDEX.md](VITA_ARCHITECTURE_INDEX.md).
+Owner M57 trace shows all native rendering but sustained CPU copies and EDRAM
+tile expansion despite effective material and D3D caches. M58 moves
+channel permutations into emitted shaders and compatible physical grid
+restores into shader sampling, with exact CPU/reference fallbacks and device
+parity. Standalone benchmark includes actual 640x480 physical regrid with
+forced expansion baseline and constrained memory run. PSP MIPS work is real
+but current 64 MiB CDRAM cost exceeds observed title free CDRAM. Do not add
+license bypass, game assets, AOT generated source or object binaries to PR.
+Exact and Preview4 build ID VRTP00001; benchmark VRTB00001. See M58 decision
+log for next measurements and failure investigation.
+
+M58.1 supersedes initial M58 packages: late New Game trace exposes five-vertex
+LINE_STRIP packet 0x00050083 and invalid-type retained textures. Both
+handled with original synthetic PM4/texture regression fixtures; line
+stroke raster edge rules approximate, background and crash still to be
+verified in actual title. Use M58.1 exact by default; see M58 decision log.

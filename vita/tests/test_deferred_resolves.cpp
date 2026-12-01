@@ -425,6 +425,46 @@ void bench_archive(){
              <<": eager_us="<<eager_us<<" projected_us="<<native_us<<" bytes_not_copied="<<uint64_t(iterations)*w*h*4
              <<" replacements="<<native.backing_projection_replacements()<<" final_decode=exact\n";
 }
+void physical_grid_views(){
+    auto spec=[](unsigned aa){return TargetSpec{0,1024,640u>>(aa==2),640u>>(aa==2),480u>>(aa!=0),uint8_t(aa)};};
+    for(unsigned a=0;a<3;++a)for(unsigned b=0;b<3;++b)if(a!=b){
+        const auto src=spec(a),dst=spec(b);
+        EdramBacking backing;auto copies=std::make_shared<unsigned>(0);
+        auto image=lazy_pattern(src.width,src.height,17,copies);
+        check(backing.publish_color(src,image),"grid publish");
+        bool full=false;auto view=backing.prepare_color(dst,&full);
+        check(view&&view->deferred&&view->deferred->physical_view()&&!view->cpu_resident()&&*copies==0,"grid change is lazy");
+        const auto g=*view->deferred->physical_view();
+        check(full==(g.dest_x<=g.source_x&&g.dest_y<=g.source_y),"all sample classification");
+        check(backing.projection_grid_hits()==1,"grid projection accounting");
+        // Construct independent address -> pixel mapping from physical addresses.
+        std::vector<uint32_t> physical(size_t(target_tiles(src))*EdramBacking::tile_words);
+        auto expected=pattern(src.width,src.height,17);
+        for(unsigned y=0;y<src.height;++y)for(unsigned x=0;x<src.width;++x)
+            for(unsigned n=0;n<(1u<<a);++n)physical[edram_sample_address(src,false,x,y,n)]=expected->rgba[size_t(y)*src.width+x];
+        auto u=physical_grid_uv(dst.width,src.width,g.dest_x,g.source_x);
+        auto v=physical_grid_uv(dst.height,src.height,g.dest_y,g.source_y);
+        const auto& actual=view->pixels();
+        for(unsigned y=0;y<dst.height;++y)for(unsigned x=0;x<dst.width;++x){
+            auto ux=unsigned(std::clamp((u[0]+(u[1]-u[0])*(x+.5f)/dst.width)*src.width,0.f,float(src.width-1)));
+            auto vy=unsigned(std::clamp((v[0]+(v[1]-v[0])*(y+.5f)/dst.height)*src.height,0.f,float(src.height-1)));
+            auto want=physical[edram_sample_address(dst,false,x,y)];
+            if(actual[size_t(y)*dst.width+x]!=want||expected->rgba[size_t(vy)*src.width+ux]!=want)
+                throw std::runtime_error("physical address/UV grid parity");
+        }
+        check(*copies==1,"CPU observation alone materializes grid");
+        auto fresh=lazy_pattern(src.width,src.height,21,copies);
+        check(backing.publish_color(src,fresh),"next native producer");
+        auto unobserved=backing.prepare_color(dst,&full);
+        check(unobserved&&*copies==1,"next grid remains lazy");
+        check(backing.publish_color(dst,pattern(dst.width,dst.height,22))&&*copies==1,"replacement does not observe old grid");
+        EdramBacking partial;
+        check(partial.publish_color(src,expected,std::vector<uint8_t>(size_t(src.width)*src.height,2)),"masked source");
+        check(!partial.prepare_color(dst,&full),"unsafe masked changed grid rejected");
+        auto wrong=dst;wrong.color_base=1;check(!backing.prepare_color(wrong,&full),"different physical base rejected");
+    }
+    std::puts("M58 six physical-grid transitions: 640x480 footprint, exact independent address and point UV parity");
+}
 void bench_changed_grid(){
     constexpr unsigned iterations=80;
     const TargetSpec msaa{0,1500,320,320,240,2},flat{0,1500,640,640,480,0};
@@ -484,4 +524,4 @@ void bench(const char* screenshot){
     }
 }
 }
-int main(int argc,char** argv){aliases();alternate_views();native_generation();bounds();depth_journal();physical_color_generations();masked_native_projection();tile_ownership();native_archive_roundtrip();bench_archive();bench_changed_grid();bench(argc>1?argv[1]:nullptr);std::cout<<checks<<" deferred physical/EDRAM checks passed\n";}
+int main(int argc,char** argv){aliases();alternate_views();native_generation();bounds();depth_journal();physical_color_generations();masked_native_projection();tile_ownership();native_archive_roundtrip();bench_archive();physical_grid_views();bench_changed_grid();bench(argc>1?argv[1]:nullptr);std::cout<<checks<<" deferred physical/EDRAM checks passed\n";}

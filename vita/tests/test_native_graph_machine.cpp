@@ -260,6 +260,38 @@ int main(int argc,char** argv){
             const auto got=Machine{}.run(*native_dep,{},interp,sample);
             for(unsigned k=0;k<4;++k)require(std::abs(expected[k]-got[k])<=4e-6f,"dependent machine vs graph sampling mismatch");
         }
+        // Shader-side channel selection must match the logical image for
+        // both PA iterators and dependent SMP results, including constants.
+        const auto raw=p->samplers[0].texture;
+        for(unsigned swizzle:{0x60au,0xa88u,0xa0au,0x124u}){
+            auto view=channel_texture_view(raw,uint16_t(swizzle));
+            p->samplers[0].texture=view;
+            auto fold=[swizzle](ShaderVec v){
+                ShaderVec out{};
+                for(unsigned k=0;k<4;++k){auto lane=(swizzle>>(3*k))&7;out[k]=lane<4?v[lane]:float(lane==5);}
+                return out;
+            };
+            for(bool dep:{false,true}){
+                const auto& plan=dep?dependent:graph;
+                auto native=compile_native_graph_plan(frame,d,plan,640,480,&reason,true);
+                auto baseline=compile_native_graph_plan(frame,d,plan,640,480,&reason,false);
+                require(native&&baseline,"channel view compile");
+                for(const auto& r:native->reads)require(r.binding()==raw&&r.shader_swizzle==swizzle,"raw native binding");
+                for(const auto& r:baseline->reads)require(r.binding()==view&&r.shader_swizzle==0x688,"logical fallback binding");
+                for(unsigned n=0;n<128;++n){
+                    Samples raw_samples{},logical{};
+                    for(unsigned j=0;j<raw_samples.size();++j){for(auto& x:raw_samples[j])x=dist(random);logical[j]=fold(raw_samples[j]);}
+                    std::array<float,2*native_graph_max_varying_pairs> interp{};interp[0]=dist(random);interp[1]=dist(random);
+                    auto mapped=[&](unsigned slot,float u,float v){return fold(sample(slot,u,v));};
+                    auto a=dep?Machine{}.run(*native,{},interp,sample):Machine{}.run(*native,raw_samples);
+                    auto b=dep?Machine{}.run(*baseline,{},interp,mapped):Machine{}.run(*baseline,logical);
+                    for(unsigned k=0;k<4;++k)require(std::abs(a[k]-b[k])<=4e-6f,"shader-swizzled vs materialized samples");
+                }
+            }
+            require(!view->cpu_resident(),"shader compilation does not observe channel view");
+        }
+        p->samplers[0].texture=raw;
+        std::puts("M58 CHANNEL VIEWS: 1024 independent/dependent comparisons passed");
         // Differential coverage for the wide fallback, including the nine
         // dependent reads plus special math and predicate selection above.
         std::vector<ShaderVec> wide_scratch;

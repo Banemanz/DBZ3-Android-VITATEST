@@ -26,6 +26,7 @@ public:
     size_t projected_count()const noexcept{return projections_.size();}
     size_t projected_bytes()const noexcept{return projected_bytes_;}
     size_t projection_hits()const noexcept{return projection_hits_;}
+    size_t projection_grid_hits()const noexcept{return projection_grid_hits_;}
     size_t projection_materializations()const noexcept{return projection_materializations_;}
     size_t projection_replacements()const noexcept{return projection_replacements_;}
     size_t projection_tiles_retired()const noexcept{return projection_tiles_retired_;}
@@ -48,7 +49,7 @@ private:
         std::vector<uint8_t> masks; // empty = complete physical plane
     };
     std::vector<Projection> projections_;
-    size_t projected_bytes_=0,projection_hits_=0,projection_materializations_=0,projection_replacements_=0;
+    size_t projected_bytes_=0,projection_hits_=0,projection_grid_hits_=0,projection_materializations_=0,projection_replacements_=0;
     size_t projection_tiles_retired_=0,projection_tiles_materialized_=0;
     void retire_tile(size_t tile);
     void materialize_tile(size_t projection,size_t tile);
@@ -75,6 +76,7 @@ public:
     bool discard_native_color(const TargetSpec&,std::shared_ptr<const Texture>);
     size_t backing_projections()const noexcept{return backing_?backing_->projected_count():0;}
     size_t backing_projected_bytes()const noexcept{return backing_?backing_->projected_bytes():0;}
+    size_t backing_projection_grid_hits()const noexcept{return backing_?backing_->projection_grid_hits():0;}
     size_t backing_projection_hits()const noexcept{return backing_?backing_->projection_hits():0;}
     size_t backing_projection_materializations()const noexcept{return backing_?backing_->projection_materializations():0;}
     size_t backing_projection_replacements()const noexcept{return backing_?backing_->projection_replacements():0;}

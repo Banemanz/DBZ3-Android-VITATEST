@@ -100,12 +100,21 @@ bool vertex_gxp(unsigned n,std::vector<uint8_t>& out){
     im.parameters=params.data();im.parameter_count=n+1;
     return image(im,out);
 }
+void bind_channel_view(NativeGraphRead& r,bool enabled){
+    if(!enabled||!r.texture||!r.texture->deferred||r.texture->deferred->physical_view())return;
+    auto original=r.texture->deferred->view_source();
+    auto sw=r.texture->deferred->view_swizzle();
+    if(!original||original->depth24||original->width!=r.texture->width||original->height!=r.texture->height||sw==0x688)return;
+    for(unsigned k=0;k<4;++k)if(((sw>>(3*k))&7)>5)return;
+    r.shader_swizzle=sw;r.source=std::move(original);
+}
 struct Compiler {
     const FragmentPlan& graph;
     const std::vector<int>& sample_index;
     const std::vector<int>* input_index=nullptr;
     const std::vector<Bounds>* input_bounds=nullptr;
     const NativeGraphPacket* dependent=nullptr;
+    const std::vector<NativeGraphRead>* reads=nullptr;
     std::vector<std::pair<size_t,unsigned>> sample_fixups;
     Code code;
     Compiler(const FragmentPlan& g,const std::vector<int>& s):graph(g),sample_index(s){}
@@ -196,12 +205,13 @@ struct Compiler {
             code.words.push_back(0xf920000000000000ull);
             release(a.a);release(a.b);range=bounds(0,1);return true;
         }
-        if(a.op==O::sample_lane&&dependent){
-            v=values[a.a];v.reg.num+=uint8_t(a.b/2);v.lane=uint8_t(a.b%2);v.temporary=-1;
-            range=bounds(0,1);return true;
-        }
         if(a.op==O::sample_lane){
-            unsigned id=unsigned(sample_index[a.a]);v={{Bank::PrimaryAttribute,uint8_t(2*id+a.b/2)},uint8_t(a.b%2),-1};
+            const unsigned id=unsigned(sample_index[a.a]);
+            if(!reads||id>=reads->size())return false;
+            const unsigned lane=((*reads)[id].shader_swizzle>>(3*a.b))&7u;
+            if(lane>=4){if(lane>5)return false;v=lane==5?one:zero;range=bounds(float(lane==5),float(lane==5));return true;}
+            if(dependent){v=values[a.a];v.reg.num+=uint8_t(lane/2);v.lane=uint8_t(lane%2);v.temporary=-1;}
+            else v={{Bank::PrimaryAttribute,uint8_t(2*id+lane/2)},uint8_t(lane%2),-1};
             range=bounds(0,1);return true;
         }
         v=allocate();if(v.reg.bank==Bank::Invalid)return false;
@@ -340,7 +350,7 @@ struct Affine {
 // perform the complete scalar dataflow and texture reads on USSE.
 std::optional<NativeGraphPacket> dependent_graph(const FragmentPlan& graph,
         const ProgrammableDraw& draw,const std::array<const ShaderVertex*,6>& verts,
-        NativeGraphPacket packet,std::string* reason){
+        NativeGraphPacket packet,std::string* reason,bool fold_views){
     auto reject=[&](const char* why)->std::optional<NativeGraphPacket>{if(reason)*reason=why;return {};};
     packet.reads.clear();packet.uniform_reads=0;packet.varying_pairs=0;
     for(auto& v:packet.vertices)v.uv.fill(0);
@@ -383,6 +393,7 @@ std::optional<NativeGraphPacket> dependent_graph(const FragmentPlan& graph,
                 ++packet.uniform_reads;continue;
             }
             NativeGraphRead read{t.texture,mag==Filter::linear||min==Filter::linear?Filter::linear:Filter::point,t.u,t.v};
+            bind_channel_view(read,fold_views);
             auto it=std::find_if(packet.reads.begin(),packet.reads.end(),[&](const NativeGraphRead& r){
                 return r.texture==read.texture&&r.filter==read.filter&&r.u==read.u&&r.v==read.v;});
             unsigned q=unsigned(it-packet.reads.begin());
@@ -408,7 +419,7 @@ std::optional<NativeGraphPacket> dependent_graph(const FragmentPlan& graph,
     if(packet.reads.empty()||read_count+packet.uniform_reads!=graph.fetches.size())return reject("dependent query mapping");
     packet.varying_pairs=(lane_count+1)/2;
     if(!packet.varying_pairs)return reject("dependent varying empty");
-    Compiler compiler{folded,samples};
+    Compiler compiler{folded,samples};compiler.reads=&packet.reads;
     compiler.dependent=&packet;compiler.input_index=&inputs;compiler.input_bounds=&input_ranges;
     if(!compiler.fragment(unsigned(packet.reads.size()),packet)){
         if(reason){
@@ -422,7 +433,7 @@ std::optional<NativeGraphPacket> dependent_graph(const FragmentPlan& graph,
 }
 }
 std::optional<NativeGraphPacket> compile_native_graph_plan(const Frame& frame,const Draw& d,const FragmentPlan& graph,
-    uint32_t w,uint32_t h,std::string* reason){
+    uint32_t w,uint32_t h,std::string* reason,bool fold_views){
     auto reject=[&](const char* s)->std::optional<NativeGraphPacket>{if(reason)*reason=s;return {};};
     if(!d.programmable||!d.programmable->pixel||d.count!=6||d.color_mask!=15||d.alpha_test||
        native_needs_depth(d)||d.cull!=Cull::none||effective_blend_word(d)!=0x00010001||
@@ -460,7 +471,7 @@ std::optional<NativeGraphPacket> compile_native_graph_plan(const Frame& frame,co
         }else if(a.op==O::sample){
             if(a.a>=n||a.b>=n||a.c>=graph.fetches.size())return reject("query topology");
             if(!coords[a.a].valid||!coords[a.b].valid)
-                return dependent_graph(graph,p,verts,std::move(packet),reason);
+                return dependent_graph(graph,p,verts,std::move(packet),reason,fold_views);
             const auto& f=graph.fetches[a.c];if(f.slot>=32||f.guard!=UINT16_MAX)return reject("guarded query");
             const auto& s=p.samplers[f.slot];if(!s.texture||!s.texture->width||!s.texture->height||s.texture->depth24||
                 s.u>Address::mirror_once||s.v>Address::mirror_once)return reject("sampler state");
@@ -473,8 +484,9 @@ std::optional<NativeGraphPacket> compile_native_graph_plan(const Frame& frame,co
                 uniform_samples[n]=native_graph_uniform_sample(p,f,coords[a.a].at[0],coords[a.b].at[0]);
                 ++packet.uniform_reads;continue;
             }
-            unsigned q=unsigned(packet.reads.size());if(q>=native_graph_max_varying_pairs)return dependent_graph(graph,p,verts,std::move(packet),reason);
+            unsigned q=unsigned(packet.reads.size());if(q>=native_graph_max_varying_pairs)return dependent_graph(graph,p,verts,std::move(packet),reason,fold_views);
             sample_index[n]=int(q);packet.reads.push_back({s.texture,mag==Filter::linear||min==Filter::linear?Filter::linear:Filter::point,s.u,s.v});
+            bind_channel_view(packet.reads.back(),fold_views);
             for(unsigned j=0;j<6;++j){
                 float u=coords[a.a].at[j],v=coords[a.b].at[j];
                 if(f.unnormalized){u/=s.texture->width;v/=s.texture->height;}
@@ -509,26 +521,26 @@ std::optional<NativeGraphPacket> compile_native_graph_plan(const Frame& frame,co
     }
     if(packet.reads.empty()||packet.reads.size()+packet.uniform_reads!=graph.fetches.size())return reject("query mapping");
     packet.varying_pairs=unsigned(packet.reads.size());
-    Compiler compiler{folded,sample_index};
-    if(!compiler.fragment(unsigned(packet.reads.size()),packet))return dependent_graph(graph,p,verts,std::move(packet),reason);
+    Compiler compiler{folded,sample_index};compiler.reads=&packet.reads;
+    if(!compiler.fragment(unsigned(packet.reads.size()),packet))return dependent_graph(graph,p,verts,std::move(packet),reason,fold_views);
     if(!vertex_gxp(unsigned(packet.reads.size()),packet.vs))return reject("vertex GXP encoding");
     return packet;
 }
-std::optional<NativeGraphPacket> compile_native_graph(const Frame& frame,const Draw& d,uint32_t w,uint32_t h,std::string* reason){
+std::optional<NativeGraphPacket> compile_native_graph(const Frame& frame,const Draw& d,uint32_t w,uint32_t h,std::string* reason,bool fold_views){
     if(!d.programmable)return {};
     auto graph=prepare_draw_fragment(*d.programmable,false);
     if(!graph){if(reason)*reason="IR unavailable";return {};}
-    return compile_native_graph_plan(frame,d,*graph,w,h,reason);
+    return compile_native_graph_plan(frame,d,*graph,w,h,reason,fold_views);
 }
 std::optional<NativeGraphPacket> NativeGraphCache::compile(const Frame& frame,const Draw& d,
-    uint32_t w,uint32_t h,std::string* reason){
+    uint32_t w,uint32_t h,std::string* reason,bool fold_views){
     // The coverage gate is also a cache gate; malformed/large draws must
     // use the original transactional compiler instead of allocating keys.
     if(!d.programmable||!d.programmable->pixel||d.programmable->vertices.empty()||
        d.programmable->vertices.size()>16||d.count!=6||d.color_mask!=15||d.alpha_test||
        native_needs_depth(d)||d.cull!=Cull::none||effective_blend_word(d)!=0x00010001||
        uint64_t(d.first)+d.count>frame.indices.size()){
-        ++stats_.bypasses;return compile_native_graph(frame,d,w,h,reason);
+        ++stats_.bypasses;return compile_native_graph(frame,d,w,h,reason,fold_views);
     }
     const auto& p=*d.programmable;
     auto& key=scratch_;key.clear();
@@ -537,7 +549,7 @@ std::optional<NativeGraphPacket> NativeGraphCache::compile(const Frame& frame,co
         std::memcpy(key.data()+start,data,bytes);
     };
     auto scalar=[&](uint32_t x){key.push_back(x);};
-    scalar(w);scalar(h);scalar(p.varying_mask);scalar(p.vertices.size());
+    scalar(w);scalar(h);scalar(fold_views);scalar(p.varying_mask);scalar(p.vertices.size());
     scalar(d.viewport.has_value());scalar(d.scissor.has_value());
     if(d.viewport)add(&*d.viewport,sizeof(Viewport));
     if(d.scissor){scalar(d.scissor->left);scalar(d.scissor->top);scalar(d.scissor->right);scalar(d.scissor->bottom);}
@@ -556,25 +568,29 @@ std::optional<NativeGraphPacket> NativeGraphCache::compile(const Frame& frame,co
         unsigned id=0;for(;id<i&&identities[id]!=t;++id){}
         identities[i]=t;
         scalar(id);scalar(t->width);scalar(t->height);scalar(t->depth24);
+        NativeGraphRead read{s.texture};bind_channel_view(read,fold_views);scalar(read.shader_swizzle);
         scalar(unsigned(s.filter));scalar(unsigned(s.u));scalar(unsigned(s.v));
         scalar(s.min_filter?unsigned(*s.min_filter)+1:0);scalar(s.border);
     }
     for(auto it=entries_.begin();it!=entries_.end();++it){
         if(it->shader!=p.pixel||it->key!=key)continue;
         auto packet=it->packet;
-        for(unsigned i=0;i<packet.reads.size();++i)packet.reads[i].texture=p.samplers[it->slots[i]].texture;
+        for(unsigned i=0;i<packet.reads.size();++i){
+            packet.reads[i].texture=p.samplers[it->slots[i]].texture;
+            bind_channel_view(packet.reads[i],fold_views);
+        }
         entries_.splice(entries_.begin(),entries_,it);
         ++stats_.hits;return packet;
     }
     ++stats_.misses;
-    auto packet=compile_native_graph(frame,d,w,h,reason);
+    auto packet=compile_native_graph(frame,d,w,h,reason,fold_views);
     if(!packet||packet->uniform_reads)return packet;
     Entry e;e.shader=p.pixel;e.key=key;e.packet=*packet;
     for(unsigned i=0;i<packet->reads.size();++i){
         const auto& r=packet->reads[i];
         unsigned slot=0;while(slot<32&&(!(p.pixel->texture_mask&(1u<<slot))||p.samplers[slot].texture!=r.texture))++slot;
         if(slot==32)return packet;
-        e.slots[i]=uint8_t(slot);e.packet.reads[i].texture.reset();
+        e.slots[i]=uint8_t(slot);e.packet.reads[i].texture.reset();e.packet.reads[i].source.reset();
     }
     entries_.push_front(std::move(e));++stats_.stores;
     if(entries_.size()>capacity){entries_.pop_back();++stats_.evictions;}
@@ -605,11 +621,13 @@ std::optional<NativeGraphChallenge> native_graph_challenge(const Frame& source,c
             else {r=24+gx;g=32+gy;b=36+(gx+gy)/2;a=192+(gx^gy)%64;}
             pixels[size_t(y)*w+x]=r|(g<<8)|(b<<16)|(a<<24);
         }
-        auto synthetic=std::make_shared<const Texture>(w,h,std::move(pixels));
+        std::shared_ptr<const Texture> synthetic=std::make_shared<const Texture>(w,h,std::move(pixels));
+        auto read=std::find_if(original.reads.begin(),original.reads.end(),[&](const auto& r){return r.texture==texture&&r.shader_swizzle!=0x688;});
+        if(read!=original.reads.end())synthetic=channel_texture_view(synthetic,read->shader_swizzle);
         replaced.push_back({texture,synthetic});texture=std::move(synthetic);bytes+=count*4;
     }
     Draw draw=d;draw.programmable=std::move(p);
-    auto candidate=compile_native_graph(source,draw,original.width,original.height);
+    auto candidate=compile_native_graph(source,draw,original.width,original.height,nullptr,std::any_of(original.reads.begin(),original.reads.end(),[](const auto& r){return r.shader_swizzle!=0x688;}));
     if(!candidate||candidate->vs!=original.vs||candidate->ps!=original.ps||
        candidate->constants!=original.constants||candidate->uniform_reads!=original.uniform_reads||
        candidate->dependent_reads!=original.dependent_reads||candidate->varying_pairs!=original.varying_pairs||
@@ -620,7 +638,7 @@ std::optional<NativeGraphChallenge> native_graph_challenge(const Frame& source,c
     for(size_t j=0;j<original.reads.size();++j){
         const auto& a=original.reads[j];const auto& b=candidate->reads[j];
         auto it=std::find_if(replaced.begin(),replaced.end(),[&](const auto& r){return r.real==a.texture;});
-        if(it==replaced.end()||it->synthetic!=b.texture||a.filter!=b.filter||a.u!=b.u||a.v!=b.v)return {};
+        if(it==replaced.end()||it->synthetic!=b.texture||a.filter!=b.filter||a.u!=b.u||a.v!=b.v||a.shader_swizzle!=b.shader_swizzle)return {};
     }
     auto oracle=native_graph_oracle(source,draw,original.width,original.height);
     if(oracle.size()<16||std::all_of(oracle.begin(),oracle.end(),[&](const auto& p){return p.rgba==oracle.front().rgba;}))return {};

@@ -2286,3 +2286,8 @@ rather than regenerating. Never add this cache to git.
 ## M48 native readback and EDRAM plane architecture
 
 See [M48_READBACK_AND_EDRAM_PLANES.md](M48_READBACK_AND_EDRAM_PLANES.md) for trace interpretation, device gate, exact uniform-plane metadata and resolve policy, pinned reference paths, and next emulator checks. Private exact and Preview4 AOT packages remain outside the repository.
+
+
+## M49 resident targets and compressed EDRAM
+
+See [M49_RESIDENT_TARGETS_AND_COMPRESSED_EDRAM.md](M49_RESIDENT_TARGETS_AND_COMPRESSED_EDRAM.md) for M48 device telemetry, retained GXM target lifetime, compressed EDRAM/mask semantics, zero-color depth elision, immutable seed textures, real-size slot certification and next log gates. Exact and Preview4 packages remain private.

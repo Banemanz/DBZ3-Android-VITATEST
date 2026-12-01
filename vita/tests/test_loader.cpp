@@ -1167,6 +1167,50 @@ int main(int argc,char** argv){
         check(deferred.resolve_samples(deferred_spec,0,true)->rgba==eager.resolve_samples(deferred_spec,0,true)->rgba,
               "M37 deferred depth still exact after CPU color-only overlay");
 
+        {
+            EdramBacking backing;
+            const auto tile=EdramBacking::tile_words;
+            backing.fill_run(0,tile,0x11223344);
+            backing.fill_run(tile,tile,0x11223344);
+            check(backing.solid_tiles()==2&&backing.dense_tiles()==0&&backing.uniform_tiles(0,2,0)==0x11223344,
+                "M49 full EDRAM tiles stay compressed with exact uniform proof");
+            backing.write(9,0x000000ab,0xff,0);
+            check(backing.dense_tiles()==1&&backing.solid_tiles()==1&&!backing.uniform_tiles(0,2,0)&&
+                backing.read(9,0)==0x112233ab&&backing.read(8,0)==0x11223344,
+                "M49 first masked write materializes only touched dense tile");
+            backing.fill_run(0,tile,0xfedcba98);
+            backing.fill_run(tile,tile,0xfedcba98);
+            check(backing.dense_tiles()==0&&backing.uniform_tiles(0,2,0)==0xfedcba98,
+                "M49 full overwrite recompresses tile");
+            backing.fill_run(0,tile,0x55000000,0xff000000,0);
+            backing.fill_run(2*tile,tile,0x00000099,0xff,0x12345678);
+            check(backing.read(17,0)==0x55dcba98&&backing.read(2*tile+2,0)==0x12345699&&
+                backing.solid_tiles()==3&&backing.dense_tiles()==0,
+                "M49 exact masked full-tile merges preserve untouched bits and initial defaults");
+            backing.fill_run(4*tile+21,5,0xdeadbeef);
+            check(backing.read(4*tile+20,0x7)==7&&backing.read(4*tile+21,0x7)==0xdeadbeef&&backing.read(4*tile+26,0x7)==7,
+                "M49 edge writes preserve uninitialized physical words");
+            const TargetSpec t{0,64,80,80,32,1};
+            ReferenceTargetRenderer fast(true),eager(true);
+            const auto color=0xff123456u;
+            fast.prepare_native(t,false);eager.prepare_native(t,false);
+            auto quad=clear_frame(color);
+            fast.submit(t,quad,true);eager.submit(t,quad,true);
+            quad.draws[0].color_mask=0;quad.draws[0].depth_write=true;
+            for(auto& v:quad.vertices)v.z=.625f;
+            check(fast.try_uniform_depth_only(t,quad),"M49 pure uniform depth packet elides native scene");
+            eager.update_metadata(t,quad);
+            check(fast.snapshot(t).rgba==eager.snapshot(t).rgba&&fast.resolve_samples(t,1,true)->rgba==eager.resolve_samples(t,1,true)->rgba,
+                "M49 depth-only elision preserves color and exact sample resolve");
+            quad.draws[0].scissor=Scissor{1,1,79,31};
+            check(!fast.try_uniform_depth_only(t,quad),"M49 nonuniform depth coverage not elided");
+            fast.discard(t);eager.discard(t);
+            fast.restore_edram_target(t);eager.restore_edram_target(t);
+            check(fast.backing_solid_tiles()>0&&fast.resolve_samples(t,1,true)->rgba==eager.resolve_samples(t,1,true)->rgba&&
+                fast.snapshot(t).rgba==eager.snapshot(t).rgba,
+                "M49 compressed physical archive rebind preserves masks and sample lanes");
+        }
+
         // M48: full uniform metadata is a packet certificate, not a
         // heuristic. Compare retained D24S8 generations against eager replay.
         {

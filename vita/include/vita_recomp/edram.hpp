@@ -13,12 +13,19 @@ public:
     uint32_t read(size_t address,uint32_t initial)const noexcept;
     bool has_tiles(size_t first,size_t count)const noexcept;
     void write(size_t address,uint32_t value,uint32_t mask,uint32_t initial);
-    void fill_run(size_t address,size_t count,uint32_t value);
-    size_t bytes()const noexcept{return allocated_*sizeof(Tile);}
+    void fill_run(size_t address,size_t count,uint32_t value,uint32_t mask=0xffffffffu,uint32_t initial=0);
+    // Conservative proof over every physical word, including pitch
+    // padding. A dense/mixed tile falls back to ordinary lane reads.
+    std::optional<uint32_t> uniform_tiles(size_t first,size_t count,uint32_t initial)const noexcept;
+    size_t bytes()const noexcept{return sizeof(tiles_)+dense_count_*sizeof(Dense);}
+    size_t solid_tiles()const noexcept{return solid_count_;}
+    size_t dense_tiles()const noexcept{return dense_count_;}
 private:
-    struct Tile {std::array<uint32_t,tile_words> words{};std::bitset<tile_words> valid;};
-    std::array<std::unique_ptr<Tile>,tile_count> tiles_{};
-    size_t allocated_=0;
+    struct Dense {std::array<uint32_t,tile_words> words{};std::bitset<tile_words> valid;};
+    struct Tile {std::unique_ptr<Dense> dense;uint32_t word=0;bool solid=false;};
+    std::array<Tile,tile_count> tiles_{};
+    size_t dense_count_=0,solid_count_=0;
+    Dense& materialize(Tile&);
 };
 
 // CPU reference renderer and optional programmable compatibility backend.
@@ -26,7 +33,7 @@ class ReferenceTargetRenderer final:public TargetRenderer {
 public:
     explicit ReferenceTargetRenderer(bool tile_backing=false):backing_(tile_backing?std::make_unique<EdramBacking>():nullptr){}
     bool edram_transfers()const noexcept override{return bool(backing_);}
-    void trim_optional_caches() noexcept override{replay_cache_.trim();for(auto& e:targets_)e.depth_image.reset();}
+    void trim_optional_caches() noexcept override{replay_cache_.trim();for(auto& e:targets_)e.depth_image.reset();spare_surface_.reset();}
     void restore_edram_target(const TargetSpec&) override;
     void clear_region(const TargetSpec&,Scissor,std::optional<uint32_t>,std::optional<std::pair<float,uint8_t>>) override;
     std::shared_ptr<const Texture> resolve_samples(const TargetSpec&,uint8_t,bool) override;
@@ -43,6 +50,11 @@ public:
     // Defer reference coverage until a CPU/physical consumer actually needs
     // depth or unwritten MSAA lanes. Full-plane clears can retire it for free.
     void defer_metadata(const TargetSpec&,const Frame&);
+    // A pure depth/stencil operation may remain entirely in the logical
+    // plane: no GPU scene, color handoff, or deferred pixel raster.
+    bool try_uniform_depth_only(const TargetSpec&,const Frame&);
+    size_t backing_solid_tiles()const noexcept{return backing_?backing_->solid_tiles():0;}
+    size_t backing_dense_tiles()const noexcept{return backing_?backing_->dense_tiles():0;}
     size_t deferred_metadata_count() const noexcept;
     size_t uniform_depth_fast() const noexcept{return uniform_depth_fast_;}
     size_t uniform_depth_resolves() const noexcept{return uniform_depth_resolves_;}
@@ -78,9 +90,11 @@ private:
         std::weak_ptr<const Texture> uniform_image{};
         std::optional<std::pair<float,uint8_t>> uniform_depth{{1.f,0}};
         bool depth_known=true,depth_all_samples=true,depth_mask_full=false;
+        uint16_t depth_uniform_mask=0;
         std::shared_ptr<const Texture> depth_image{};
     };
     std::vector<Entry> targets_;
+    std::optional<ReferenceSurface> spare_surface_;
     ReferenceDrawCache replay_cache_;
     void raster(const Frame&,Entry&,bool preserve);
     std::unique_ptr<EdramBacking> backing_;
@@ -129,6 +143,7 @@ private:
     FILE* log_=nullptr;
     uint64_t draw_us_=0,submit_us_=0,resolve_us_=0,present_us_=0;
     unsigned timed_frames_=0,sync_calls_=0;
+    unsigned resolve_trace_frame_=~0u;
     std::array<unsigned,2> black_scanout_{},scanout_count_{};
     uint64_t wait_us_=0,last_present_us_=0,wall_us_=0;
     Entry* bind_transfer(const TargetSpec&,bool restore);

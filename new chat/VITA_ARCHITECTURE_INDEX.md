@@ -1,8 +1,10 @@
-# Vita native architecture: source-of-truth index (M48)
+# Vita native architecture: source-of-truth index (M49)
 
 Read this before rediscovering the stack.
 
-**Latest revision:** [M48_READBACK_AND_EDRAM_PLANES.md](M48_READBACK_AND_EDRAM_PLANES.md) records the M47 trace, pinned emulator synchronization mechanism, two-generation readback certification, uniform depth/stencil proofs and bulk physical EDRAM archive; read it before revisiting native graph parity or black scanout.
+**M49:** [M49_RESIDENT_TARGETS_AND_COMPRESSED_EDRAM.md](M49_RESIDENT_TARGETS_AND_COMPRESSED_EDRAM.md) records successful M48 device gates, target churn, physical target residency, depth-only scene elision, compressed EDRAM and black-source probes. Read this first.
+
+**M48:** [M48_READBACK_AND_EDRAM_PLANES.md](M48_READBACK_AND_EDRAM_PLANES.md) records the M47 trace, pinned emulator synchronization mechanism, two-generation readback certification, uniform depth/stencil proofs and bulk physical EDRAM archive; read it before revisiting native graph parity or black scanout.
  This document maps decisions to
 specific implementation files and pinned external references. Read the
 chronological `VITA_HANDOFF.md` only for milestone history. Private title

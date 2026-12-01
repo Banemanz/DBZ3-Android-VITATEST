@@ -73,6 +73,8 @@ public:
     uint8_t* raw_write(uint32_t address, size_t size, size_t alignment = 1);
     // ABI callers validating a buffer need not require host-contiguous RAM.
     void check_read(uint32_t address,size_t size,size_t alignment=1) const;
+    // Metadata-only residency: does not observe deferred bytes.
+    bool mapped_readable(uint32_t address,size_t size)const noexcept;
     void check_write(uint32_t address,size_t size,size_t alignment=1) const;
     // Full page-aligned physical writes may be represented by an immutable
     // payload until a CPU/incompatible GPU access actually needs bytes.

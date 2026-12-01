@@ -520,4 +520,50 @@ std::optional<NativeGraphPacket> compile_native_graph(const Frame& frame,const D
     if(!graph){if(reason)*reason="IR unavailable";return {};}
     return compile_native_graph_plan(frame,d,*graph,w,h,reason);
 }
+std::optional<NativeGraphChallenge> native_graph_challenge(const Frame& source,const Draw& d,
+        const NativeGraphPacket& original,unsigned variant){
+    // CPU-folded texture queries depend on the real image. Never certify
+    // a different constant specialization using a synthetic input.
+    if(!d.programmable||!d.programmable->pixel||original.uniform_reads||original.reads.empty())return {};
+    auto p=std::make_shared<ProgrammableDraw>(*d.programmable);
+    struct Replacement {std::shared_ptr<const Texture> real,synthetic;};
+    std::vector<Replacement> replaced;
+    size_t bytes=0;
+    for(unsigned j=0;j<32;++j)if(p->pixel->texture_mask&(1u<<j)){
+        auto& texture=p->samplers[j].texture;
+        if(!texture||texture->depth24||!bounded_surface(texture->width,texture->height))return {};
+        auto it=std::find_if(replaced.begin(),replaced.end(),[&](const auto& r){return r.real==texture;});
+        if(it!=replaced.end()){texture=it->synthetic;continue;}
+        const auto w=texture->width,h=texture->height;
+        const size_t count=size_t(w)*h;
+        if(replaced.size()>=2||bytes+count*4>4*1024*1024)return {};
+        RenderPixels pixels(count);
+        for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x){
+            auto gx=(x*191u)/w,gy=(y*173u)/h;
+            unsigned r,g,b,a;
+            if(variant&1){r=32+(gx*3+gy)%177;g=24+(gy*2+gx)%191;b=48+(gx+gy*3)%159;a=144+(gx+gy)%112;}
+            else {r=24+gx;g=32+gy;b=36+(gx+gy)/2;a=192+(gx^gy)%64;}
+            pixels[size_t(y)*w+x]=r|(g<<8)|(b<<16)|(a<<24);
+        }
+        auto synthetic=std::make_shared<const Texture>(w,h,std::move(pixels));
+        replaced.push_back({texture,synthetic});texture=std::move(synthetic);bytes+=count*4;
+    }
+    Draw draw=d;draw.programmable=std::move(p);
+    auto candidate=compile_native_graph(source,draw,original.width,original.height);
+    if(!candidate||candidate->vs!=original.vs||candidate->ps!=original.ps||
+       candidate->constants!=original.constants||candidate->uniform_reads!=original.uniform_reads||
+       candidate->dependent_reads!=original.dependent_reads||candidate->varying_pairs!=original.varying_pairs||
+       candidate->perspective!=original.perspective||!(candidate->viewport==original.viewport)||
+       candidate->reads.size()!=original.reads.size())return {};
+    for(unsigned j=0;j<6;++j)if(candidate->vertices[j].position!=original.vertices[j].position||
+        candidate->vertices[j].uv!=original.vertices[j].uv)return {};
+    for(size_t j=0;j<original.reads.size();++j){
+        const auto& a=original.reads[j];const auto& b=candidate->reads[j];
+        auto it=std::find_if(replaced.begin(),replaced.end(),[&](const auto& r){return r.real==a.texture;});
+        if(it==replaced.end()||it->synthetic!=b.texture||a.filter!=b.filter||a.u!=b.u||a.v!=b.v)return {};
+    }
+    auto oracle=native_graph_oracle(source,draw,original.width,original.height);
+    if(oracle.size()<16||std::all_of(oracle.begin(),oracle.end(),[&](const auto& p){return p.rgba==oracle.front().rgba;}))return {};
+    return NativeGraphChallenge{std::move(*candidate),std::move(oracle)};
+}
 }

@@ -245,20 +245,22 @@ Frame texture_frame(std::shared_ptr<const Texture> image){
     validate(f);return f;
 }
 void scanout_point(const Texture& t,uint32_t* dst,uint32_t w,uint32_t h,uint32_t pitch){
-    if(!dst||t.depth24||!bounded_surface(t.width,t.height)||!bounded_surface(w,h)||
-       uint64_t(t.width)*t.height!=t.rgba.size()||pitch<w)
+    if(t.depth24||uint64_t(t.width)*t.height!=t.pixel_count())throw std::invalid_argument("invalid scanout image");
+    scanout_point_words(t.pixels().data(),t.width,t.height,t.width,dst,w,h,pitch);
+}
+void scanout_point_words(const uint32_t* source,uint32_t sw,uint32_t sh,uint32_t stride,
+                         uint32_t* dst,uint32_t w,uint32_t h,uint32_t pitch){
+    if(!source||!dst||!bounded_surface(sw,sh)||!bounded_surface(w,h)||stride<sw||pitch<w)
         throw std::invalid_argument("invalid scanout extent");
-    // Pixel-center nearest neighbour. Compute each horizontal mapping
-    // once; adjacent repeated source rows become bulk copies.
     std::vector<uint32_t> columns(w);
-    for(uint32_t x=0;x<w;++x)columns[x]=uint32_t((uint64_t(2*x+1)*t.width)/(2*w));
+    for(uint32_t x=0;x<w;++x)columns[x]=uint32_t((uint64_t(2*x+1)*sw)/(2*w));
     uint32_t prev=UINT32_MAX;
     for(uint32_t y=0;y<h;++y){
-        const uint32_t row=uint32_t((uint64_t(2*y+1)*t.height)/(2*h));
+        auto row=uint32_t((uint64_t(2*y+1)*sh)/(2*h));
         auto* out=dst+size_t(y)*pitch;
-        const auto* src=t.rgba.data()+size_t(row)*t.width;
+        const auto* src=source+size_t(row)*stride;
         if(row==prev)std::copy_n(out-pitch,w,out);
-        else if(w==t.width)std::copy_n(src,w,out);
+        else if(w==sw)std::copy_n(src,w,out);
         else for(uint32_t x=0;x<w;++x)out[x]=src[columns[x]];
         prev=row;
     }
@@ -268,7 +270,7 @@ uint32_t texture_pitch(uint32_t w){
     return (w+7u)&~7u;
 }
 size_t texture_storage(const Texture& t){
-    if(!bounded_surface(t.width,t.height)||uint64_t(t.width)*t.height!=t.rgba.size())
+    if(!bounded_surface(t.width,t.height)||uint64_t(t.width)*t.height!=t.pixel_count())
         throw std::invalid_argument("invalid texture extent");
     return size_t(texture_pitch(t.width))*t.height*4;
 }
@@ -507,7 +509,7 @@ Pixel sample(const Texture& t,float u,float v,Filter filter,Address address_u,Ad
     auto floor_i=[](float q){auto n=int(q);return n-(q<float(n));};
     if(!t.depth24&&address_u<=Address::mirror&&address_v<=Address::mirror){
         if(filter==Filter::point){
-            return unpack(t.rgba[size_t(wrapped(floor_i(y),int(t.height),address_v))*t.width+
+            return unpack(t.pixels()[size_t(wrapped(floor_i(y),int(t.height),address_v))*t.width+
                                   wrapped(floor_i(x),int(t.width),address_u)]);
         }
         x-=.5f;y-=.5f;const int a=floor_i(x),b=floor_i(y);
@@ -515,8 +517,8 @@ Pixel sample(const Texture& t,float u,float v,Filter filter,Address address_u,Ad
         const size_t row0=size_t(wrapped(b,int(t.height),address_v))*t.width,
                      row1=size_t(wrapped(b+1,int(t.height),address_v))*t.width;
         const int col0=wrapped(a,int(t.width),address_u),col1=wrapped(a+1,int(t.width),address_u);
-        const uint32_t p0=t.rgba[row0+col0],q0=t.rgba[row0+col1],
-                       r0=t.rgba[row1+col0],s0=t.rgba[row1+col1];
+        const uint32_t p0=t.pixels()[row0+col0],q0=t.pixels()[row0+col1],
+                       r0=t.pixels()[row1+col0],s0=t.pixels()[row1+col1];
         // A spatially constant footprint is exactly constant, including
         // the endpoints of fixed-point hardware interpolation.
         if(p0==q0&&p0==r0&&p0==s0)return unpack(p0);
@@ -539,7 +541,7 @@ Pixel sample(const Texture& t,float u,float v,Filter filter,Address address_u,Ad
     };
     auto tex=[&](int a,int b){
         if(border_axis(a,t.width,address_u)||border_axis(b,t.height,address_v))return depth_pixel(border,true);
-        return depth_pixel(t.rgba[size_t(wrapped(b,int(t.height),address_v))*t.width+wrapped(a,int(t.width),address_u)],false);
+        return depth_pixel(t.pixels()[size_t(wrapped(b,int(t.height),address_v))*t.width+wrapped(a,int(t.width),address_u)],false);
     };
     if(filter==Filter::point){
         // At exactly the upper halfway boundary, nearest selects the
@@ -666,9 +668,9 @@ std::optional<FragmentPlan> prepare_draw_fragment(const ProgrammableDraw& p,bool
     }
     if(fold_solid_textures)for(unsigned j=0;j<32;++j)if(p.pixel->texture_mask&(1u<<j)){
         const auto& s=p.samplers[j];
-        if(!s.texture||s.texture->depth24||s.texture->rgba.empty()||s.u>Address::mirror_once||s.v>Address::mirror_once)continue;
-        const auto word=s.texture->rgba.front();
-        if(std::all_of(s.texture->rgba.begin(),s.texture->rgba.end(),[&](uint32_t x){return x==word;})){
+        if(!s.texture||s.texture->depth24||!s.texture->cpu_resident()||!s.texture->pixel_count()||s.u>Address::mirror_once||s.v>Address::mirror_once)continue;
+        const auto word=s.texture->pixels().front();
+        if(std::all_of(s.texture->pixels().begin(),s.texture->pixels().end(),[&](uint32_t x){return x==word;})){
             ShaderVec color{};
             for(unsigned k=0;k<4;++k)color[k]=float((word>>(8*k))&255)/255.f;
             spec.solid_samplers[j]=color;
@@ -833,6 +835,21 @@ std::optional<UniformDepthWrite> uniform_metadata_depth(const Frame& f,uint32_t 
 }
 void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32_t h,bool preserve,bool track_writes,bool metadata_only,bool track_color,bool compile_fragments,unsigned raster_workers){
     validate(f);if(!bounded_surface(w,h))throw std::invalid_argument("invalid reference target");
+    // Materialize only CPU-consumed immutable resources on the owning
+    // render thread before launching raster workers. A depth-only
+    // metadata pass without alpha never consumes texture pixels.
+    for(const auto& d:f.draws){
+        if(metadata_only&&!d.alpha_test)continue;
+        if(d.programmable&&d.programmable->pixel){
+            const auto& p=*d.programmable;
+            for(unsigned j=0;j<32;++j)if((p.pixel->texture_mask&(1u<<j))&&p.samplers[j].texture)
+                (void)p.samplers[j].texture->pixels();
+        }else if(d.material==Material::texture){
+            (void)texture_for(f,d.texture_slot).pixels();
+            if(d.texture_combine!=TextureCombine::none)(void)texture_for(f,d.second_texture_slot).pixels();
+            if(d.texture_combine==TextureCombine::triple_poly)(void)texture_for(f,d.third_texture_slot).pixels();
+        }
+    }
     auto& pixels=surface.color.rgba;auto& depth=surface.depth;auto& stencil=surface.stencil;
     if(preserve){
         if(surface.color.width!=w||surface.color.height!=h||pixels.size()!=size_t(w)*h||depth.size()!=pixels.size()||stencil.size()!=pixels.size())

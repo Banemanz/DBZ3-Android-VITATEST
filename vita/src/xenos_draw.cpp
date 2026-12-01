@@ -232,7 +232,7 @@ void XenosDrawBridge::trim_optional_caches() noexcept{
 bool XenosDrawBridge::unchanged_resolve(const TextureFetch& desc,const uint8_t* bytes,uint32_t extent,const Texture& image) const{
     for(const auto& entry:textures_)if(entry.resolved&&same_texture(entry.desc,desc)&&
         entry.bytes.size()==extent&&entry.texture->width==image.width&&entry.texture->height==image.height&&
-        (entry.texture.get()==&image||entry.texture->rgba==image.rgba)&&
+        (entry.texture.get()==&image||entry.texture->pixels()==image.pixels())&&
         !std::memcmp(entry.bytes.data(),bytes,extent))return true;
     return false;
 }

@@ -46,8 +46,12 @@ std::array<uint32_t,64> GpuRing::swap_commands(std::array<uint32_t,6> f,uint32_t
         throw std::invalid_argument("unsupported swap frontbuffer descriptor");
     uint32_t p=physical_.physical_address(guest_base);
     if(p==UINT32_MAX||!p||(p&4095))throw std::invalid_argument("invalid swap physical address");
-    // Validate actual resident backing before emitting any guest commands.
-    (void)physical_read(p,4);
+    // The swap builder checks residency, not pixel contents. A deferred
+    // frontbuffer is already represented by its verified A/C/E mappings.
+    // Reading a single word here would eagerly project the entire image.
+    // PhysicalArena checks allocation identity; the sink validates the
+    // complete fetch/extent when the ordered swap packet executes.
+    if(!memory_.mapped_readable(0xa0000000u+p,4))throw Fault(FaultCode::unmapped,0xa0000000u+p,4);
     f[1]=(f[1]&4095)|p;
     std::array<uint32_t,64> out;out.fill(0x80000000);
     out[0]=(5u<<16)|0x4800;

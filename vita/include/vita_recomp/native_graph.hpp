@@ -38,4 +38,10 @@ ShaderVec native_graph_uniform_sample(const ProgrammableDraw&,const FragmentPlan
 // target pixel centers, not the native compiler's transformed graph.
 struct NativeGraphOracle {uint32_t x,y,rgba;};
 std::vector<NativeGraphOracle> native_graph_oracle(const Frame&,const Draw&,uint32_t w,uint32_t h);
+// A flat real oracle is not sufficient to certify a native program.
+// Rebind deterministic diverse images of identical dimensions, recompile
+// and accept only the identical emitted binary/constant/geometry profile.
+struct NativeGraphChallenge {NativeGraphPacket packet;std::vector<NativeGraphOracle> oracle;};
+std::optional<NativeGraphChallenge> native_graph_challenge(const Frame&,const Draw&,
+    const NativeGraphPacket&,unsigned variant=0);
 }

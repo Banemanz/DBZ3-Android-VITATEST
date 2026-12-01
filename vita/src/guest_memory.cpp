@@ -411,6 +411,15 @@ const uint8_t* GuestMemory::raw_read(uint32_t a, size_t n, size_t align) const {
 uint8_t* GuestMemory::raw_write(uint32_t a, size_t n, size_t align) {
     return const_cast<uint8_t*>(contiguous(a,n,align,Access::write));
 }
+bool GuestMemory::mapped_readable(uint32_t a,size_t n)const noexcept{
+    if(!n||!valid_range(a,n)||(uint64_t(a)+n>mmio_begin&&a<mmio_end))return false;
+    for(size_t off=0;off<n;){
+        const auto at=a+uint32_t(off);const auto* p=page(at);
+        if(!p||!p->block)return false;
+        off+=std::min(n-off,page_size-(at&(page_size-1)));
+    }
+    return true;
+}
 void GuestMemory::check_read(uint32_t a,size_t n,size_t align)const{
     if(!n||!valid_range(a,n))throw Fault(FaultCode::range,a,n);
     if(!align||align>page_size||(align&(align-1))||(a&(align-1)))throw Fault(FaultCode::unaligned,a,n);

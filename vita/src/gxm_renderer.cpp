@@ -5,6 +5,7 @@
 #include "vita_recomp/native_lower.hpp"
 #include "vita_recomp/native_graph.hpp"
 #include "vita_recomp/native_replay.hpp"
+#include "vita_recomp/native_residency.hpp"
 #include "vita_recomp/native_shaders_generated.hpp"
 #include <algorithm>
 #include <cmath>
@@ -112,11 +113,11 @@ struct NativeTarget {
     TargetSpec spec;
     uint32_t pitch=0;
     SceGxmRenderTarget* rt=nullptr;
-    std::array<std::shared_ptr<Block>,3> storage;
-    std::array<SceGxmColorSurface,3> color{};
-    std::array<SceGxmTexture,3> image{};
-    std::array<bool,3> gpu_written{},readback_primed{},readback_transfer{};
-    std::array<SceGxmSyncObject*,3> color_sync{};
+    std::array<std::shared_ptr<Block>,native_color_slots> storage;
+    std::array<SceGxmColorSurface,native_color_slots> color{};
+    std::array<SceGxmTexture,native_color_slots> image{};
+    std::array<bool,native_color_slots> gpu_written{},readback_primed{},readback_transfer{};
+    std::array<SceGxmSyncObject*,native_color_slots> color_sync{};
     std::unique_ptr<Block> d,s;
     SceGxmDepthStencilSurface depth{};
     unsigned current=0;
@@ -187,7 +188,7 @@ class Renderer {
         SceGxmVertexProgram* vertex=nullptr;
         SceGxmFragmentProgram* fragment=nullptr;
         const SceGxmProgramParameter* constants=nullptr;
-        bool verified=false,rejected=false;unsigned uses=0,failures=0,retry_at=0;
+        bool verified=false,rejected=false;unsigned uses=0,failures=0,retry_at=0,challenge_attempts=0;
     };
     std::vector<std::unique_ptr<GraphPipeline>> graph_cache;
     void release_graph(GraphPipeline& p){
@@ -261,6 +262,7 @@ class Renderer {
     };
     std::optional<PassReplay> graph_replay,fixed_replay;
     size_t graph_replays=0,fixed_replays=0,pass_captures=0;
+    size_t graph_validation_draws=0,graph_flat_validations=0,graph_challenges=0,graph_challenge_passes=0;
     static constexpr size_t pass_limit=2*1024*1024;
     bool replay_color(NativeTarget& t,const std::optional<PassReplay>& pass){
         if(!pass)return false;
@@ -276,8 +278,22 @@ class Renderer {
     }
     void clear_passes()noexcept{graph_replay.reset();fixed_replay.reset();}
     size_t alias_bytes=0,alias_samples=0;
+    size_t exported_generations=0,exported_bytes=0;
+    struct GenerationCopyStats {size_t copies=0,bytes=0;};
+    std::shared_ptr<GenerationCopyStats> generation_copy_stats=std::make_shared<GenerationCopyStats>();
+    size_t native_scanout=0,native_export_pending=0;
+    unsigned native_scanout_count[2]{},native_scanout_black[2]{};
+    struct GenerationFence {bool complete=false;};
+    std::shared_ptr<GenerationFence> pending_generation;
+    void retire_generation()noexcept{
+        if(pending_generation){pending_generation->complete=true;pending_generation.reset();}
+    }
     static constexpr size_t alias_budget=8*1024*1024;
     void forget_alias(size_t i){
+        // Optional native association may be evicted only after the
+        // immutable resource has a durable CPU representation. Expired
+        // owners are free; never read back a superseded generation.
+        if(auto image=aliases[i].source.lock();image&&!image->cpu_resident())(void)image->pixels();
         alias_bytes-=aliases[i].storage->bytes;
         aliases.erase(aliases.begin()+i);
     }
@@ -286,8 +302,8 @@ class Renderer {
             if(aliases[i].source.expired())forget_alias(i);else ++i;
         }
     }
-    const SceGxmTexture* find_alias(const std::shared_ptr<const Texture>& image){
-        for(auto& a:aliases)if(a.source.lock()==image)return &a.texture;
+    NativeAlias* find_alias(const std::shared_ptr<const Texture>& image){
+        for(auto& a:aliases)if(a.source.lock()==image)return &a;
         return nullptr;
     }
     std::vector<CachedTexture> cache;
@@ -295,19 +311,21 @@ class Renderer {
     bool pool_map_attempted=false,pool_probe_active=false,pool_direct_enabled=false;
     size_t pool_direct_bindings=0,pool_saved_bytes=0;
     std::vector<std::shared_ptr<const Texture>> scene_texture_leases;
+    std::vector<std::shared_ptr<Block>> scene_native_leases;
+    void clear_scene_leases()noexcept{scene_texture_leases.clear();scene_native_leases.clear();}
     bool pooled_texture(const std::shared_ptr<const Texture>& image,SceGxmTexture& out){
-        if((!pool_probe_active&&!pool_direct_enabled)||image->depth24||image->width!=texture_pitch(image->width))return false;
+        if((!pool_probe_active&&!pool_direct_enabled)||image->depth24||image->width!=texture_pitch(image->width)||!image->cpu_resident())return false;
         void* base=nullptr;size_t capacity=0;
-        if(!render_storage_range(image->rgba.data(),image->rgba.size()*4,base,capacity))return false;
+        if(!render_storage_range(image->pixels().data(),image->pixel_count()*4,base,capacity))return false;
         if(!pool_map_attempted){
             pool_map_attempted=true;
             if(sceGxmMapMemory(base,capacity,SCE_GXM_MEMORY_ATTRIB_READ)>=0)mapped_pool=base;
             if(probe_log){std::fprintf(probe_log,"GPU RENDER POOL MAP bytes=%u direct=%u\n",unsigned(capacity),unsigned(mapped_pool!=nullptr));std::fflush(probe_log);}
         }
         if(mapped_pool!=base)return false;
-        if(sceGxmTextureInitLinear(&out,image->rgba.data(),SCE_GXM_TEXTURE_FORMAT_A8B8G8R8,image->width,image->height,0)<0)return false;
+        if(sceGxmTextureInitLinear(&out,image->pixels().data(),SCE_GXM_TEXTURE_FORMAT_A8B8G8R8,image->width,image->height,0)<0)return false;
         // Keep underlying pixels alive across asynchronous submission.
-        scene_texture_leases.push_back(image);++pool_direct_bindings;pool_saved_bytes+=image->rgba.size()*4;return true;
+        scene_texture_leases.push_back(image);++pool_direct_bindings;pool_saved_bytes+=image->pixel_count()*4;return true;
     }
     size_t cache_bytes=0,cache_charge=0,cache_uploads=0,cache_reuses=0;
     uint64_t frame_number=0;
@@ -324,7 +342,7 @@ class Renderer {
         auto dst=static_cast<uint32_t*>(b.data);
         for(uint32_t y=0;y<image.height;++y){
             auto row=dst+size_t(y)*pitch;
-            std::memcpy(row,image.rgba.data()+size_t(y)*image.width,image.width*4);
+            std::memcpy(row,image.pixels().data()+size_t(y)*image.width,image.width*4);
             std::fill(row+image.width,row+pitch,0);
         }
         check(sceGxmTextureInitLinear(&t,b.data,SCE_GXM_TEXTURE_FORMAT_A8B8G8R8,image.width,image.height,0),"texture init");
@@ -332,7 +350,7 @@ class Renderer {
     void prepare_textures(const Frame& frame,std::vector<SceGxmTexture>& descriptors,
                           const std::shared_ptr<const Texture>& restore={}){
         const size_t count=frame.textures.size()+bool(restore);
-        ++frame_number;prune_aliases();scene_texture_leases.clear();
+        ++frame_number;prune_aliases();clear_scene_leases();
         descriptors.resize(count+1);
         if(!frame.texture.rgba.empty())upload_texture(*texels,descriptors[0],frame.texture);
         // Mark every image used in this scene before evicting any old cache
@@ -343,7 +361,10 @@ class Renderer {
         }
         for(size_t i=0;i<count;++i){
             const auto& image=i<frame.textures.size()?frame.textures[i]:restore;
-            if(auto native=find_alias(image)){descriptors[i+1]=*native;++alias_samples;continue;}
+            if(auto native=find_alias(image)){
+                descriptors[i+1]=native->texture;scene_texture_leases.push_back(image);
+                scene_native_leases.push_back(native->storage);++alias_samples;continue;
+            }
             if(pooled_texture(image,descriptors[i+1]))continue;
             auto found=std::find_if(cache.begin(),cache.end(),[&](const auto& t){return t.source.lock()==image;});
             if(found!=cache.end()){descriptors[i+1]=found->texture;continue;}
@@ -515,7 +536,7 @@ class Renderer {
 public:
     NativeCapabilities capabilities()const noexcept{return caps;}
     ~Renderer(){
-        if(ctx){if(in_scene)sceGxmEndScene(ctx,nullptr,nullptr);sceGxmFinish(ctx);}
+        if(ctx){if(in_scene)sceGxmEndScene(ctx,nullptr,nullptr);finish_display();}
         if(patcher){
             for(auto& p:graph_cache)release_graph(*p);
             for(auto& p:dual)release_pipeline(p);
@@ -529,13 +550,13 @@ public:
         if(ctx)sceGxmDestroyContext(ctx);
         cache.clear();blocks.clear();
         for(auto& b:direct_buffers)b.reset();
-        readback_buffer.reset();scene_texture_leases.clear();
+        readback_buffer.reset();clear_scene_leases();
         if(mapped_pool)sceGxmUnmapMemory(mapped_pool);
         if(initialized)sceGxmTerminate();
     }
     bool idle()const noexcept{return !pending_scene;}
-    void finish_pending(){if(pending_scene){sceGxmFinish(ctx);pending_scene=false;scene_texture_leases.clear();}}
-    void finish_display(){if(ctx){sceGxmFinish(ctx);pending_scene=false;scene_texture_leases.clear();}}
+    void finish_pending(){if(pending_scene){sceGxmFinish(ctx);pending_scene=false;retire_generation();clear_scene_leases();}}
+    void finish_display(){if(ctx){sceGxmFinish(ctx);pending_scene=false;retire_generation();clear_scene_leases();}}
     void init(FILE* log=nullptr){
         probe_log=log;
         SceGxmInitializeParams ip{};ip.displayQueueMaxPendingCount=1;ip.displayQueueCallback=display_callback;
@@ -1101,7 +1122,30 @@ public:
                 unsigned next=direct_front^1;
                 if(!direct_buffers[next])direct_buffers[next]=std::make_unique<Block>(
                     display_pitch*height*4,SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::cpu,SCE_GXM_MEMORY_ATTRIB_RW,true);
-                {PerfTimer timer{scanout_blit_us};scanout_point(*image,static_cast<uint32_t*>(direct_buffers[next]->data),width,height,display_pitch);}
+                {PerfTimer timer{scanout_blit_us};
+                    // Certified retired native color can feed the
+                    // existing nearest-neighbor CPU scanout directly.
+                    // No intermediate GPU upload or RenderPixels copy.
+                    auto alias=std::find_if(aliases.begin(),aliases.end(),[&](const auto& a){return a.source.lock()==image;});
+                    if(!image->cpu_resident()&&alias!=aliases.end()){
+                        scanout_point_words(static_cast<const uint32_t*>(alias->storage->data),
+                            image->width,image->height,texture_pitch(image->width),
+                            static_cast<uint32_t*>(direct_buffers[next]->data),width,height,display_pitch);
+                        ++native_scanout;
+                    }else scanout_point(*image,static_cast<uint32_t*>(direct_buffers[next]->data),width,height,display_pitch);
+                }
+                if(probe_log){
+                    auto* pixels=static_cast<const uint32_t*>(direct_buffers[next]->data);
+                    auto center=pixels[(height/2)*display_pitch+width/2];bool black=true;
+                    for(unsigned y=0;y<8;++y)for(unsigned x=0;x<8;++x)
+                        black&=!(pixels[size_t((2*y+1)*height/16)*display_pitch+(2*x+1)*width/16]&0xffffffu);
+                    unsigned parity=scanout_count&1u;++native_scanout_count[parity];native_scanout_black[parity]+=black;
+                    if(scanout_count<8||scanout_count%30==29){
+                        std::fprintf(probe_log,"GPU SCANOUT DISPLAY frame=%u center=%08x even_black=%u/%u odd_black=%u/%u\n",scanout_count+1,center,
+                            native_scanout_black[0],native_scanout_count[0],native_scanout_black[1],native_scanout_count[1]);
+                        native_scanout_count[0]=native_scanout_count[1]=native_scanout_black[0]=native_scanout_black[1]=0;
+                    }
+                }
                 {PerfTimer timer{scanout_wait_us};present_display(direct_buffers[next]->data);}
                 direct_front=next;direct_active=true;last_presented=image;++scanout_direct;++scanout_count;++scanout_timed;
             }catch(const std::exception& e){
@@ -1163,6 +1207,20 @@ public:
             idle_targets.push_back(std::move(retired));
         }
     }
+    unsigned target_color_slot(const NativeTarget& t,bool restore)const{
+        std::array<ColorSlot,native_color_slots> slots{};
+        for(unsigned i=0;i<slots.size();++i)
+            slots[i]=!t.storage[i]?ColorSlot::vacant:t.storage[i].use_count()==1?ColorSlot::reusable:ColorSlot::pinned;
+        auto next=choose_resident_color_slot(slots,t.current,restore,false);
+        if(slots[next]==ColorSlot::pinned){
+            SceKernelFreeMemorySizeInfo info{};info.size=sizeof(info);
+            const uint64_t bytes=(uint64_t(t.pitch)*t.spec.height*4+262143)&~uint64_t(262143);
+            if(sceKernelGetFreeMemorySize(&info)>=0&&info.size_cdram>0&&
+               uint64_t(info.size_cdram)>=bytes+16*1024*1024)
+                next=choose_resident_color_slot(slots,t.current,restore,true);
+        }
+        return next;
+    }
     void submit(const TargetSpec& spec,const Frame& f,bool preserve,
                 std::optional<std::pair<float,uint8_t>> reset_depth={},bool defer=false,std::optional<uint32_t> uniform_seed={},std::shared_ptr<const Texture> cpu_seed={}){
         finish_pending();prune_aliases();
@@ -1187,11 +1245,8 @@ public:
         const bool restore=seed&&(preserve||cpu_seed)&&!uniform_seed;
         if(cpu_seed&&(cpu_seed->width!=spec.width||cpu_seed->height!=spec.height||cpu_seed->depth24))
             throw std::invalid_argument("native restore dimensions");
-        std::array<ColorSlot,3> slots{};
-        for(unsigned i=0;i<slots.size();++i)
-            slots[i]=!t.storage[i]?ColorSlot::vacant:t.storage[i].use_count()==1?ColorSlot::reusable:ColorSlot::pinned;
-        unsigned next=choose_color_slot(slots,t.current,restore&&!cpu_seed);
-        if(slots[next]!=ColorSlot::reusable)t.allocate_color(next);
+        unsigned next=target_color_slot(t,restore&&!cpu_seed);
+        if(!t.storage[next]||t.storage[next].use_count()!=1)t.allocate_color(next);
         prime_color_slot(t,next);
         if(reset_depth||!preserve){const auto seed=reset_depth.value_or(std::make_pair(1.f,uint8_t(0)));
             sceGxmDepthStencilSurfaceSetBackgroundDepth(&t.depth,seed.first);
@@ -1226,7 +1281,7 @@ public:
             if(replay_color(t,graph_replay)){++graph_replays;return true;}
         }
         if(match)graph_replay.reset();
-        const bool validate=!p.verified||p.uses%120==0;
+        const bool validate=probe_oracle||!p.verified||p.uses%120==0;
         const bool linear=std::any_of(packet.reads.begin(),packet.reads.end(),[](const NativeGraphRead& r){return r.filter==Filter::linear;});
         const unsigned rgb_tolerance=linear?5:2,alpha_tolerance=2;
         auto oracle=validate?(probe_oracle?*probe_oracle:native_graph_oracle(source,draw,spec.width,spec.height)):std::vector<NativeGraphOracle>{};
@@ -1241,12 +1296,10 @@ public:
             else slots[i]=unsigned(f-resources.textures.begin()+1);
         }
         auto& t=ensure(spec,false);
-        std::array<ColorSlot,3> color_slots{};
-        for(unsigned i=0;i<3;++i)color_slots[i]=!t.storage[i]?ColorSlot::vacant:t.storage[i].use_count()==1?ColorSlot::reusable:ColorSlot::pinned;
-        // An unverified program renders into a different color generation;
-        // a numerical failure cannot destroy the previous authoritative one.
-        unsigned next=choose_color_slot(color_slots,t.current,t.valid&&validate);
-        if(color_slots[next]!=ColorSlot::reusable)t.allocate_color(next);
+        // Unverified shader validation must never overwrite the
+        // authoritative current generation.
+        unsigned next=target_color_slot(t,t.valid&&validate);
+        if(!t.storage[next]||t.storage[next].use_count()!=1)t.allocate_color(next);
         prime_color_slot(t,next);
         std::vector<SceGxmTexture> descriptors;prepare_textures(resources,descriptors);
         sceGxmDepthStencilSurfaceSetForceLoadMode(&t.depth,depth_valid?SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED:SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
@@ -1293,7 +1346,9 @@ public:
         }
         check(sceGxmDraw(ctx,SCE_GXM_PRIMITIVE_TRIANGLES,SCE_GXM_INDEX_FORMAT_U16,static_cast<const uint16_t*>(graph_indices->data),6),"graph draw");
         check(sceGxmEndScene(ctx,nullptr,nullptr),"graph end scene");in_scene=false;pending_scene=true;t.gpu_written[next]=true;
+        bool flat_match=false;
         if(validate){
+            ++graph_validation_draws;
             finish_pending();
             const uint32_t* pixels=nullptr;
             auto has_sentinel=[&](const uint32_t* data){return std::any_of(oracle.begin(),oracle.end(),[&](const auto& x){
@@ -1339,11 +1394,33 @@ public:
                 return false;
             }
             p.failures=0;p.retry_at=0;
-            // A black/flat oracle alone does not certify the shader. On a
-            // later diverse draw repeat the parity check before caching.
-            p.verified=diverse;
+            // A flat match can maintain an already certified shader but
+            // cannot certify a new pipeline. A diverse challenger below
+            // tests the same exact native program and reference interpreter.
+            flat_match=!diverse;if(flat_match)++graph_flat_validations;
+            p.verified=p.verified||diverse;
         }
         t.current=next;t.valid=true;t.gpu_written[next]=true;
+        if(flat_match&&!p.verified&&!probe_oracle&&spec.width>=64&&spec.height>=64&&p.challenge_attempts<2){
+            const unsigned attempt=p.challenge_attempts++;
+            try{
+                if(auto challenge=native_graph_challenge(source,draw,packet,attempt)){
+                    ++graph_challenges;
+                    // Validation always excludes the production color slot.
+                    // The challenge has no depth/stencil writes. Restore
+                    // the real output even when the challenge fails.
+                    const bool passed=submit_graph(spec,challenge->packet,depth_valid,source,draw,&challenge->oracle);
+                    t.current=next;t.valid=true;
+                    if(passed&&p.verified)++graph_challenge_passes;
+                    else{p.verified=false;p.failures=0;p.retry_at=0;} // keep the real flat validation policy
+                    if(probe_log)std::fprintf(probe_log,"GPU GRAPH CHALLENGE attempt=%u passed=%u certified=%u\n",attempt,unsigned(passed),unsigned(p.verified));
+                }
+            }catch(const std::exception& e){
+                if(in_scene)throw;
+                finish_pending();t.current=next;t.valid=true;p.verified=false;p.failures=0;p.retry_at=0;
+                if(probe_log)std::fprintf(probe_log,"GPU GRAPH CHALLENGE unavailable: %s\n",e.what());
+            }
+        }
         if(key)store_pass(graph_replay,std::move(*key),t);
         return true;
     }
@@ -1445,11 +1522,8 @@ public:
         finish_pending();prune_aliases();
         auto& t=ensure(spec,true);
         if(!t.valid||!std::isfinite(depth_value)||depth_value<0||depth_value>1)throw std::invalid_argument("invalid depth clear");
-        std::array<ColorSlot,3> slots{};
-        for(unsigned i=0;i<slots.size();++i)
-            slots[i]=!t.storage[i]?ColorSlot::vacant:t.storage[i].use_count()==1?ColorSlot::reusable:ColorSlot::pinned;
-        auto next=choose_color_slot(slots,t.current,true);
-        if(slots[next]!=ColorSlot::reusable)t.allocate_color(next);
+        auto next=target_color_slot(t,true);
+        if(!t.storage[next]||t.storage[next].use_count()!=1)t.allocate_color(next);
         prime_color_slot(t,next);
         sceGxmDepthStencilSurfaceSetBackgroundDepth(&t.depth,depth_value);
         sceGxmDepthStencilSurfaceSetBackgroundStencil(&t.depth,stencil);
@@ -1482,8 +1556,8 @@ public:
             std::copy_n(src+size_t(y)*t->pitch,spec.width,result.rgba.data()+size_t(y)*spec.width);
         return result;
     }
-    std::shared_ptr<const Texture> capture(const TargetSpec& spec){
-        finish_pending();
+    std::shared_ptr<const Texture> capture(const TargetSpec& spec,bool defer_cpu=false){
+        if(!defer_cpu)finish_pending();
         auto* target=find(spec);
         if(!target||!target->valid)throw std::invalid_argument("unknown native capture");
         auto& t=*target;auto& storage=t.storage[t.current];
@@ -1494,16 +1568,39 @@ public:
         PassReplay* retained=nullptr;
         for(auto* pass:{&graph_replay,&fixed_replay})if(*pass&&(*pass)->storage==storage){
             retained=&**pass;
-            if(retained->captured){++pass_captures;return retained->captured;}
+            if(retained->captured){++pass_captures;if(!defer_cpu)(void)retained->captured->pixels();return retained->captured;}
         }
         for(auto& alias:aliases)if(alias.storage==storage)if(auto hit=alias.source.lock()){
             if(retained)retained->captured=hit;
+            if(!defer_cpu)(void)hit->pixels();
             return hit;
         }
-        auto result=std::make_shared<const Texture>(snapshot(spec));
+        const bool lazy=defer_cpu&&readback_certified&&t.readback_primed[t.current]&&
+            !explicit_readback&&!t.readback_transfer[t.current]&&storage->bytes<=alias_budget;
+        // Make room before exporting a new generation, so bounded eviction
+        // cannot leave an untracked native backing on allocation failure.
+        if(storage->bytes<=alias_budget)
+            while(aliases.size()>=max_frame_textures||alias_bytes+storage->bytes>alias_budget)forget_alias(0);
+        std::shared_ptr<const Texture> result;
+        if(lazy){
+            auto image=std::make_shared<Texture>();image->width=spec.width;image->height=spec.height;
+            if(pending_scene&&!pending_generation)pending_generation=std::make_shared<GenerationFence>();
+            auto fence=pending_generation;
+            auto pixels=size_t(spec.width)*spec.height;
+            image->deferred=std::make_shared<DeferredTexturePixels>(pixels,
+                [this,storage,fence,stats=generation_copy_stats,w=spec.width,h=spec.height,pitch=t.pitch,pixels]{
+                    if(fence&&!fence->complete)finish_pending();
+                    RenderPixels result(pixels);
+                    auto src=static_cast<const uint32_t*>(storage->data);
+                    for(uint32_t y=0;y<h;++y)std::copy_n(src+size_t(y)*pitch,w,result.data()+size_t(y)*w);
+                    ++stats->copies;stats->bytes+=pixels*4;
+                    return result;
+                });
+            result=std::move(image);++exported_generations;exported_bytes+=pixels*4;
+            native_export_pending+=bool(fence);
+        }else result=std::make_shared<const Texture>(snapshot(spec));
         if(retained)retained->captured=result;
         if(storage->bytes<=alias_budget){
-            while(aliases.size()>=max_frame_textures||alias_bytes+storage->bytes>alias_budget)forget_alias(0);
             aliases.push_back({result,storage,t.image[t.current]});
             alias_bytes+=storage->bytes;
         }
@@ -1516,6 +1613,10 @@ public:
             (t.storage->in_cdram?cdram:user)+=t.storage->bytes;
             if(t.source.expired())expired+=t.storage->bytes;
         }
+        std::fprintf(log,"GPU GRAPH CERTIFICATION validations=%u flat=%u challenges=%u challenge_passes=%u\n",
+            unsigned(graph_validation_draws),unsigned(graph_flat_validations),unsigned(graph_challenges),unsigned(graph_challenge_passes));
+        std::fprintf(log,"GPU NATIVE GENERATIONS exported=%u pending_exports=%u bytes=%llu cpu_copies=%u cpu_bytes=%llu direct_scanout=%u aliases=%u\n",
+            unsigned(exported_generations),unsigned(native_export_pending),(unsigned long long)exported_bytes,unsigned(generation_copy_stats->copies),(unsigned long long)generation_copy_stats->bytes,unsigned(native_scanout),unsigned(aliases.size()));
         std::fprintf(log,"GPU PASS REPLAY graph=%u fixed=%u captures=%u pinned=%u\n",
             unsigned(graph_replays),unsigned(fixed_replays),unsigned(pass_captures),
             unsigned((graph_replay?graph_replay->storage->bytes:0)+(fixed_replay?fixed_replay->storage->bytes:0)));
@@ -1676,6 +1777,18 @@ std::shared_ptr<const Texture> GxmBackend::resolve_samples(const TargetSpec& spe
     }
     if(depth)throw std::logic_error("depth resolve unavailable");
     return b.renderer.capture(spec);
+}
+std::shared_ptr<const Texture> GxmBackend::project_samples(const TargetSpec& spec,uint8_t sample){
+    auto& b=ensure();
+    if(programmable_){
+        if(!b.active(spec))return b.shadow.resolve_samples(spec,sample,false);
+        const bool sample_zero=!spec.samples_log2||(sample<4&&!(sample&((1u<<spec.samples_log2)-1)));
+        if(!sample_zero&&!b.shadow.all_color_samples_written(spec)){
+            b.sync_color(spec);return b.shadow.resolve_samples(spec,sample,false);
+        }
+        return b.renderer.capture(spec,true);
+    }
+    return resolve_samples(spec,sample,false);
 }
 void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve){
     auto& b=ensure();

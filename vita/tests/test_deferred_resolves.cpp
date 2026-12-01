@@ -2,6 +2,7 @@
 // No game data, proprietary shader programs, or Vita SDK required.
 #include "vita_recomp/bridge.hpp"
 #include "vita_recomp/edram.hpp"
+#include "vita_recomp/native_residency.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -81,6 +82,61 @@ void aliases(){
     check(arena.release(guest)&&ring.deferred_stats().pending==0,"physical release materializes before map destruction");
     check(!ring.can_defer_physical_write(p,span),"unmapped physical interval rejected");
 }
+void native_generation(){
+    using S=ColorSlot;
+    std::array<S,native_color_slots> slots{S::pinned,S::pinned,S::pinned,S::vacant,S::vacant};
+    check(choose_resident_color_slot(slots,0,true,true)==3,"healthy CDRAM allows stable spill generation");
+    check(choose_resident_color_slot(slots,0,true,false)==1,"pressure uses bounded primary copy-on-write");
+    slots[3]=S::pinned;
+    check(choose_resident_color_slot(slots,3,true,true)==4,"four live generations can use fifth slot");
+    slots[4]=S::reusable;
+    check(choose_resident_color_slot(slots,3,true,false)==4,"retired spill slot reused even under pressure");
+    check(choose_resident_color_slot(slots,4,false,false)==4,"reusable current generation preferred");
+
+    constexpr unsigned w=64,h=64;
+    auto original=pattern(w,h,99);
+    auto lease=std::make_shared<unsigned>(0);std::weak_ptr<unsigned> weak=lease;
+    auto counter=std::make_shared<unsigned>(0);
+    auto texture=std::make_shared<Texture>();texture->width=w;texture->height=h;
+    texture->deferred=std::make_shared<DeferredTexturePixels>(w*h,[original,lease,counter]{
+        ++*counter;return RenderPixels(original->rgba);
+    });
+    lease.reset();
+    check(texture_storage(*texture)==w*h*4&&!texture->cpu_resident()&&!weak.expired(),"native resource logical extent without observation");
+    check(texture->rgba.empty()&&*counter==0,"no initial CPU copy");
+    auto clone=*texture;
+    Frame f=texture_frame(texture);
+    validate(f);
+    check(*counter==0,"draw validation does not observe native source");
+    GuestMemory mem(2*1024*1024);PhysicalArena arena(mem);GpuRing ring(mem,arena);
+    auto front=arena.allocate(w*h*4,0x20000004,0,0x1fffffff,4096);
+    auto commands=arena.allocate(4096,4,0,0x1fffffff,4096);
+    check(front&&commands,"frontbuffer and ring allocation");
+    ring.initialize(arena.physical_address(commands),9);
+    auto fb=fetch(arena.physical_address(front),w,h,2,false);
+    check(ring.defer_physical_write(fb.physical,w*h*4,resolve_projection_key(fb),texture,writer),"publish native generation");
+    std::array<uint32_t,6> fetch_words{2u|(2u<<22)|(1u<<31),front|6u|(2u<<6),63u|(63u<<13),0x688u<<1,0,1u<<9};
+    auto swap=ring.swap_commands(fetch_words,front,6,0,w,h);
+    check(swap[9]==fb.physical&&ring.deferred_stats().materialized==0&&*counter==0,"swap descriptor validates without readback");
+    XenosDrawBridge bridge;
+    check(bridge.scanout(ring,fb)==texture&&*counter==0,"GPU fetch retains untouched native generation");
+    check(mem.mapped_readable(front,w*h*4)&&!mem.mapped_readable(0x10000,4),"metadata-only validation preserves trapped pages");
+    auto read=read_texture(ring,fb);
+    check(read.rgba==original->rgba&&*counter==1&&texture->cpu_resident()&&weak.expired(),"CPU read observes exact bytes once and releases native source");
+    check(clone.pixels()==original->rgba&&*counter==1,"descriptor copies share one transaction");
+    auto expected=reference_draw(texture_frame(original),w,h);
+    check(reference_draw(f,w,h)==expected,"CPU fallback samples lazy source correctly");
+    RenderPixels out(w*h),padded((w+8)*h);
+    for(unsigned y=0;y<h;++y)std::copy_n(original->rgba.data()+y*w,w,padded.data()+y*(w+8));
+    scanout_point_words(padded.data(),w,h,w+8,out.data(),w,h,w);
+    check(out==original->rgba,"strided native scanout exact");
+    auto retry=std::make_shared<DeferredTexturePixels>(1,[count=0u]() mutable -> RenderPixels {
+        if(!count++)throw std::bad_alloc();
+        return RenderPixels{0xff123456};
+    });
+    bool threw=false;try{(void)retry->pixels();}catch(const std::bad_alloc&){threw=true;}
+    check(threw&&!retry->ready()&&retry->pixels()[0]==0xff123456,"materialization failure leaves retryable source");
+}
 void bounds(){
     GuestMemory m(2*1024*1024);PhysicalArena arena(m);GpuRing r(m,arena);
     auto a=pattern(64,64,3);
@@ -144,4 +200,4 @@ void bench(const char* screenshot){
     }
 }
 }
-int main(int argc,char** argv){aliases();bounds();depth_journal();bench(argc>1?argv[1]:nullptr);std::cout<<checks<<" deferred physical/EDRAM checks passed\n";}
+int main(int argc,char** argv){aliases();native_generation();bounds();depth_journal();bench(argc>1?argv[1]:nullptr);std::cout<<checks<<" deferred physical/EDRAM checks passed\n";}

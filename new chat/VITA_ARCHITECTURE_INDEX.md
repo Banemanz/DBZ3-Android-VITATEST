@@ -1,6 +1,8 @@
-# Vita native architecture: source-of-truth index (M52)
+# Vita native architecture: source-of-truth index (M53)
 
 Read this before rediscovering the stack.
+
+**M53:** [M53_NATIVE_GENERATION_OWNERSHIP.md](M53_NATIVE_GENERATION_OWNERSHIP.md) — accidental swap materialization, native generation ownership, diverse parity certification, bounded color slots and remaining synchronization gates.
 
 **M52:** [M52_DEFERRED_PHYSICAL_RESOLVE_PROJECTOR.md](M52_DEFERRED_PHYSICAL_RESOLVE_PROJECTOR.md) — latest M51 trace, alias-safe deferred physical resolve projection, compact depth journal, next native-generation fence gate.
 

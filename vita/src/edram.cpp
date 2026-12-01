@@ -165,7 +165,7 @@ float unpack_depth(uint32_t packed){return float(packed>>8)/16777215.f;}
 void pack_resolve_rgba8(uint8_t* out,size_t span,const Texture& image,uint32_t pitch,Scissor r,unsigned endian,bool rb_swap){
     if(!out||endian>3||!pitch||pitch%32||r.left>r.right||r.top>r.bottom||
        r.right>image.width||r.bottom>image.height||r.right>pitch||
-       (r.left&3)||(r.right&3)||image.rgba.size()!=size_t(image.width)*image.height)
+       (r.left&3)||(r.right&3)||image.pixel_count()!=size_t(image.width)*image.height)
         throw std::invalid_argument("resolve pack bounds");
     // The 4-byte macro address is exactly 4096 times the macro tile
     // index. All pipe/bank/micro addresses are invariant within a tile.
@@ -184,8 +184,8 @@ void pack_resolve_rgba8(uint8_t* out,size_t span,const Texture& image,uint32_t p
     // Macro tiles are a permutation of all 1024 words. For a proved
     // uniform image use a contiguous 4 KiB tile instead of 256 swizzles.
     // Edge tiles still touch only the requested rectangle.
-    const auto first=image.rgba.front();
-    const bool uniform=std::all_of(image.rgba.begin(),image.rgba.end(),[&](uint32_t v){return v==first;});
+    const auto first=image.pixels().front();
+    const bool uniform=std::all_of(image.pixels().begin(),image.pixels().end(),[&](uint32_t v){return v==first;});
     std::array<uint32_t,1024> solid_tile;
     if(uniform){
         uint32_t word=first;
@@ -204,7 +204,7 @@ void pack_resolve_rgba8(uint8_t* out,size_t span,const Texture& image,uint32_t p
             std::memcpy(tile,solid_tile.data(),4096);continue;
         }
         for(unsigned y=y0;y<y1;++y){
-            const uint32_t* src=image.rgba.data()+size_t(y)*image.width+x0;
+            const uint32_t* src=image.pixels().data()+size_t(y)*image.width+x0;
             const auto* lane=offsets.data()+(y%32)*8+(x0%32)/4;
             for(unsigned x=x0;x<x1;x+=4,src+=4,++lane){
                 uint8_t* dst=tile+*lane;
@@ -470,6 +470,7 @@ void ReferenceTargetRenderer::prepare_native(const TargetSpec& t,bool preserve){
     }
 }
 void ReferenceTargetRenderer::adopt_native_color(const TargetSpec& t,Texture image){
+    if(image.deferred)image=image.cpu_copy();
     if(image.width!=t.width||image.height!=t.height||
        image.rgba.size()!=size_t(t.width)*t.height||image.depth24)
         throw std::invalid_argument("invalid native color handoff");
@@ -856,11 +857,12 @@ bool EdramBridge::present(const GpuRing& r,uint32_t physical,uint32_t w,uint32_t
     // packet. Native presentation errors propagate, never advance the cursor.
     // Sparse scanout samples distinguish a uniform guest frontbuffer
     // from a bad native upload without a costly full-frame GPU readback.
-    uint32_t center=image->rgba[size_t(h/2)*w+w/2],different=0;
-    if(log_){
+    const bool observed=image->cpu_resident();
+    uint32_t center=observed?image->pixels()[size_t(h/2)*w+w/2]:0,different=0;
+    if(log_&&observed){
         bool black=(center&0xffffffu)==0;
         for(unsigned y=0;y<8;++y)for(unsigned x=0;x<8;++x){
-            const auto sample=image->rgba[size_t((uint64_t(y)*h)/8)*w+(uint64_t(x)*w)/8];
+            const auto sample=image->pixels()[size_t((uint64_t(y)*h)/8)*w+(uint64_t(x)*w)/8];
             different+=sample!=center;black&=(sample&0xffffffu)==0;
         }
         const unsigned parity=unsigned(presents_&1u);
@@ -871,6 +873,8 @@ bool EdramBridge::present(const GpuRing& r,uint32_t physical,uint32_t w,uint32_t
             black_scanout_={};scanout_count_={};
         }
     }
+    if(log_&&!observed&&(presents_<8||presents_%30==29))
+        std::fprintf(log_,"GPU SCANOUT SOURCE frame=%u native_unobserved=1\n",unsigned(presents_+1));
     const auto& scale=r.scaler();
     try{
     if(scale.active()){
@@ -897,11 +901,11 @@ bool EdramBridge::present(const GpuRing& r,uint32_t physical,uint32_t w,uint32_t
     if(last_present_us_)wall_us_+=stamp-last_present_us_;
     last_present_us_=stamp;
     if(log_&&(presents_<=5||presents_%30==0)){
-        std::fprintf(log_,"GPU FRAME %u %ux%u center=%08x sample_diff=%u/64 avg_us draw=%u submit=%u resolve=%u scanout=%u decodes=%u resolve_hits=%u wall=%llu wait=%llu waits=%u submissions=%u null_tex=%u\n",
+        std::fprintf(log_,"GPU FRAME %u %ux%u center=%08x sample_diff=%u/64 avg_us draw=%u submit=%u resolve=%u scanout=%u decodes=%u resolve_hits=%u wall=%llu wait=%llu waits=%u submissions=%u null_tex=%u source_observed=%u\n",
             unsigned(presents_),w,h,center,different,unsigned(draw_us_/timed_frames_),unsigned(submit_us_/timed_frames_),
             unsigned(resolve_us_/timed_frames_),unsigned(present_us_/timed_frames_),unsigned(texture_decodes()),unsigned(resolved_texture_hits()),
             (unsigned long long)(presents_>1?wall_us_/timed_frames_:0),
-            (unsigned long long)(wait_us_/timed_frames_),sync_calls_,unsigned(submissions_),unsigned(pending_.null_texture_bindings()));
+            (unsigned long long)(wait_us_/timed_frames_),sync_calls_,unsigned(submissions_),unsigned(pending_.null_texture_bindings()),unsigned(observed));
         const auto lazy=r.deferred_stats();
         std::fprintf(log_,"GPU RESOLVE PROJECTION installed=%llu replaced=%llu materialized=%llu hits=%llu pending=%u bytes=%llu\n",
             (unsigned long long)lazy.installed,(unsigned long long)lazy.replaced,(unsigned long long)lazy.materialized,
@@ -1064,7 +1068,12 @@ bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
     // ordinary writable RAM before any producer/clear side effect.
     const bool defer=projection&&r.can_defer_physical_write(base,span);
     auto out=defer?nullptr:r.physical_write(base,span);
-    synchronize();
+    // A compatible projection can retain a submitted producer generation.
+    // Ordinary CPU-visible/partial resolves and real PM4 fences still
+    // perform the original synchronization. The backend's eager fallback
+    // waits if native export is not available.
+    if(defer){if(!submit_pending())return false;}
+    else if(!synchronize())return false;
     if(!entry&&backend_.edram_transfers()&&
        (alias||(flags&&(partial||targets_.size()>=max_targets)))){
         entry=bind_transfer(spec,true);
@@ -1081,20 +1090,21 @@ bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
             fallback={spec.width,spec.height,RenderPixels(size_t(spec.width)*spec.height,
                 depth_resolve?initial_depth:initial_color)};
             if(identity)captured=std::make_shared<const Texture>(std::move(fallback));
-        }else if(backend_.edram_transfers())captured=backend_.resolve_samples(spec,(control>>4)&7,depth_resolve);
+        }else if(defer)captured=backend_.project_samples(spec,(control>>4)&7);
+        else if(backend_.edram_transfers())captured=backend_.resolve_samples(spec,(control>>4)&7,depth_resolve);
         else if(identity)captured=backend_.capture(spec);
         else fallback=backend_.snapshot(spec);
     }
     catch(const std::exception& e){throw std::runtime_error(std::string("target readback: ")+e.what());}
     if(identity&&!captured)throw std::logic_error("missing captured image");
     const auto& image=captured?*captured:fallback;
-    if(image.width!=spec.width||image.height!=spec.height||image.rgba.size()!=size_t(spec.width)*spec.height)
+    if(image.width!=spec.width||image.height!=spec.height||image.pixel_count()!=size_t(spec.width)*spec.height)
         throw std::runtime_error("invalid resolved target snapshot");
-    if(log_&&(resolves_<16||(presents_%30==0&&resolve_trace_frame_!=presents_))){
+    if(log_&&image.cpu_resident()&&(resolves_<16||(presents_%30==0&&resolve_trace_frame_!=presents_))){
         resolve_trace_frame_=unsigned(presents_);
-        unsigned lit=0,nonzero=0,distinct=0;const auto center=image.rgba[size_t(spec.height/2)*spec.width+spec.width/2];
+        unsigned lit=0,nonzero=0,distinct=0;const auto center=image.pixels()[size_t(spec.height/2)*spec.width+spec.width/2];
         for(unsigned y=0;y<8;++y)for(unsigned x=0;x<12;++x){
-            auto p=image.rgba[size_t((2*y+1)*spec.height/16)*spec.width+(2*x+1)*spec.width/24];
+            auto p=image.pixels()[size_t((2*y+1)*spec.height/16)*spec.width+(2*x+1)*spec.width/24];
             lit+=bool(p&0xffffffu);nonzero+=p!=0;distinct+=p!=center;
         }
         std::fprintf(log_,"GPU RESOLVE SOURCE frame=%u seq=%u base=%u/%u size=%ux%u samples=%u select=%u depth=%u clear=%x dest=%08x rect=%u,%u-%u,%u center=%08x lit=%u/96 nonzero=%u distinct=%u\n",
@@ -1113,7 +1123,7 @@ bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
         // The saved immutable native association remains safe even if the
         // new GPU allocation is different. No hash/sparse-sample proof.
         auto prior=std::static_pointer_cast<const Texture>(r.deferred_physical(base,span,projection));
-        if(prior&&(prior==captured||prior->rgba==captured->rgba))captured=std::move(prior);
+        if(prior&&(prior==captured||(prior->cpu_resident()&&captured->cpu_resident()&&prior->pixels()==captured->pixels())))captured=std::move(prior);
         projected=r.defer_physical_write(base,span,projection,captured,materialize_resolve);
     }
     if(!projected){

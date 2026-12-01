@@ -2772,6 +2772,20 @@ int main(int argc,char** argv){
                         auto got=ref.color.rgba[size_t(a.y)*640+a.x];
                         for(unsigned c=0;c<4;++c)if(std::abs(int((got>>(c*8))&255)-int((a.rgba>>(c*8))&255))>1)return false;
                         return true;}),"M42 sampled interpreter oracle matches independent full reference raster");
+                    auto challenge=native_graph_challenge(post,pd,*gpu_plan);
+                    check(challenge&&challenge->packet.vs==gpu_plan->vs&&challenge->packet.ps==gpu_plan->ps&&
+                          challenge->packet.constants==gpu_plan->constants&&challenge->oracle.size()==49,
+                          "M53 synthetic challenge certifies identical native program with independent diverse input");
+                    if(challenge){
+                        check(challenge->packet.reads[0].texture!=gpu_plan->reads[0].texture&&
+                              challenge->packet.reads[0].texture->width==gpu_plan->reads[0].texture->width&&
+                              challenge->packet.reads[0].texture->height==gpu_plan->reads[0].texture->height,
+                              "M53 challenge replaces only texels, not sampler profile");
+                        auto different=*gpu_plan;different.uniform_reads=1;
+                        check(!native_graph_challenge(post,pd,different),"M53 challenge rejects changed constant specialization");
+                        different=*gpu_plan;different.constants[0]+=.1f;
+                        check(!native_graph_challenge(post,pd,different),"M53 challenge refuses mismatched binary constants");
+                    }
                     auto new_plan=compile_native_graph(post,pd,640,480);
                     check(new_plan&&new_plan->vs==gpu_plan->vs&&new_plan->ps==gpu_plan->ps,"M42 deterministic native program cache key");
                     if(argc>1){std::ofstream ppm(std::string(argv[1])+".m42-nine-tap.ppm",std::ios::binary);

@@ -479,14 +479,14 @@ std::optional<Frame> postprocess_preview(const Frame& source,const Draw& d,uint3
     rw=a;rh=b;return result;
 }
 std::optional<uint32_t> NativeTextureViews::constant_color(const std::shared_ptr<const Texture>& src){
-    if(!src||src->depth24||src->rgba.empty())return {};
+    if(!src||src->depth24||!src->cpu_resident()||!src->pixel_count())return {};
     for(auto it=uniform_textures_.begin();it!=uniform_textures_.end();){
         if(it->source.expired()){it=uniform_textures_.erase(it);continue;}
         if(it->source.lock()==src)return it->color;
         ++it;
     }
-    const auto first=src->rgba.front();
-    const std::optional<uint32_t> color=std::all_of(src->rgba.begin(),src->rgba.end(),[&](uint32_t c){return c==first;})?
+    const auto first=src->pixels().front();
+    const std::optional<uint32_t> color=std::all_of(src->pixels().begin(),src->pixels().end(),[&](uint32_t c){return c==first;})?
         std::optional<uint32_t>(first):std::nullopt;
     if(uniform_textures_.size()>=64)uniform_textures_.erase(uniform_textures_.begin());
     uniform_textures_.push_back({src,color});return color;
@@ -507,9 +507,9 @@ std::shared_ptr<const Texture> NativeTextureViews::get(const std::shared_ptr<con
     while(!entries_.empty()&&(entries_.size()>=16||bytes_+bytes>budget)){
         bytes_-=texture_storage(*entries_.front().view);entries_.erase(entries_.begin());
     }
-    auto image=std::make_shared<Texture>();image->width=src->width;image->height=src->height;image->rgba.resize(src->rgba.size());
+    auto image=std::make_shared<Texture>();image->width=src->width;image->height=src->height;image->rgba.resize(src->pixel_count());
     for(size_t i=0;i<image->rgba.size();++i){
-        uint32_t pixel=0,c=src->rgba[i];
+        uint32_t pixel=0,c=src->pixels()[i];
         for(unsigned j=0;j<4;++j){unsigned k=(channels>>(3*j))&7;
             pixel|=(k<4?((c>>(8*k))&255u):k==5?255u:0u)<<(8*j);}
         image->rgba[i]=pixel;
@@ -517,7 +517,7 @@ std::shared_ptr<const Texture> NativeTextureViews::get(const std::shared_ptr<con
     entries_.push_back({src,channels,image});bytes_+=bytes;return image;
 }
 std::shared_ptr<const Texture> NativeTextureViews::bake_point(const std::shared_ptr<const Texture>& src,const FragmentPlan& plan){
-    if(!src||src->depth24||src->rgba.size()>65536||plan.may_discard||plan.fetches.size()!=1||plan.possible_color_mask!=plan.color_mask)return {};
+    if(!src||src->depth24||!src->cpu_resident()||src->pixel_count()>65536||plan.may_discard||plan.fetches.size()!=1||plan.possible_color_mask!=plan.color_mask)return {};
     auto same_plan=[](const FragmentPlan& a,const FragmentPlan& b){
         if(a.color!=b.color||a.color_mask!=b.color_mask||a.nodes.size()!=b.nodes.size())return false;
         // Fetch coordinates are not used by the baked evaluation; matching
@@ -533,15 +533,15 @@ std::shared_ptr<const Texture> NativeTextureViews::bake_point(const std::shared_
             auto hit=std::move(*it);baked_.erase(it);baked_.push_back(std::move(hit));++bake_hits_;return baked_.back().view;
         }else ++it;
     }
-    auto image=std::make_shared<Texture>();image->width=src->width;image->height=src->height;image->rgba.resize(src->rgba.size());
+    auto image=std::make_shared<Texture>();image->width=src->width;image->height=src->height;image->rgba.resize(src->pixel_count());
     ShaderVaryings input{};std::vector<float> scratch;
     uint32_t word=0;
     ShaderBindings b{nullptr,&word,nullptr,[](const void* ctx,unsigned,float,float,int,int,bool,float,float){
         const uint32_t c=*static_cast<const uint32_t*>(ctx);
         return ShaderVec{float(c&255)/255,float((c>>8)&255)/255,float((c>>16)&255)/255,float(c>>24)/255};
     }};
-    for(size_t i=0;i<src->rgba.size();++i){
-        word=src->rgba[i];auto c=plan.evaluate(b,input,scratch);
+    for(size_t i=0;i<src->pixel_count();++i){
+        word=src->pixels()[i];auto c=plan.evaluate(b,input,scratch);
         for(auto& x:c)if(std::isnan(x))x=0;
         image->rgba[i]=color_word(c);
     }

@@ -8,6 +8,9 @@
 #include <optional>
 #include <utility>
 #include <cstdio>
+#include <atomic>
+#include <functional>
+#include <mutex>
 #include "xenos_program.hpp"
 #include "render_storage.hpp"
 namespace vita_recomp::render {
@@ -115,11 +118,46 @@ struct Draw {
 };
 uint32_t effective_blend_word(const Draw&) noexcept;
 bool valid_blend_word(uint32_t) noexcept;
+// Immutable GPU-authored generation. CPU observation is a one-time
+// transaction shared by every copy of a texture descriptor. A failed
+// materializer leaves the source intact for a safe retry.
+class DeferredTexturePixels {
+public:
+    using Read=std::function<RenderPixels()>;
+    DeferredTexturePixels(size_t count,Read read):count_(count),read_(std::move(read)) {
+        if(!count_||!read_)throw std::invalid_argument("missing deferred texture source");
+    }
+    size_t size()const noexcept{return count_;}
+    bool ready()const noexcept{return ready_.load(std::memory_order_acquire);}
+    const RenderPixels& pixels()const{
+        if(!ready())std::call_once(once_,[this]{
+            auto pixels=read_();
+            if(pixels.size()!=count_)throw std::runtime_error("invalid deferred texture extent");
+            pixels_=std::move(pixels);
+            read_={}; // release native backing only after exact CPU copy
+            ready_.store(true,std::memory_order_release);
+        });
+        return pixels_;
+    }
+private:
+    size_t count_;
+    mutable Read read_;
+    mutable std::once_flag once_;
+    mutable RenderPixels pixels_;
+    mutable std::atomic<bool> ready_{false};
+};
 struct Texture {
     uint32_t width=0,height=0;RenderPixels rgba;
     // D24 sampling retains original 24-bit words and applies descriptor
     // swizzle in the programmable sampler, not via an 8-bit conversion.
     bool depth24=false;uint16_t depth_swizzle=0x688;
+    // Only immutable exported color resources may carry a deferred source.
+    std::shared_ptr<DeferredTexturePixels> deferred{};
+    size_t pixel_count()const noexcept{return deferred?deferred->size():rgba.size();}
+    bool cpu_resident()const noexcept{return !deferred||deferred->ready();}
+    const RenderPixels& pixels()const{return deferred?deferred->pixels():rgba;}
+    // CPU ownership transitions require a mutable, independent image.
+    Texture cpu_copy()const{return {width,height,RenderPixels(pixels()),depth24,depth_swizzle};}
     Texture()=default;
     Texture(uint32_t w,uint32_t h,RenderPixels pixels,bool depth=false,uint16_t swizzle=0x688)
         :width(w),height(h),rgba(std::move(pixels)),depth24(depth),depth_swizzle(swizzle){}
@@ -178,6 +216,11 @@ public:
     virtual std::shared_ptr<const Texture> capture(const TargetSpec& spec){
         return std::make_shared<const Texture>(snapshot(spec));
     }
+    // Exact full-color resolves can export an immutable native generation
+    // without an immediate CPU snapshot where supported.
+    virtual std::shared_ptr<const Texture> project_samples(const TargetSpec& spec,uint8_t sample){
+        return resolve_samples(spec,sample,false);
+    }
     virtual std::shared_ptr<const Texture> resolve_samples(const TargetSpec& spec,uint8_t sample,bool depth){
         (void)sample;if(depth)throw std::logic_error("depth resolve unavailable");return capture(spec);
     }
@@ -232,6 +275,8 @@ Frame texture_frame(std::shared_ptr<const Texture> image);
 // Presentation-only point blit: never evaluates a guest fragment or changes EDRAM.
 // Caller provides a retired display buffer with at least pitch*height pixels.
 void scanout_point(const Texture&,uint32_t* dst,uint32_t w,uint32_t h,uint32_t pitch);
+void scanout_point_words(const uint32_t* source,uint32_t source_width,uint32_t source_height,uint32_t source_pitch,
+                         uint32_t* destination,uint32_t width,uint32_t height,uint32_t pitch);
 uint32_t texture_pitch(uint32_t width);
 size_t texture_storage(const Texture&);
 const Texture& texture_for(const Frame&,uint16_t slot);
@@ -263,6 +308,7 @@ public:
     void restore_edram_target(const TargetSpec&) override;
     void clear_region(const TargetSpec&,Scissor,std::optional<uint32_t>,std::optional<std::pair<float,uint8_t>>) override;
     std::shared_ptr<const Texture> resolve_samples(const TargetSpec&,uint8_t,bool) override;
+    std::shared_ptr<const Texture> project_samples(const TargetSpec&,uint8_t) override;
     Texture snapshot(const TargetSpec&) override;
     void clear_depth(const TargetSpec&,float,uint8_t stencil=0) override;
     std::shared_ptr<const Texture> capture(const TargetSpec&) override;

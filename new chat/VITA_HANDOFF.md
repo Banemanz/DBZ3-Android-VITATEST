@@ -2311,3 +2311,12 @@ resolve and wait cost motivates an immutable physical projection boundary. Read
 [M52_DEFERRED_PHYSICAL_RESOLVE_PROJECTOR.md](M52_DEFERRED_PHYSICAL_RESOLVE_PROJECTOR.md)
 for scope, invariants, logs, fixture, and the next native resource dependency
 step. Exact/Preview4 owner packages retain existing private AOT ABI.
+
+## M53 continuation
+
+The M52 trace confirms one accidental projection materialization per frame,
+repeated graph parity despite successful flat comparisons, and newly primed
+native color allocations. See
+[M53_NATIVE_GENERATION_OWNERSHIP.md](M53_NATIVE_GENERATION_OWNERSHIP.md)
+for native generation leases, validation, diagnostic counters and remaining
+fences. Existing private AOT objects are reused; source-only PR.

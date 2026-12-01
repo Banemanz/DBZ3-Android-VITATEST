@@ -2084,3 +2084,47 @@ PR; no game input, extracted shader corpus, generated AOT objects,
 private logs or VPK published. Field log to request: GPU NULL TEX / GPU
 DRAW REJECT raw descriptor, GPU FRAME center/resolve_hits, FRAGMENT
 validation counts, mixed GPU profiles, AUDIO nonzero/underrun/error counters.
+
+## M42 native graph and title-transition allocation revision
+
+Read M42 README architecture section, then `native_graph.hpp/.cpp`,
+`gxm_renderer.cpp`, `render_core.cpp`, `edram.cpp`, and the two host tests.
+M41 movie is visible but 1.4–1.9s/frame; green loading background still
+missing. Owner's extended M41 session reached title transition with black
+center and gold borders, then stopped with std::bad_alloc at frame 1834.
+Guest retained backing 264482816, native 259137536, VM failures 0.
+Title-region rolling wall ~242–253ms vs movie 1659ms. Don't confuse black
+frames or transition timing with gameplay performance.
+
+M42 implements generic GXP/USSE native fragment graph emission (9 queries,
+affine vertex coordinate proof, exact uniform texture reads and constant
+folding). Actual owner-local movie shader emits with four uniform reads
+and five GPU reads under synthetic bindings, including real varying mask;
+no shader hardcodes. 12/72 corpus emitted, 36 state/query, 7 nonaffine,
+17 native ALU/range/register rejects. Device parity sampled at 49 centers;
+only diverse result within 2/255 certifies, periodic retest. Native target
+generation transactional; preserves exact CPU fallback. Use GPU GRAPH
+PATCH/PARITY/FALLBACK/attempts/compiled/draws/us, GPU FRAME and GPU SCANOUT
+to confirm graphics correctness and bottleneck. Do not claim performance
+without real test.
+
+AOT param.sfo now requests ATTRIBUTE2=12 (+109 MiB, 365 MiB nominal retail
+game pool, not 512 MiB). Heap remains 80 MiB. GPU HEAP adds allocator
+usage, free/contiguous top bytes, guest bridge cache and SDK user/CDRAM/
+phycont pool availability. Clear optional caches under pressure and retry
+only pre-swap decode, never duplicate a partially executed GPU command.
+No confirmed resolution of the allocation failure until next field run.
+
+Preserve source-only PR, owner-local objects and private VPK only. Build
+using existing M40 owner AOT objects (45, 17 explicit traps), VitaSDK,
+libvita2d GXM fixture shaders, pinned ReXGlue and XMA codec.
+
+M42 validated build: out/vita/m42-final-release/VitaRecompProbe.vpk
+(VitaRecomp-M42-Local-AOT.vpk), 5628716 bytes,
+SHA256 09c46398f49b15be9534610d67fbb47d91f984fa783600e2b0da68f0bb160e98.
+SFO ATTRIBUTE2=12 and VRTP00001 checked inside VPK; ELF32 ARM EABI
+hard-float, archive CRC verified. Linux runtime 291/291, loader 551/551,
+512 emitted-USSE arithmetic differential cases plus uniform query folding
+and fail-closed dependent/unsupported cases, 11 Python tests, 124584
+ARM math cases, native memblock backing shim all passed. Reference
+fixtures out/vita/m42-final-host (not emulator captures).

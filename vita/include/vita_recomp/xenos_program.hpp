@@ -84,6 +84,8 @@ struct FragmentPlan {
                    std::vector<ShaderVec>& scratch,std::array<ShaderVec,4>& colors,
                    std::array<uint8_t,4>& exported)const;
 };
+// Exact scalar semantics shared by the native compiler constant folder.
+float evaluate_fragment_scalar(FragmentPlan::Op,float,float=0,float=0);
 // Optional specialization of validated immutable draw inputs. Bounds
 // are conservative absolute maxima over the entire primitive.
 struct FragmentSpecialization {

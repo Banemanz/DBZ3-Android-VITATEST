@@ -32,8 +32,8 @@ if [[ -n "${VITA_GXM_SHADERS:-}" ]]; then
     # Only MIT-licensed generic color/texture programs from pinned libvita2d.
     test "$(git -C "$VITA_GXM_SHADERS" rev-parse HEAD)" = a8f15ab09d5233f0a4e4ad0e8f6ade0da888cbed
     shader_dir="$VITA_GXM_SHADERS/libvita2d/shader/compiled"
-    FLAGS+=(-DVITA_RECOMP_GXM)
-    EXTRA_SOURCES+=(vita/src/gxm_renderer.cpp vita/src/render_core.cpp vita/src/graphics_device.cpp vita/src/xenos_fetch.cpp vita/src/xenos_shader.cpp vita/src/xenos_program.cpp vita/src/native_lower.cpp vita/src/xenos_draw.cpp vita/src/edram.cpp)
+    FLAGS+=(-DVITA_RECOMP_GXM -isystem vita/third_party/open-shacccg)
+    EXTRA_SOURCES+=(vita/src/gxm_renderer.cpp vita/src/render_core.cpp vita/src/graphics_device.cpp vita/src/xenos_fetch.cpp vita/src/xenos_shader.cpp vita/src/xenos_program.cpp vita/src/native_lower.cpp vita/src/native_graph.cpp vita/third_party/open-shacccg/usse/usse.cpp vita/third_party/open-shacccg/gxp/gxp_writer.cpp vita/third_party/open-shacccg/gxp/gxp_reader.cpp vita/src/xenos_draw.cpp vita/src/edram.cpp)
     for name in color_v color_f texture_v texture_f texture_tint_f; do
         test -f "$shader_dir/${name}_gxp.o"
         EXTRA_SOURCES+=("$shader_dir/${name}_gxp.o")
@@ -84,8 +84,9 @@ for src in "${SOURCES[@]}"; do
     obj="$OUT/runtime-objects/$(printf '%03d' "${#OBJECTS[@]}")-$(basename "$src").o"
     OBJECTS+=("$obj")
     HOT_FLAGS=()
+    case "$src" in vita/third_party/open-shacccg/*) HOT_FLAGS=(-Wno-misleading-indentation);; esac
     case "$(basename "$src")" in
-        render_core.cpp|xenos_program.cpp|native_lower.cpp|edram.cpp|xenos_draw.cpp|xenos_fetch.cpp|graphics_device.cpp|gxm_renderer.cpp)
+        render_core.cpp|xenos_program.cpp|native_lower.cpp|native_graph.cpp|edram.cpp|xenos_draw.cpp|xenos_fetch.cpp|graphics_device.cpp|gxm_renderer.cpp)
             HOT_FLAGS=(-O"$HOT_OPT");;
     esac
     "$BIN/arm-vita-eabi-g++" "${CXX_FLAGS[@]}" "${HOT_FLAGS[@]}" -c "$src" -o "$obj" &
@@ -102,8 +103,14 @@ grep -q 'Machine:.*ARM' "$OUT/armv7-probe-elf.txt"
 "$BIN/vita-elf-create" "$OUT/armv7-probe.elf" "$OUT/armv7-probe.velf"
 "$BIN/vita-make-fself" -s "$OUT/armv7-probe.velf" "$OUT/eboot.bin"
 APP_NAME="Vita Recomp Runtime Probe"
-if [[ -n "${VITA_LOCAL_AOT_OBJECT_DIR:-}" ]]; then APP_NAME="Vita Recomp Local AOT Test"; fi
-"$BIN/vita-mksfoex" -s TITLE_ID=VRTP00001 "$APP_NAME" "$OUT/param.sfo"
+SFO_FLAGS=()
+if [[ -n "${VITA_LOCAL_AOT_OBJECT_DIR:-}" ]]; then
+    APP_NAME="Vita Recomp Local AOT Test"
+    # Retail Vita's +109 MiB game memory expansion mode; does not
+    # change the separate CDRAM budget or the fixed C++ heap.
+    SFO_FLAGS=(-d ATTRIBUTE2=12)
+fi
+"$BIN/vita-mksfoex" -s TITLE_ID=VRTP00001 "${SFO_FLAGS[@]}" "$APP_NAME" "$OUT/param.sfo"
 "$BIN/vita-pack-vpk" -s "$OUT/param.sfo" -b "$OUT/eboot.bin" "${VPK_FILES[@]}" "$OUT/VitaRecompProbe.vpk"
 python3 - "$OUT/VitaRecompProbe.vpk" <<'PY'
 import sys, zipfile

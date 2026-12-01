@@ -2052,3 +2052,82 @@ Private 45-object AOT build with VITA_HOT_OPT=3 and the same 17 explicit
 traps; ELF32 ARM EABI hard-float and VPK integrity verified. No emulator
 or physical Vita execution here. Native shader generator regenerated
 deterministically. Private VPK is not committed.
+
+### M42: generalized GXP graphs and explicit memory residency
+
+The M41 owner trace shows a 640x480, six-index, opaque, depth-independent
+nine-fetch fragment program. At frame 480, 1,304 ms of a 1,659 ms frame
+interval was submission (including CPU fallback), 183 ms preparation,
+5 ms resolve, 35 ms scanout. Later title-screen frames 1740–1830 reached
+~242–253 ms/frame, but remained black in the center. The later run stopped
+with `std::bad_alloc` at the swap transition after 1,834 frames. Guest backing
+was 264,482,816 bytes retained, 259,137,536 native, with zero guest VM
+failures. This does not prove which host allocation failed.
+
+**Compiler.** The portable FragmentPlan SSA graph now lowers a bounded
+family of full-target, opaque, no-depth/no-kill draws to native GXP
+vertex passthrough, texture query descriptors and fragment USSE instructions.
+The MIT-licensed, pinned open-shacccg writer/encoder sits in
+`vita/third_party/open-shacccg` (no title material). Up to nine independent
+queries, dynamic uniforms, liveness-based temporary registers, arithmetic,
+min/max, comparisons, select, saturation and bounded reciprocal are
+supported. Vertex coordinate transfer requires an affine proof across
+both triangles, preserving homogeneous W. A draw-uniform texture query
+is sampled exactly once using the existent reference sampler; its
+dependent ALU is folded with the same scalar semantics. This turns the
+observed nine-fetch movie program into four draw-uniform reads plus five
+native texture queries under owner-local synthetic inputs, including the
+observed varying mask. No guest shader ID is used as a special case.
+Nonaffine per-fragment dependences, unsupported special ops, partial
+coverage, depth/stencil/blending, invalid coordinates fail closed.
+
+On-device, the shader patcher cache is capped at 12 programs. An
+uncertified profile draws to a separate native color generation. The
+result is compared at 49 pixel centers against the original interpreter,
+with a two-channel-value tolerance; flat images alone never certify a
+profile. Recheck after 120 uses. No fallbacks overwrite valid color,
+discard other planes, or silently switch to approximate preview mode.
+Submit compatible passes in stream order; unsupported passes remain
+reference-rendered. Track `GPU GRAPH PATCH`, `GPU GRAPH PARITY` (including
+uniform queries), `GPU GRAPH FALLBACK` and `GPU GRAPH attempts/compiled/draws/us`.
+Separate `GPU SCANOUT` samples the actual display buffer to distinguish
+missing scene content from display path regressions.
+
+**Memory.** Retail physical totals are not app allocations: documented
+game CDRAM is 112 MiB of 128 MiB, with 16 MiB reserved for the shell.
+Default game USER_RW is 256 MiB; SFO ATTRIBUTE2=12 requests +109 MiB
+(365 MiB total) on compatible firmware. The AOT VPK now requests that
+mode explicitly; the ordinary probe retains default mode. The 80 MiB
+newlib heap and guest allocator ceilings are unchanged. No assumption
+that Vita3K honors the same partition limits. At scanout, log mallinfo
+and actual sceKernelGetFreeMemorySize user/CDRAM/phycont pools. Above
+56 MiB heap usage clear reconstructible bridge texture/shader caches,
+reference replay entries and remapped views (preserve all queued shared
+snapshots, guest memory and EDRAM). Retain exact semantics on cache
+miss; oversized optional texture entries and cache-copy allocation
+failures no longer abort valid draws. Retry a failed scanout decode once
+after reclamation, before any swap; do not retry partially submitted GPU
+work. Log allocation stage and heap/pool state on failure. The crash
+requires retest, not a declaration of resolution. Primary references:
+VitaSDK SceLsdbGetExtendedMemoryMode, SceKernelFreeMemorySizeInfo,
+vitasdk/vita-toolchain README, RetroArch Makefile.vita; Vita developer
+wiki PARAM.SFO and HENkaku memory budget reverse-engineering table.
+
+Owner-local corpus audit (`tools/vita/audit-native-graph.cpp`, stdin only,
+no private material emitted): 12/72 pixel shaders emit GXP under synthetic
+fullscreen bindings; 36 coverage/state/query count, 7 dependent/nonaffine
+coordinate, 17 native ALU/range/register rejection. This is a measured
+compiler tier, not complete shader or hardware coverage. Next structural
+steps are arbitrary geometry and vertex native lowering, per-fragment
+dependent SMP, special-math and wider query support, compressed/native
+resource residency and high-level D3D interception. Continue to measure
+movie, menu and gameplay separately; real speed and visual parity are
+unverified until the next emulator/hardware run.
+
+M42 validation: 291/291 real ReXGlue runtime checks, 551/551
+loader/graphics checks (including cache reclamation/remap recreation),
+512 emitted-USSE ALU differential cases plus uniform query folding and
+fail-closed checks, Python 11, ARM math 124584, native backing shim
+pass. Private ARM EABI hard-float VPK verified with 45 AOT objects,
+17 explicit traps, SFO ATTRIBUTE2=12, title VRTP00001 and archive CRC.
+No physical Vita or Vita3K verification in this environment.

@@ -26,6 +26,7 @@ public:
     std::shared_ptr<const Texture> get(const std::shared_ptr<const Texture>&,uint16_t channels);
     std::optional<uint32_t> constant_color(const std::shared_ptr<const Texture>&);
     std::shared_ptr<const Texture> bake_point(const std::shared_ptr<const Texture>&,const FragmentPlan&);
+    void trim() noexcept{entries_.clear();uniform_textures_.clear();baked_.clear();bytes_=baked_bytes_=0;}
     size_t count()const noexcept{return entries_.size();}
     size_t bake_count()const noexcept{return baked_.size();}
     size_t bake_hits()const noexcept{return bake_hits_;}

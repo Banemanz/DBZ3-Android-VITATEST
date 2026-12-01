@@ -152,6 +152,8 @@ public:
     virtual ~TargetRenderer()=default;
     virtual bool gpu_idle()const noexcept{return true;}
     virtual void wait_gpu(){}
+    // Release only reconstructible caches; never authoritative EDRAM or queued work.
+    virtual void trim_optional_caches() noexcept {}
     virtual void submit(const TargetSpec&,const Frame&,bool preserve)=0;
     virtual Texture snapshot(const TargetSpec&)=0;
     virtual void clear_depth(const TargetSpec&,float,uint8_t=0){throw std::logic_error("backend depth clear unavailable");}
@@ -196,6 +198,7 @@ public:
     size_t hits() const noexcept;
     size_t misses() const noexcept;
     size_t bytes() const noexcept;
+    void trim() noexcept;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -238,6 +241,7 @@ public:
     void draw(const Frame&);
     bool gpu_idle()const noexcept override;
     void wait_gpu() override;
+    void trim_optional_caches() noexcept override;
     void submit(const TargetSpec&,const Frame&,bool preserve) override;
     void discard(const TargetSpec&) override;
     bool edram_transfers()const noexcept override{return programmable_;}

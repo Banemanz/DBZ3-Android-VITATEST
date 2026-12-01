@@ -11,6 +11,10 @@
 #endif
 #include <chrono>
 #include <stdexcept>
+#ifdef __vita__
+#include <malloc.h>
+#include <psp2/kernel/sysmem.h>
+#endif
 namespace vita_recomp::render {
 namespace {
 uint32_t need(const GpuRing& r,uint32_t n){
@@ -387,6 +391,13 @@ bool ReferenceTargetRenderer::all_color_samples_written(const TargetSpec& t) con
     }
     throw std::invalid_argument("unknown native color target");
 }
+void ReferenceTargetRenderer::mark_full_native_color(const TargetSpec& t){
+    for(auto& e:targets_)if(e.spec==t){
+        if(!e.full_color){e.full_color=true;for(auto& mask:e.surface.writes)mask|=15;}
+        return;
+    }
+    throw std::invalid_argument("unknown native full color target");
+}
 void ReferenceTargetRenderer::drop_metadata(Entry& e){
     metadata_dropped_+=e.pending.size();e.pending.clear();e.pending_bytes=0;
 }
@@ -585,17 +596,52 @@ bool EdramBridge::submit_pending(){
     // submit owns the accepted frame until GPU completion. Backend failure is fatal, not an
     // unsupported packet or green-screen substitute.
     try{backend_.submit(entry->spec,frame,entry->initialized);}
+    catch(const std::bad_alloc&){allocation_log("target submission allocation failed");throw;}
     catch(const std::exception& e){throw std::runtime_error(std::string("target submission: ")+e.what());}
     entry->initialized=true;entry->age=++age_;entry->clear=uniform_plane_clear(frame,entry->clear);++submissions_;
     pending_.retire();pending_.begin(0,entry->spec.width,entry->spec.height,false);
     return true;
 }
+void EdramBridge::trim_optional_caches() noexcept{
+    pending_.trim_optional_caches();backend_.trim_optional_caches();
+}
+void EdramBridge::allocation_log(const char* stage) const noexcept{
+    if(!log_)return;
+#ifdef __vita__
+    const auto heap=mallinfo();
+    SceKernelFreeMemorySizeInfo pools{};pools.size=sizeof(pools);
+    const int rc=sceKernelGetFreeMemorySize(&pools);
+    std::fprintf(log_,"GPU HEAP %s frame=%u used=%u arena=%u free=%u top=%u bridge_cache=%u targets=%u pools_rc=%08x user=%d cdram=%d phycont=%d\n",stage,
+        unsigned(presents_),unsigned(heap.uordblks),unsigned(heap.arena),unsigned(heap.fordblks),unsigned(heap.keepcost),
+        unsigned(pending_.cached_texture_bytes()),unsigned(targets_.size()),unsigned(rc),pools.size_user,pools.size_cdram,pools.size_phycont);
+#else
+    std::fprintf(log_,"GPU HEAP %s frame=%u bridge_cache=%u targets=%u\n",stage,unsigned(presents_),
+        unsigned(pending_.cached_texture_bytes()),unsigned(targets_.size()));
+#endif
+    std::fflush(log_);
+}
 bool EdramBridge::present(const GpuRing& r,uint32_t physical,uint32_t w,uint32_t h){
     const auto start=RenderClock::now();
     std::shared_ptr<const Texture> image;
-    try{image=pending_.scanout(r,scanout_fetch(r,physical,w,h));}
+#ifdef __vita__
+    // The C++ heap is fixed at 80 MiB. Keep transient decode/raster
+    // headroom rather than waiting for larger title-screen resources to fail.
+    if(mallinfo().uordblks>56u*1024u*1024u){allocation_log("pressure");trim_optional_caches();allocation_log("trimmed");}
+#endif
+    if(log_&&(presents_<5||presents_%120==0))allocation_log("present");
+    try{
+        const auto desc=scanout_fetch(r,physical,w,h);
+        try{image=pending_.scanout(r,desc);}
+        catch(const std::bad_alloc&){
+            allocation_log("scanout allocation failed; reclaim");
+            trim_optional_caches();
+            // Safe retry: no swap/guest-visible write has occurred.
+            image=pending_.scanout(r,desc);
+        }
+    }
     catch(const std::invalid_argument&){return false;}
     catch(const Fault&){return false;}
+    catch(const std::bad_alloc&){allocation_log("scanout allocation exhausted");throw;}
     // GPU submission has already been synchronized by the ordered swap
     // packet. Native presentation errors propagate, never advance the cursor.
     // Sparse scanout samples distinguish a uniform guest frontbuffer
@@ -604,6 +650,7 @@ bool EdramBridge::present(const GpuRing& r,uint32_t physical,uint32_t w,uint32_t
     if(log_)for(unsigned y=0;y<8;++y)for(unsigned x=0;x<8;++x)
         different+=image->rgba[size_t((uint64_t(y)*h)/8)*w+(uint64_t(x)*w)/8]!=center;
     const auto& scale=r.scaler();
+    try{
     if(scale.active()){
         // Scaler coordinates are in guest frontbuffer/display units. A
         // textured quad performs the transform natively; no CPU resizing
@@ -621,6 +668,7 @@ bool EdramBridge::present(const GpuRing& r,uint32_t physical,uint32_t w,uint32_t
         f.draws[0].filter=Filter::linear;
         if(!backend_.present_frame(f))return false;
     }else if(!backend_.present(std::move(image)))return false;
+    }catch(const std::bad_alloc&){allocation_log("backend present allocation failed");throw;}
     ++presents_;present_us_+=elapsed_us(start);++timed_frames_;
     const auto stamp=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
         RenderClock::now().time_since_epoch()).count());
@@ -722,7 +770,8 @@ bool EdramBridge::draw(const GpuRing& r,const GpuRing::DrawPacket& packet){
             targets_.push_back({spec,bool(seed),seed});mark_tiles(spec);
         }
         return true;
-    }catch(const std::invalid_argument& e){error_=e.what();return false;}
+    }catch(const std::bad_alloc&){allocation_log("draw/resolve allocation failed");throw;}
+    catch(const std::invalid_argument& e){error_=e.what();return false;}
 }
 bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
     RenderTimer timer{resolve_us_};

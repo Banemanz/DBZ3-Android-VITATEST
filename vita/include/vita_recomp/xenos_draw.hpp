@@ -29,6 +29,8 @@ public:
     bool can_replace_target() const noexcept{return fully_overwrites_planes(frame_);}
     void cancel() noexcept{frame_={};frame_bytes_=program_bytes_=0;recording_=false;}
     void retire() noexcept {in_flight_=false;}
+    void trim_optional_caches() noexcept{textures_.clear();texture_bytes_=0;plans_.clear();programs_.clear();}
+    size_t cached_texture_bytes() const noexcept{return texture_bytes_;}
     bool complete()const noexcept override{return !in_flight_&&frame_.draws.empty();}
     const char* failure_detail()const noexcept override{return error_.c_str();}
     size_t shader_translations()const noexcept{return translations_;}

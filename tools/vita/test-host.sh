@@ -4,7 +4,7 @@ cd "$(dirname "$0")/../.."
 OUT="${VITA_TEST_OUT:-out/vita}"
 mkdir -p "$OUT"
 CXX="${CXX:-g++}"
-FLAGS=(-pthread -Wall -Wextra -Wpedantic -Werror -I vita/include -I vita/tests)
+FLAGS=(-pthread -Wall -Wextra -Wpedantic -Werror -I vita/include -I vita/tests -isystem vita/third_party/open-shacccg)
 EXTRA_SOURCES=()
 if [[ -n "${VITA_REXSDK:-}" ]]; then
     python3 tools/vita/audit-pm4.py "$VITA_REXSDK"
@@ -31,7 +31,7 @@ if [[ "${SANITIZE:-0}" == 1 ]]; then
 else
     FLAGS+=(-O2)
 fi
-COMMON=(vita/src/guest_memory.cpp vita/src/kernel_memory.cpp vita/src/gpu_ring.cpp vita/src/guest_scheduler.cpp vita/src/kernel_deferred.cpp vita/src/audio_transport.cpp vita/src/xma_device.cpp vita/src/kernel_hash.cpp vita/src/kernel_abi.cpp vita/src/kernel_objects.cpp vita/src/save_file.cpp vita/src/kernel_pool.cpp vita/src/platform_abi.cpp vita/src/kernel_content.cpp vita/src/kernel_module.cpp vita/src/kernel_rtl.cpp vita/src/kernel_format.cpp vita/src/disc_io.cpp vita/src/image_loader.cpp vita/src/xex_layout.cpp vita/src/data_check.cpp vita/src/media_install.cpp vita/src/screen.cpp vita/src/render_core.cpp vita/src/graphics_device.cpp vita/src/xenos_fetch.cpp vita/src/xenos_shader.cpp vita/src/xenos_program.cpp vita/src/native_lower.cpp vita/src/xenos_draw.cpp vita/src/edram.cpp)
+COMMON=(vita/src/guest_memory.cpp vita/src/kernel_memory.cpp vita/src/gpu_ring.cpp vita/src/guest_scheduler.cpp vita/src/kernel_deferred.cpp vita/src/audio_transport.cpp vita/src/xma_device.cpp vita/src/kernel_hash.cpp vita/src/kernel_abi.cpp vita/src/kernel_objects.cpp vita/src/save_file.cpp vita/src/kernel_pool.cpp vita/src/platform_abi.cpp vita/src/kernel_content.cpp vita/src/kernel_module.cpp vita/src/kernel_rtl.cpp vita/src/kernel_format.cpp vita/src/disc_io.cpp vita/src/image_loader.cpp vita/src/xex_layout.cpp vita/src/data_check.cpp vita/src/media_install.cpp vita/src/screen.cpp vita/src/render_core.cpp vita/src/graphics_device.cpp vita/src/xenos_fetch.cpp vita/src/xenos_shader.cpp vita/src/xenos_program.cpp vita/src/native_lower.cpp vita/src/native_graph.cpp vita/third_party/open-shacccg/usse/usse.cpp vita/third_party/open-shacccg/gxp/gxp_writer.cpp vita/third_party/open-shacccg/gxp/gxp_reader.cpp vita/src/xenos_draw.cpp vita/src/edram.cpp)
 JOBS="${VITA_TEST_JOBS:-1}"
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] && (( JOBS <= 16 )) || { echo "Invalid VITA_TEST_JOBS" >&2; exit 1; }
 mkdir -p "$OUT/host-objects"
@@ -49,8 +49,9 @@ for src in "${COMMON[@]}"; do
     obj="$OUT/host-objects/$(basename "$src").o"
     OBJECTS+=("$obj")
     HOT_FLAGS=()
+    case "$src" in vita/third_party/open-shacccg/*) HOT_FLAGS=(-Wno-misleading-indentation);; esac
     case "$(basename "$src")" in
-        render_core.cpp|xenos_program.cpp|native_lower.cpp|edram.cpp|xenos_draw.cpp|xenos_fetch.cpp|graphics_device.cpp|gxm_renderer.cpp)
+        render_core.cpp|xenos_program.cpp|native_lower.cpp|native_graph.cpp|edram.cpp|xenos_draw.cpp|xenos_fetch.cpp|graphics_device.cpp|gxm_renderer.cpp)
             HOT_FLAGS=(-O"$HOT_OPT");;
     esac
     [[ "${SANITIZE:-0}" != 1 ]] || HOT_FLAGS=()
@@ -63,6 +64,8 @@ drain
 "$OUT/host-probe"
 "$CXX" "${FLAGS[@]}" "${OBJECTS[@]}" vita/tests/test_loader.cpp "${CODEC_LIBS[@]}" -o "$OUT/host-loader"
 "$OUT/host-loader" "$OUT/host-import-screen.ppm"
+"$CXX" "${FLAGS[@]}" "${OBJECTS[@]}" vita/tests/test_native_graph_machine.cpp "${CODEC_LIBS[@]}" -o "$OUT/test-native-graph-machine"
+"$OUT/test-native-graph-machine"
 # Optional exact resolve-fixture replay through the ARM NEON code using
 # the pinned ReXGlue SIMDe headers on an ordinary x86 Linux host.
 if [[ "${VITA_TEST_SIMDE_NEON:-0}" == 1 ]]; then

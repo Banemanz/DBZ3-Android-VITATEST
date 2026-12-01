@@ -167,14 +167,15 @@ std::shared_ptr<const Texture> XenosDrawBridge::cached_texture(const GpuRing& r,
         }
     }
     auto tex=std::make_shared<const Texture>(read_texture(r,desc));++decodes_;
-    cache_texture(desc,bytes,extent,tex,false);
+    try{cache_texture(desc,bytes,extent,tex,false);}
+    catch(const std::bad_alloc&){textures_.clear();texture_bytes_=0;} // cache is optional
     return tex;
 }
 void XenosDrawBridge::cache_texture(const TextureFetch& desc,const uint8_t* bytes,uint32_t extent,
                                   std::shared_ptr<const Texture> tex,bool resolved){
     size_t add=extent+texture_storage(*tex);
     constexpr size_t cache_budget=12*1024*1024;
-    if(add>cache_budget)throw std::invalid_argument("texture cache budget");
+    if(add>cache_budget)return; // do not reject a valid texture solely for an optional cache
     // Superseded resolve captures should stop pinning native surfaces.
     // Preserve the ordinary multi-version CPU texture cache for workloads
     // that alternate unchanged images at the same address. Any already
@@ -210,7 +211,8 @@ void XenosDrawBridge::remember_resolve(const TextureFetch& desc,const uint8_t* b
             auto hit=std::move(*it);textures_.erase(it);textures_.push_back(std::move(hit));return;
         }
     }
-    cache_texture(desc,bytes,extent,std::move(tex),true);
+    try{cache_texture(desc,bytes,extent,std::move(tex),true);}
+    catch(const std::bad_alloc&){textures_.clear();texture_bytes_=0;}
 }
 const std::optional<NativeShaderPlan>& XenosDrawBridge::cached_plan(const GpuRing::Shader& vs,const GpuRing::Shader& ps,bool depth_only){
     auto same=[](const auto& a,const auto& b){return a==b||(a&&b&&*a==*b);};

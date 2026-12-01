@@ -25,12 +25,16 @@ class ReferenceTargetRenderer final:public TargetRenderer {
 public:
     explicit ReferenceTargetRenderer(bool tile_backing=false):backing_(tile_backing?std::make_unique<EdramBacking>():nullptr){}
     bool edram_transfers()const noexcept override{return bool(backing_);}
+    void trim_optional_caches() noexcept override{replay_cache_.trim();}
     void restore_edram_target(const TargetSpec&) override;
     void clear_region(const TargetSpec&,Scissor,std::optional<uint32_t>,std::optional<std::pair<float,uint8_t>>) override;
     std::shared_ptr<const Texture> resolve_samples(const TargetSpec&,uint8_t,bool) override;
     // Hybrid renderer: native color is authoritative until a CPU transition.
     void prepare_native(const TargetSpec&,bool preserve);
     void adopt_native_color(const TargetSpec&,Texture);
+    // Full-coverage native shader wrote every sample lane; color readback
+    // remains deferred until an actual CPU consumer requests it.
+    void mark_full_native_color(const TargetSpec&);
     std::optional<std::pair<float,uint8_t>> uniform_depth(const TargetSpec&);
     void update_metadata(const TargetSpec&,const Frame&);
     // Defer reference coverage until a CPU/physical consumer actually needs
@@ -117,6 +121,8 @@ private:
     bool tiles_used(const TargetSpec&) const;
     void mark_tiles(const TargetSpec&);
     Entry* find(const TargetSpec&);
+    void trim_optional_caches() noexcept;
+    void allocation_log(const char* stage) const noexcept;
     bool submit_pending();
     bool resolve(const GpuRing&,const GpuRing::DrawPacket&);
 };

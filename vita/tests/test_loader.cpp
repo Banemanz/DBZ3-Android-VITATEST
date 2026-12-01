@@ -9,6 +9,8 @@
 #include "vita_recomp/xenos_draw.hpp"
 #include "vita_recomp/edram.hpp"
 #include "vita_recomp/native_lower.hpp"
+#include "vita_recomp/native_graph.hpp"
+#include "gxp/gxp_reader.hpp"
 #include <chrono>
 #include <cmath>
 #include "vita_recomp/screen.hpp"
@@ -2189,6 +2191,11 @@ int main(int argc,char** argv){
                 check(lower_native_draw(f,d,again,nd,profiles,&views)==NativeLower::supported&&
                     again.textures.at(nd.texture_slot-1)==copy&&views.count()==1,"M34 channel remap cache retains stable texture identity");
                 check(reference_draw(f,64,64)==reference_draw(lowered,64,64),"M34 BGR1 shader output matches remapped draw");
+                auto pixels=copy->rgba;views.trim();
+                check(views.count()==0&&copy->rgba==pixels,"M42 cache reclaim preserves already-recorded immutable image");
+                Frame recreated=f;
+                check(lower_native_draw(f,d,recreated,nd,profiles,&views)==NativeLower::supported&&
+                    recreated.textures.at(nd.texture_slot-1)->rgba==pixels,"M42 reclaim reconstructs exact remapped image");
             }
             auto alpha_texture=std::make_shared<const Texture>(Texture{2,2,{0x002030f0,0xff20d040,0xffe04030,0x20b040d0}});
             f.textures[0]=alpha_texture;p->samplers[0].texture=alpha_texture;p->pixel=single;
@@ -2593,6 +2600,30 @@ int main(int argc,char** argv){
                 reference_submit(post,fast,640,480,false,true);
                 auto quick=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
                 check(matches(ref,fast),"M40 four-lane nonuniform nine-tap raster matches interpreter");
+                std::string graph_error;
+                auto gpu_plan=compile_native_graph(post,pd,640,480,&graph_error);
+                if(!gpu_plan)std::printf("M42 native graph rejection: %s\n",graph_error.c_str());
+                check(gpu_plan&&gpu_plan->reads.size()==9,"M42 generalized native GXP nine independent texture reads");
+                if(gpu_plan){
+                    vsc::gxp::ProgramView vs(gpu_plan->vs.data(),gpu_plan->vs.size()),ps(gpu_plan->ps.data(),gpu_plan->ps.size());
+                    check(vs.valid()&&ps.valid()&&vs.parameter_count()==10&&ps.parameter_count()==10&&ps.primary_register_count()==36,
+                        "M42 native vertex/fragment reflection and nine-query PA footprint");
+                    check(gpu_plan->temp_pairs<=48&&ps.primary_instruction_count()>30&&gpu_plan->constants.size()%4==0,
+                        "M42 bounded physical register allocation and dynamic constants");
+                    auto oracle_samples=native_graph_oracle(post,pd,640,480);
+                    check(oracle_samples.size()==49&&std::all_of(oracle_samples.begin(),oracle_samples.end(),[&](const auto& a){
+                        auto got=ref.color.rgba[size_t(a.y)*640+a.x];
+                        for(unsigned c=0;c<4;++c)if(std::abs(int((got>>(c*8))&255)-int((a.rgba>>(c*8))&255))>1)return false;
+                        return true;}),"M42 sampled interpreter oracle matches independent full reference raster");
+                    auto new_plan=compile_native_graph(post,pd,640,480);
+                    check(new_plan&&new_plan->vs==gpu_plan->vs&&new_plan->ps==gpu_plan->ps,"M42 deterministic native program cache key");
+                    if(argc>1){std::ofstream ppm(std::string(argv[1])+".m42-nine-tap.ppm",std::ios::binary);
+                        ppm<<"P6\n640 480\n255\n";for(auto c:ref.color.rgba){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}}
+                }
+                check(!compile_native_graph(post,d,640,480),"M42 graph execution refuses depth-writing draw");
+                auto varying_w=p->vertices[0].position[3];p->vertices[0].position[3]=0;
+                check(!compile_native_graph(post,pd,640,480),"M42 graph execution refuses invalid clip position");
+                p->vertices[0].position[3]=varying_w;
                 uint32_t rw=0,rh=0;
                 auto reduced=postprocess_preview(post,pd,640,480,4,rw,rh);
                 check(reduced&&rw==160&&rh==120,"M40 explicit quarter-axis preview accepts depth-independent opaque full-screen shader");
@@ -2695,6 +2726,10 @@ int main(int argc,char** argv){
                   "M38 depth-only replay leaves color untouched and clears untracked writes");
             p->pixel=saved_shader;
             check(cache.bytes()<=8*1024*1024,"M38 replay retains bounded memory");
+            auto prior_hits=cache.hits();auto prior_misses=cache.misses();
+            cache.trim();
+            check(cache.bytes()==0&&cache.hits()==prior_hits&&cache.misses()==prior_misses&&matches(actual,expected),
+                "M42 pressure reclaim frees replay snapshots without changing authoritative planes or counters");
             if(argc>1){
                 std::ofstream ppm(std::string(argv[1])+".m38-replay.ppm",std::ios::binary);
                 ppm<<"P6\n640 480\n255\n";for(auto c:actual.color.rgba){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}

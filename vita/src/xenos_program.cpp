@@ -482,6 +482,7 @@ struct FragmentBuilder {
     }
 };
 }
+float evaluate_fragment_scalar(FragmentPlan::Op op,float a,float b,float c){return eval_scalar(op,a,b,c);}
 std::optional<FragmentPlan> prepare_fragment(const ShaderProgram& p,const ShaderUniforms& u,const FragmentSpecialization* spec){
     if(p.vertex||p.requires_vertex_patch)return {};
     try{

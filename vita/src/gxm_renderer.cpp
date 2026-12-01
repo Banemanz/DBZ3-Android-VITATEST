@@ -3,6 +3,7 @@
 #include "vita_recomp/xenos_draw.hpp"
 #include "vita_recomp/edram.hpp"
 #include "vita_recomp/native_lower.hpp"
+#include "vita_recomp/native_graph.hpp"
 #include "vita_recomp/native_shaders_generated.hpp"
 #include <algorithm>
 #include <cmath>
@@ -161,6 +162,63 @@ class Renderer {
     NativeCapabilities caps{};
     FILE* probe_log=nullptr;
     Block *vertices=nullptr,*indices=nullptr,*texels=nullptr;
+    Block *graph_vertices=nullptr,*graph_indices=nullptr;
+    struct GraphPipeline {
+        std::vector<uint8_t> vs,ps;
+        std::vector<uint32_t> profile;
+        SceGxmShaderPatcherId vid=nullptr,fid=nullptr;
+        SceGxmVertexProgram* vertex=nullptr;
+        SceGxmFragmentProgram* fragment=nullptr;
+        const SceGxmProgramParameter* constants=nullptr;
+        bool verified=false,rejected=false;unsigned uses=0;
+    };
+    std::vector<std::unique_ptr<GraphPipeline>> graph_cache;
+    void release_graph(GraphPipeline& p){
+        if(p.fragment)sceGxmShaderPatcherReleaseFragmentProgram(patcher,p.fragment);
+        if(p.vertex)sceGxmShaderPatcherReleaseVertexProgram(patcher,p.vertex);
+        if(p.fid)sceGxmShaderPatcherUnregisterProgram(patcher,p.fid);
+        if(p.vid)sceGxmShaderPatcherUnregisterProgram(patcher,p.vid);
+        p.fid=p.vid=nullptr;p.fragment=nullptr;p.vertex=nullptr;
+    }
+    GraphPipeline& graph_pipeline(const NativeGraphPacket& packet){
+        std::vector<uint32_t> profile{packet.width,packet.height,unsigned(packet.perspective)};
+        for(const auto& r:packet.reads){profile.push_back(r.texture->width);profile.push_back(r.texture->height);
+            profile.push_back(unsigned(r.filter)|(unsigned(r.u)<<4)|(unsigned(r.v)<<8));}
+        for(auto& p:graph_cache)if(p->vs==packet.vs&&p->ps==packet.ps&&p->profile==profile)return *p;
+        // Programs are immutable while registered with the patcher. Never
+        // evict a program while a GXM scene is in flight.
+        finish_pending();
+        if(graph_cache.size()>=12){release_graph(*graph_cache.front());graph_cache.erase(graph_cache.begin());}
+        auto p=std::make_unique<GraphPipeline>();p->vs=packet.vs;p->ps=packet.ps;p->profile=std::move(profile);
+        auto& v=*reinterpret_cast<const SceGxmProgram*>(p->vs.data());
+        auto& f=*reinterpret_cast<const SceGxmProgram*>(p->ps.data());
+        try{
+            check(sceGxmProgramCheck(&v),"graph VS check");check(sceGxmProgramCheck(&f),"graph FS check");
+            check(sceGxmShaderPatcherRegisterProgram(patcher,&v,&p->vid),"graph VS register");
+            check(sceGxmShaderPatcherRegisterProgram(patcher,&f,&p->fid),"graph FS register");
+            std::array<SceGxmVertexAttribute,native_graph_max_reads+1> attrs{};
+            for(unsigned i=0;i<=packet.reads.size();++i){
+                std::string name=i?"graphUV"+std::to_string(i-1):"graphPosition";
+                auto* parameter=sceGxmProgramFindParameterByName(&v,name.c_str());
+                if(!parameter)throw std::runtime_error("graph vertex reflection");
+                auto& a=attrs[i];a.streamIndex=0;a.offset=i?offsetof(NativeGraphVertex,uv)+8*(i-1):0;
+                a.format=SCE_GXM_ATTRIBUTE_FORMAT_F32;a.componentCount=i?2:4;
+                a.regIndex=sceGxmProgramParameterGetResourceIndex(parameter);
+            }
+            SceGxmVertexStream stream{};stream.stride=sizeof(NativeGraphVertex);stream.indexSource=SCE_GXM_INDEX_SOURCE_INDEX_16BIT;
+            check(sceGxmShaderPatcherCreateVertexProgram(patcher,p->vid,attrs.data(),unsigned(packet.reads.size()+1),&stream,1,&p->vertex),"graph VS patch");
+            check(sceGxmShaderPatcherCreateFragmentProgram(patcher,p->fid,SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
+                SCE_GXM_MULTISAMPLE_NONE,nullptr,&v,&p->fragment),"graph FS patch");
+            p->constants=sceGxmProgramFindParameterByName(&f,"graphConstants");
+            if(!p->constants)throw std::runtime_error("graph constant reflection");
+            if(probe_log)std::fprintf(probe_log,"GPU GRAPH PATCH reads=%u vs=%u ps=%u constants=%u temp_pairs=%u\n",
+                unsigned(packet.reads.size()),unsigned(packet.vs.size()),unsigned(packet.ps.size()),unsigned(packet.constants.size()),packet.temp_pairs);
+        }catch(const std::exception& e){
+            release_graph(*p);p->rejected=true;
+            if(probe_log)std::fprintf(probe_log,"GPU GRAPH PATCH REJECT %s\n",e.what());
+        }
+        graph_cache.push_back(std::move(p));return *graph_cache.back();
+    }
     struct CachedTexture {
         std::weak_ptr<const Texture> source;
         std::unique_ptr<Block> storage;
@@ -377,6 +435,7 @@ public:
     ~Renderer(){
         if(ctx){if(in_scene)sceGxmEndScene(ctx,nullptr,nullptr);sceGxmFinish(ctx);}
         if(patcher){
+            for(auto& p:graph_cache)release_graph(*p);
             for(auto& p:dual)release_pipeline(p);
             for(auto* p:{&clip_affine_tex,&affine_tex,&float_color,&clip_alpha_tex,&alpha_tex,&clip_tinted,&clip_tex,&tinted,&tex,&color})
                 release_pipeline(*p);
@@ -764,7 +823,15 @@ public:
         pending_scene=true;
         if(!defer)finish_pending();
     }
+    unsigned scanout_count=0;
     void flip(){
+        ++scanout_count;
+        if(probe_log&&(scanout_count<=5||scanout_count%30==0)){
+            auto* pixels=static_cast<const uint32_t*>(framebuffers[back]);
+            auto center=pixels[size_t(height/2)*display_pitch+width/2];unsigned nonblack=0,diverse=0;
+            for(unsigned y=0;y<8;++y)for(unsigned x=0;x<8;++x){auto px=pixels[size_t((2*y+1)*height/16)*display_pitch+(2*x+1)*width/16];nonblack+=bool(px&0x00ffffffu);diverse+=px!=center;}
+            std::fprintf(probe_log,"GPU SCANOUT %u center=%08x nonblack=%u/64 diverse=%u/64\n",scanout_count,center,nonblack,diverse);std::fflush(probe_log);
+        }
         // scene() has already completed via sceGxmFinish. Direct scanout
         // avoids a second queue drain waiting on an emulated callback thread.
         // Wait for the display handoff before reusing the former front buffer.
@@ -832,6 +899,76 @@ public:
         scene(&f,t.rt,&t.color[next],&t.depth,nullptr,spec.width,spec.height,seed,seed&&preserve?&t.image[t.current]:nullptr,defer);
         t.current=next;t.valid=true;
     }
+    bool submit_graph(const TargetSpec& spec,const NativeGraphPacket& packet,bool depth_valid,
+                      const Frame& source,const Draw& draw){
+        finish_pending();prune_aliases();
+        auto& p=graph_pipeline(packet);
+        if(p.rejected)return false;
+        const bool validate=!p.verified||(++p.uses%120==0);
+        auto oracle=validate?native_graph_oracle(source,draw,spec.width,spec.height):std::vector<NativeGraphOracle>{};
+        if(validate&&oracle.size()<16)return false;
+        if(!graph_vertices){graph_vertices=&block(sizeof(packet.vertices));graph_indices=&block(6*sizeof(uint16_t));
+            constexpr uint16_t order[]={0,1,2,3,4,5};std::memcpy(graph_indices->data,order,sizeof(order));}
+        std::memcpy(graph_vertices->data,packet.vertices.data(),sizeof(packet.vertices));
+        Frame resources;std::array<unsigned,native_graph_max_reads> slots{};
+        for(unsigned i=0;i<packet.reads.size();++i){
+            auto& tex=packet.reads[i].texture;auto f=std::find(resources.textures.begin(),resources.textures.end(),tex);
+            if(f==resources.textures.end()){resources.textures.push_back(tex);slots[i]=unsigned(resources.textures.size());}
+            else slots[i]=unsigned(f-resources.textures.begin()+1);
+        }
+        std::vector<SceGxmTexture> descriptors;prepare_textures(resources,descriptors);
+        bool had_target=find(spec)!=nullptr;auto& t=ensure(spec,false);
+        std::array<ColorSlot,3> color_slots{};
+        for(unsigned i=0;i<3;++i)color_slots[i]=!t.storage[i]?ColorSlot::vacant:t.storage[i].use_count()==1?ColorSlot::reusable:ColorSlot::pinned;
+        // An unverified program renders into a different color generation;
+        // a numerical failure cannot destroy the previous authoritative one.
+        unsigned next=choose_color_slot(color_slots,t.current,t.valid&&validate);
+        if(color_slots[next]!=ColorSlot::reusable)t.allocate_color(next);
+        sceGxmDepthStencilSurfaceSetForceLoadMode(&t.depth,depth_valid?SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED:SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
+        check(sceGxmBeginScene(ctx,0,t.rt,nullptr,nullptr,nullptr,&t.color[next],&t.depth),"graph begin scene");in_scene=true;
+        const auto vp=packet.viewport;sceGxmSetViewport(ctx,vp.xo,vp.xs,vp.yo,vp.ys,vp.zo,vp.zs);
+        set_stencil({},{});sceGxmSetCullMode(ctx,SCE_GXM_CULL_NONE);
+        sceGxmSetFrontDepthFunc(ctx,SCE_GXM_DEPTH_FUNC_ALWAYS);sceGxmSetBackDepthFunc(ctx,SCE_GXM_DEPTH_FUNC_ALWAYS);
+        sceGxmSetFrontDepthWriteEnable(ctx,SCE_GXM_DEPTH_WRITE_DISABLED);sceGxmSetBackDepthWriteEnable(ctx,SCE_GXM_DEPTH_WRITE_DISABLED);
+        sceGxmSetVertexProgram(ctx,p.vertex);sceGxmSetFragmentProgram(ctx,p.fragment);
+        check(sceGxmSetVertexStream(ctx,0,graph_vertices->data),"graph vertex stream");
+        void* uniforms=nullptr;check(sceGxmReserveFragmentDefaultUniformBuffer(ctx,&uniforms),"graph uniform reserve");
+        check(sceGxmSetUniformDataF(uniforms,p.constants,0,unsigned(packet.constants.size()),packet.constants.data()),"graph uniform update");
+        for(unsigned i=0;i<packet.reads.size();++i){
+            auto desc=descriptors.at(slots[i]);auto& r=packet.reads[i];
+            auto filter=r.filter==Filter::linear?SCE_GXM_TEXTURE_FILTER_LINEAR:SCE_GXM_TEXTURE_FILTER_POINT;
+            check(sceGxmTextureSetMinFilter(&desc,filter),"graph min");check(sceGxmTextureSetMagFilter(&desc,filter),"graph mag");
+            check(sceGxmTextureSetUAddrMode(&desc,addr(r.u)),"graph U");check(sceGxmTextureSetVAddrMode(&desc,addr(r.v)),"graph V");
+            check(sceGxmSetFragmentTexture(ctx,i,&desc),"graph bind query");
+        }
+        check(sceGxmDraw(ctx,SCE_GXM_PRIMITIVE_TRIANGLES,SCE_GXM_INDEX_FORMAT_U16,static_cast<const uint16_t*>(graph_indices->data),6),"graph draw");
+        check(sceGxmEndScene(ctx,nullptr,nullptr),"graph end scene");in_scene=false;pending_scene=true;
+        if(validate){
+            finish_pending();auto* pixels=static_cast<const uint32_t*>(t.storage[next]->data);
+            unsigned max_error=0;bool diverse=false;uint32_t first=oracle.front().rgba;
+            for(auto& sample:oracle){
+                diverse|=sample.rgba!=first;uint32_t got=pixels[size_t(sample.y)*t.pitch+sample.x];
+                for(unsigned k=0;k<4;++k)max_error=std::max(max_error,unsigned(std::abs(int((got>>(8*k))&255)-int((sample.rgba>>(8*k))&255))));
+            }
+            if(probe_log){std::fprintf(probe_log,"GPU GRAPH PARITY reads=%u uniform=%u samples=%u error=%u diverse=%u\n",
+                unsigned(packet.reads.size()),packet.uniform_reads,unsigned(oracle.size()),max_error,unsigned(diverse));std::fflush(probe_log);}
+            if(max_error>2){p.rejected=true;if(!had_target)discard(spec);return false;}
+            // A black/flat oracle alone does not certify the shader. On a
+            // later diverse draw repeat the parity check before caching.
+            p.verified=diverse;
+        }
+        t.current=next;t.valid=true;return true;
+    }
+    bool try_graph(const TargetSpec& spec,const NativeGraphPacket& packet,bool depth_valid,const Frame& source,const Draw& draw){
+        bool had_target=find(spec)!=nullptr;
+        try{return submit_graph(spec,packet,depth_valid,source,draw);}
+        catch(const std::exception& e){
+            if(in_scene)throw; // a partially recorded scene is not recoverable
+            if(!had_target&&find(spec))discard(spec);
+            if(probe_log){std::fprintf(probe_log,"GPU GRAPH SUBMIT REJECT %s\n",e.what());std::fflush(probe_log);}
+            return false;
+        }
+    }
     void clear_depth(const TargetSpec& spec,float depth_value,uint8_t stencil){
         finish_pending();prune_aliases();
         auto& t=ensure(spec,true);
@@ -894,6 +1031,8 @@ struct GxmBackend::Impl {
     uint64_t lower_us=0,cpu_us=0,native_us=0,preview_us=0;
     unsigned preview_factor=0;size_t preview_draws=0;
     size_t native_draws=0,cpu_draws=0,transfers=0,frames=0,dual_draws=0,triple_draws=0,cpu_lowered=0,fast_clears=0,clip_draws=0,alpha_draws=0,msaa_draws=0;
+    size_t graph_attempts=0,graph_compiled=0,graph_draws=0;uint64_t graph_us=0;
+    std::vector<std::string> graph_rejections;
     std::vector<uint64_t> reported_shapes;
     void describe_fallback(FILE* log,const TargetSpec& spec,const Draw& d,unsigned reason,const Draw* native=nullptr){
         if(!log||!d.programmable||reported_shapes.size()>=32)return;
@@ -965,6 +1104,7 @@ struct GxmBackend::Impl {
                 unsigned(unsupported_draws),unsigned(profile_rejects),unsigned(depth_rejects),unsigned(avoided_reads),
                 (unsigned long long)lower_us,(unsigned long long)cpu_us,(unsigned long long)native_us,
                 unsigned(shadow.replay_hits()),unsigned(shadow.replay_misses()),unsigned(shadow.replay_bytes()),unsigned(lattice_draws),unsigned(depth_write_only),preview_factor,unsigned(preview_draws),(unsigned long long)preview_us);
+            std::fprintf(log,"GPU GRAPH attempts=%u compiled=%u draws=%u us=%llu\n",unsigned(graph_attempts),unsigned(graph_compiled),unsigned(graph_draws),(unsigned long long)graph_us);
             std::fflush(log);
         }
     }
@@ -990,6 +1130,7 @@ GxmBackend::~GxmBackend()=default;
 void GxmBackend::draw(const Frame& frame){ensure().renderer.draw(frame);}
 bool GxmBackend::gpu_idle()const noexcept{return !impl_||impl_->renderer.idle();}
 void GxmBackend::wait_gpu(){if(impl_)impl_->renderer.finish_pending();}
+void GxmBackend::trim_optional_caches() noexcept{if(impl_){impl_->shadow.trim_optional_caches();impl_->texture_views.trim();}}
 void GxmBackend::restore_edram_target(const TargetSpec& spec){
     if(!programmable_)throw std::logic_error("EDRAM transfer unavailable");
     ensure().shadow.restore_edram_target(spec);
@@ -1086,6 +1227,30 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
     size_t first=0;
     while(first<plans.size()){
         if(plans[first]==NativeLower::invisible){++first;continue;}
+        // General native fragment execution is distinct from the fixed
+        // material lowering path. Only an isolated full-color/depth-free
+        // draw can be tried transactionally in this first compiler tier.
+        if(executable[first]==NativeLower::unsupported&&frame.draws[first].programmable){
+            const auto& original=frame.draws[first];++b.graph_attempts;
+            PerfTimer timer{b.graph_us};std::string reason;
+            auto packet=compile_native_graph(frame,original,spec.width,spec.height,&reason);
+            if(packet){
+                ++b.graph_compiled;auto state=b.find(spec);bool depth_valid=state!=b.native_targets.end()&&state->depth_valid;
+                if(b.renderer.try_graph(spec,*packet,depth_valid,frame,original)){
+                    // This pass never reads/writes depth; retain its existing
+                    // validity independently of the new native color generation.
+                    if(state==b.native_targets.end())b.native_targets.push_back({{false,true,false},spec});
+                    else state->native_written(false);
+                    b.shadow.mark_full_native_color(spec);++b.graph_draws;++b.native_draws;
+                    if(spec.samples_log2)++b.msaa_draws;
+                    ++first;continue;
+                }
+                reason="GXM patch/parity";
+            }
+            if(log_&&b.graph_rejections.size()<16&&std::find(b.graph_rejections.begin(),b.graph_rejections.end(),reason)==b.graph_rejections.end()){
+                b.graph_rejections.push_back(reason);std::fprintf(log_,"GPU GRAPH FALLBACK %s\n",reason.c_str());std::fflush(log_);
+            }
+        }
         if(b.preview_factor&&executable[first]==NativeLower::unsupported){
             uint32_t rw=0,rh=0;
             if(auto reduced=postprocess_preview(frame,frame.draws[first],spec.width,spec.height,b.preview_factor,rw,rh)){
@@ -1112,7 +1277,8 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
         size_t end=first+1;
         while(end<plans.size()&&(plans[end]==NativeLower::invisible||
             ((executable[end]==NativeLower::supported)==gpu&&
-             (!gpu||native_reads_depth(lowered[end])==native_reads_depth(lowered[first])))))++end;
+             (!gpu||native_reads_depth(lowered[end])==native_reads_depth(lowered[first]))&&
+             (gpu||!frame.draws[end].programmable||frame.draws[end].count!=6))))++end;
         std::optional<std::pair<float,uint8_t>> seed;
         auto existing=b.find(spec);
         if(gpu){

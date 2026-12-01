@@ -1,4 +1,5 @@
 #include "vita_recomp/render_core.hpp"
+#include "vita_recomp/native_graph.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -450,6 +451,42 @@ ShaderVec program_sample(const void* context,unsigned slot,float u,float v,int m
     auto c=sample(*s.texture,u,v,filter,s.u,s.v,s.border);
     return {c.r/255,c.g/255,c.b/255,c.a/255};
 }
+}
+ShaderVec native_graph_uniform_sample(const ProgrammableDraw& p,const FragmentPlan::Fetch& f,float u,float v){
+    return program_sample(&p,f.slot,u,v,f.mag,f.min,f.unnormalized,f.ox,f.oy);
+}
+std::vector<NativeGraphOracle> native_graph_oracle(const Frame& frame,const Draw& d,uint32_t w,uint32_t h){
+    std::vector<NativeGraphOracle> result;
+    if(!d.programmable||!d.programmable->pixel||!w||!h||d.count!=6||uint64_t(d.first)+6>frame.indices.size())return result;
+    const auto& p=*d.programmable;const auto vp=d.viewport.value_or(default_viewport(w,h));
+    struct V {float x,y,w;const ShaderVertex* data;};std::array<V,6> v{};
+    for(unsigned i=0;i<6;++i){
+        auto ix=frame.indices[d.first+i];if(ix<p.first_vertex||ix-p.first_vertex>=p.vertices.size())return {};
+        const auto& a=p.vertices[ix-p.first_vertex];if(a.position[3]<=0)return {};
+        v[i]={a.position[0]/a.position[3]*vp.xs+vp.xo,a.position[1]/a.position[3]*vp.ys+vp.yo,a.position[3],&a};
+    }
+    auto edge=[](const V& a,const V& b,float x,float y){return (b.x-a.x)*(y-a.y)-(b.y-a.y)*(x-a.x);};
+    ShaderBindings bindings{&p.uniforms,&p,nullptr,program_sample};
+    for(unsigned j=0;j<7;++j)for(unsigned i=0;i<7;++i){
+        uint32_t x=std::min(w-1,uint32_t((2*i+1)*uint64_t(w)/14)),y=std::min(h-1,uint32_t((2*j+1)*uint64_t(h)/14));
+        for(unsigned t=0;t<6;t+=3){
+            const auto& a=v[t];const auto& b=v[t+1];const auto& c=v[t+2];
+            float area=edge(a,b,c.x,c.y);if(area==0)continue;
+            float wa=edge(b,c,x+.5f,y+.5f)/area,wb=edge(c,a,x+.5f,y+.5f)/area,wc=edge(a,b,x+.5f,y+.5f)/area;
+            if(wa<0||wb<0||wc<0)continue;
+            wa/=a.w;wb/=b.w;wc/=c.w;float denom=wa+wb+wc;wa/=denom;wb/=denom;wc/=denom;
+            ShaderVaryings in{};
+            for(unsigned k=0;k<16;++k)if(p.varying_mask&(1u<<k))for(unsigned lane=0;lane<4;++lane){
+                float av=a.data->varying[k][lane],bv=b.data->varying[k][lane],cv=c.data->varying[k][lane];
+                in[k][lane]=av==bv&&bv==cv?av:av*wa+bv*wb+cv*wc;
+            }
+            auto r=execute_program(*p.pixel,bindings,0,&in);
+            if(r.discarded||r.color_mask!=15)return {};
+            auto ch=[](float f){return std::isnan(f)?0.f:std::clamp(f,0.f,1.f)*255;};
+            result.push_back({x,y,pack({ch(r.color[0]),ch(r.color[1]),ch(r.color[2]),ch(r.color[3])})});break;
+        }
+    }
+    return result;
 }
 namespace {
 std::atomic<uint32_t> validation_checked{},validation_scalar_rejects{},validation_simd_rejects{};
@@ -1152,6 +1189,7 @@ ReferenceDrawCache::~ReferenceDrawCache()=default;
 size_t ReferenceDrawCache::hits()const noexcept{return impl_?impl_->hits:0;}
 size_t ReferenceDrawCache::misses()const noexcept{return impl_?impl_->misses:0;}
 size_t ReferenceDrawCache::bytes()const noexcept{return impl_?impl_->bytes:0;}
+void ReferenceDrawCache::trim() noexcept{if(impl_){impl_->entries.clear();impl_->bytes=0;}}
 bool ReferenceDrawCache::replay_full_color(const Frame& f,const Draw& d,ReferenceSurface& dst,bool track){
     if(!impl_||!d.programmable)return false;
     auto& c=*impl_;

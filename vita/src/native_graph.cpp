@@ -16,6 +16,12 @@ using Bank=u::RegisterBank;
 using Reg=u::RegisterRef;
 using Pred=u::Predicate;
 using VecOp=u::VectorOp;
+// The pinned Vita3K USSE translator has 20 vec4 TEMP slots (80 scalar
+// registers). Keep all machine operands inside that conservative profile
+// as well as the per-program declared allocation. Four low pairs serve
+// staging, comparison and export; live graph values start at pair 4.
+constexpr unsigned temp_pair_limit=40;
+constexpr unsigned stage_pair=0,compare_pair=1,export_pair=2,scratch_pairs=4;
 struct Value {Reg reg{};uint8_t lane=0;int temporary=-1;};
 struct Bounds {
     float lo=0,hi=0;bool valid=false;
@@ -56,8 +62,8 @@ struct Code {
     bool compare(Value a,Value b,u::CompareOp cmp){
         // VTST F32 uses paired register numbering. Stage
         // both operands in separate even TEMP registers, compare lane X.
-        if(!move({Bank::Temp,48},0,a)||!move({Bank::Temp,49},0,b))return false;
-        u::VtstF32Semantic t{};t.lhs={Bank::Temp,48};t.rhs={Bank::Temp,49};t.op=cmp;return emit(t);
+        if(!move({Bank::Temp,stage_pair},0,a)||!move({Bank::Temp,compare_pair},0,b))return false;
+        u::VtstF32Semantic t{};t.lhs={Bank::Temp,stage_pair};t.rhs={Bank::Temp,compare_pair};t.op=cmp;return emit(t);
     }
     bool choose(Reg dst,Value a,Value b,Value yes,Value no,u::CompareOp cmp){
         return compare(a,b,cmp)&&move(dst,0,no)&&move(dst,0,yes,Pred::P0);
@@ -81,14 +87,14 @@ bool vertex_gxp(unsigned n,std::vector<uint8_t>& out){
     if(!u::encode(emit,&emit_word))return false;
     c.words.push_back(emit_word);
     const unsigned regs=4+2*n;
-    uint8_t iface[32]{};word(iface,(1u<<regs)-1);word(iface+16,0x1000);
+    uint8_t iface[32]{};word(iface,(1u<<regs)-1);word(iface+16,0x1000|(regs<<24));
     uint32_t coords=0;for(unsigned j=0;j<n;++j)coords|=1u<<(3*j);word(iface+20,coords);
     std::array<std::string,native_graph_max_reads> names;
     std::array<g::ParameterDesc,native_graph_max_reads+1> params{};
     params[0]={"graphPosition",0,0,4,0,11,0,1,0};
     for(unsigned j=0;j<n;++j){names[j]="graphUV"+std::to_string(j);params[j+1]={names[j].c_str(),0,0,2,0,14,uint8_t(j),1,4+2*j};}
     g::ProgramImage im{};im.type=g::ProgramType::Vertex;im.sdk_version=0x0165;
-    im.program_flags=0x00090000;im.primary_register_count=uint16_t(regs);im.compiler_version_raw=0x0002df30;
+    im.program_flags=0x00090000;im.primary_register_count=uint16_t(regs);im.primary_phase_count=1;im.compiler_version_raw=0x0002df30;
     im.vertex_primary_padding_word=true;im.interface_block=iface;im.interface_block_size=sizeof(iface);
     im.primary_instructions=c.words.data();im.primary_instruction_count=c.words.size();
     im.parameters=params.data();im.parameter_count=n+1;
@@ -107,8 +113,8 @@ struct Compiler {
     std::vector<Value> values;
     std::vector<Bounds> ranges;
     std::vector<unsigned> uses;
-    std::array<bool,48> used{};
-    unsigned high=0;
+    std::array<bool,temp_pair_limit> used{{true,true,true,true}};
+    unsigned high=scratch_pairs;
     int failed_node=-1;
     Value zero{},one{};
     Value literal(float v){
@@ -171,7 +177,7 @@ struct Compiler {
                 float dim=float(lane?tex.height:tex.width),offset=(lane?f.oy:f.ox)/dim;
                 float scale=f.unnormalized?1.f/dim:1.f;
                 if(!A.finite()||std::max(std::abs(A.lo*scale+offset),std::abs(A.hi*scale+offset))>4096)return false;
-                Reg stage{Bank::Temp,48};
+                Reg stage{Bank::Temp,stage_pair};
                 if(scale!=1.f){auto factor=literal(scale);if(factor.reg.bank==Bank::Invalid||!code.alu(VecOp::Mul,stage,x,factor,false,false,lane))return false;}
                 else if(!code.move(stage,lane,x))return false;
                 if(offset!=0.f){auto bias=literal(offset);if(bias.reg.bank==Bank::Invalid||!code.alu(VecOp::Add,stage,{stage,uint8_t(lane),-1},bias,false,false,lane))return false;}
@@ -183,7 +189,7 @@ struct Compiler {
             sample_fixups.emplace_back(code.words.size(),q);
             code.words.push_back((uint64_t(0x1c)<<59)|(uint64_t(1)<<48)|(uint64_t(3)<<46)|
                 (uint64_t(1)<<42)|(uint64_t(3)<<30)|(uint64_t(2)<<28)|
-                (uint64_t(v.reg.num*2)<<21)|(uint64_t(48)<<14));
+                (uint64_t(v.reg.num*2)<<21)|(uint64_t(stage_pair)<<14));
             code.words.push_back(0xf920000000000000ull);
             release(a.a);release(a.b);range=bounds(0,1);return true;
         }
@@ -235,15 +241,15 @@ struct Compiler {
             else if(log)range=bounds(std::log2(A.lo),std::log2(A.hi));
             else if(square_root)range=bounds(std::sqrt(A.lo),std::sqrt(A.hi));
             else range=bounds(1.f/std::sqrt(A.hi),1.f/std::sqrt(A.lo));
-            if(!range.finite()||!code.move({Bank::Temp,48},0,x))return false;
-            u::VcompF32Semantic op{};op.op=complex;op.dst=v.reg;op.src={Bank::Temp,48};op.exp2_base_dest_type=exp;
+            if(!range.finite()||!code.move({Bank::Temp,stage_pair},0,x))return false;
+            u::VcompF32Semantic op{};op.op=complex;op.dst=v.reg;op.src={Bank::Temp,stage_pair};op.exp2_base_dest_type=exp;
             ok=code.emit(op)&&(!square_root||code.alu(VecOp::Mul,v.reg,v,x));break;}
         case O::reciprocal:case O::reciprocal_clamp:case O::reciprocal_zero:{
             if(A.lo<=0&&A.hi>=0)return false;
             range=bounds(1.f/A.hi,1.f/A.lo);
             // VCOMP uses paired register numbering.
-            if(!code.move({Bank::Temp,48},0,x))return false;
-            u::VcompF32Semantic op{};op.op=u::ComplexOp::Reciprocal;op.dst=v.reg;op.src={Bank::Temp,48};
+            if(!code.move({Bank::Temp,stage_pair},0,x))return false;
+            u::VcompF32Semantic op{};op.op=u::ComplexOp::Reciprocal;op.dst=v.reg;op.src={Bank::Temp,stage_pair};
             ok=code.emit(op);break;}
         default:return false;
         }
@@ -256,10 +262,10 @@ struct Compiler {
         zero=literal(0);one=literal(1);
         if(!code.start())return false;
         for(unsigned n=0;n<uses.size();++n)if(uses[n]&&!compile_node(n)){failed_node=int(n);return false;}
-        // Accumulate all channels in reserved TEMP50/51. Do not overwrite
+        // Accumulate all channels in reserved export pairs. Do not overwrite
         // query PA0 until every live sampled channel has been copied.
-        for(unsigned lane=0;lane<4;++lane)if(!code.move({Bank::Temp,uint8_t(50+lane/2)},lane%2,values[graph.color[lane]]))return false;
-        u::VpckSemantic out{};out.dst={Bank::PrimaryAttribute,0};out.src1={Bank::Temp,50};out.src2={Bank::Temp,51};
+        for(unsigned lane=0;lane<4;++lane)if(!code.move({Bank::Temp,uint8_t(export_pair+lane/2)},lane%2,values[graph.color[lane]]))return false;
+        u::VpckSemantic out{};out.dst={Bank::PrimaryAttribute,0};out.src1={Bank::Temp,export_pair};out.src2={Bank::Temp,export_pair+1};
         out.src_format=u::PackFormat::F32;out.dst_format=u::PackFormat::F16;out.dest_mask=15;out.no_schedule=false;
         if(!code.emit(out))return false;
         while(constants.size()%4)constants.push_back(0);
@@ -310,7 +316,7 @@ struct Compiler {
         for(unsigned i=0;i<read_count;++i)im.texunit_flags[i/8]|=uint32_t(dependent?2:1)<<(4*(i%8));
         im.primary_register_count=uint16_t(input_count*(dependent?2:4));im.secondary_register_count=uint16_t(sa_size);
         if(dependent)im.data_buffer_count=sa_size-unsigned(constants.size());
-        im.temp_register_count=104;im.primary_phase_count=1;im.default_uniform_buffer_count=uint32_t(constants.size());
+        im.temp_register_count=4*((high+1)/2);im.primary_phase_count=1;im.default_uniform_buffer_count=uint32_t(constants.size());
         im.compiler_version_raw=0x00033a90;im.interface_block=iface;im.interface_block_size=sizeof(iface);
         im.fragment_additional_inputs=uint8_t(input_count-1);im.fragment_input_components=dependent?2:4;
         if(input_count>1){im.fragment_additional_input_records=records.data();im.fragment_additional_input_records_size=16*(input_count-1);}
@@ -319,7 +325,7 @@ struct Compiler {
         im.primary_instructions=code.words.data();im.primary_instruction_count=code.words.size();
         im.containers=containers;im.container_count=dependent?2:1;im.parameters=params.data();im.parameter_count=read_count+1;
         if(dependent){im.dependent_samplers=samplers.data();im.dependent_sampler_count=read_count*4;packet.dependent_reads=unsigned(sample_fixups.size());}
-        packet.constants=constants;packet.temp_pairs=high;
+        packet.constants=constants;packet.temp_pairs=2*((high+1)/2);
         return image(im,packet.ps);
     }
 };

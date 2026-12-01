@@ -1,4 +1,4 @@
-# Vita native architecture: source-of-truth index (M43)
+# Vita native architecture: source-of-truth index (M44)
 
 Read this before rediscovering the stack. This document maps decisions to
 specific implementation files and pinned external references. Read the
@@ -7,6 +7,39 @@ inputs, generated code, object files, VPKs and shader words must never be
 committed, attached to the public PR or made part of CI.
 
 ## Measured baseline and priorities
+
+**Latest measured baseline — M43 owner trace, through frame 526.** At frame
+510 there were 114 graph attempts/emissions, 114 dependent emissions, but
+zero native graph draws, 114 software draws and 117.2 seconds cumulative
+software raster time. Two distinct program patch events succeeded, then
+both failed sampled parity with max error 255/255. At frame 510: 1829ms
+wall, 1308ms submit, 182ms draw prep, 203ms scanout, 116ms wait. Earlier
+loading frames 420–450 were ~218ms wall despite still substantial scene time.
+Frame 480 heap used 38.49MB, free USER 19.67MB, CDRAM 100.14MB (decimal
+bytes divided by 1e6). No new allocation failure is evidenced in this log.
+
+**M44 correction:** the pinned Vita3K recompiler's TEMP bank is only
+20 vec4s (80 scalar registers; see `spirv_recompiler.cpp` REG_TEMP_COUNT and
+temp_arr_type). M43's reserved scalar temps 96–103 and 104-register
+declaration exceeded that bank, regardless of the low graph live count.
+M44 reserves four low pairs, allocates liveness-tracked pairs within
+0–39, declares the rounded actual high-water mark and adds independent
+bounds checks. Corrected VS output scalar-count byte based on compiled
+GXP interface evidence. Four real GXM microprobes distinguish point /
+linear and nondependent / dependent profiles, using synthetic textures
+and independent sampled reference. Do not drop the oracle on failure.
+The new `GPU GRAPH PIXEL` lines show actual vs expected packed RGBA;
+`GPU GRAPH PARITY` includes per-lane error, mismatch count and actual
+diversity. A successful patch or host test alone does not certify hardware.
+
+**Texture residency:** GPU upload cache remains bounded by the original
+logical budget, with ≤2 MiB CDRAM-only rounding slack. ≥256 KiB
+upload allocations prefer CDRAM (existing 8 MiB CDRAM reserve, fallback
+USER); only expired immutable owners and fully retired scenes permit
+same-charge allocation reuse. GPU NATIVE CACHE reports USER/CDRAM,
+expired bytes, logical charge, total uploads and reused allocations.
+CPU guest backing/resolve semantics are unchanged; no proof yet that
+this resolves title allocation failure.
 
 M42 owner log (750 frames, opening movie): 364 native graph attempts, zero
 compiled/drawn; first rejection `dependent/nonaffine coordinate`. Movie
@@ -25,7 +58,7 @@ Priority order and gates:
 1. **Shader backend cluster.** Native GXP from generic Xenos IR, including
    dependent texture sampling, dynamic interpolation, special maths,
    liveness, native vertex translation and later arbitrary geometry.
-   M43 extends first three; retain exact fallback and device oracle.
+   M43 extends first three; M44 fixes the register ABI; retain exact fallback and device oracle.
    Success = dependent_compiled and dependent_draws both rising, parity
    error <=2/255, CPU draw count flattening; no unsupported shader forced
    to render incorrect color. Native compiler output is not device parity.

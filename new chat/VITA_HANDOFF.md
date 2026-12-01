@@ -2215,3 +2215,55 @@ Final private build: 5640432 bytes, SHA256 007f286340da06473b865b0951bfe8c51821e
 45 private AOT objects; 17 explicit fail-closed imports; ARM EABI hard-float,
 SFO ATTRIBUTE2=12 and VRTP00001, archive CRC passed. No title data or
 AOT artifact included in source PR.
+
+## M44 — native shader ABI and resource lifetime correction
+
+M43 owner log confirmed real emitted dependent shaders but zero native
+graph draws: frame 510 attempts/compiled/dependent_compiled=114,
+dependent_draws=0, CPU draws=114 and cumulative CPU raster time
+117201101us. The two GXP patch successes each failed parity (255/255).
+At frame 510 wall=1829360us, submit=1307841us, draw=181805us,
+scanout=202840us, wait=115526us. Frame 480 free USER 19668992 bytes and
+CDRAM 100139008 bytes. No verified new title allocation failure.
+
+Root-cause investigation against Vita3K ba1e77e529da011638e421e5093e61e10361a08a:
+`vita3k/shader/src/spirv_recompiler.cpp` defines REG_TEMP_COUNT=20*4 and
+creates a 20-element vec4 TEMP array. M43 allocated scratch pairs 48–51
+(scalar 96–103) despite ordinary live graph counts being much lower.
+Host Machine incorrectly used TEMP[128] and did not enforce declared
+size. M44 allocates scratch pairs 0–3, graph values 4–39, emits actual
+rounded high-water size, and checks both the actual 80-scalar translator
+bound and GXP declared register size, including SMP destinations.
+The vertex interface output count byte matches public SDK-compiled
+position+TEXCOORD fixtures (four position scalars + two per varying).
+Host machine tests execute emitted vertex passthrough instructions and
+inspect metadata, not just fragment scalar SSA.
+
+GXM init now tests independent and dependent shader families separately
+under both point and linear sampling, synthetic 32x32 target, asymmetric
+RGBA/UV values, two dynamic input pairs and dependent fetch/predicate.
+Real title oracle remains unchanged; parity failures emit first four
+actual/expected RGBA values, max per-lane errors, diversity and mismatch
+count. Probes release their temporary graph pipelines/targets.
+
+Native upload cache prefers CDRAM for >=256 KiB mapped textures while
+retaining USER fallback and bounded cache charges; up to 2 MiB padding
+slack lives only in CDRAM. Expired weak owners with the same rounded
+logical size are recycled only after preceding scene retirement.
+`GPU NATIVE CACHE` reports physical USER/CDRAM, expiration and reuse.
+CPU-visible assets/guest storage and EDRAM semantics remain untouched.
+
+Next owner test: look for four GPU GRAPH ABI PROBE lines; point success
+with linear failure indicates filtering/interpolation mismatch rather
+than register ABI. If dependent probes pass but the title fails parity,
+inspect actual/expected channels and emitted control/ALU profile (do not
+disable correctness checking). If dependent_draws tracks attempts, move
+next to the remaining scanout scene, color handoff and guest D3D work.
+No emulator FPS is claimed from Linux host tests.
+
+Linux validation against restored pinned ReXGlue toolchain: 291/291
+runtime, 551/551 loader/graphics, 512 independent + 512 dependent
+machine differential cases including vertex and TEMP bounds, 11 Python
+codegen, 124584 ARM math, native memblock fixture all pass. Rebuilt
+45 owner-private AOT objects and linked with 17 fail-closed unimplemented
+imports. Device GXM execution remains to be verified by owner.

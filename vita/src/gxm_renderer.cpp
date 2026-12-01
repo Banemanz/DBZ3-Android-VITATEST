@@ -39,7 +39,7 @@ void check(int code,const char* operation){
 }
 enum class Map {data,vertex,fragment};
 struct Block {
-    SceUID uid=-1;void* data=nullptr;uint32_t bytes=0,offset=0;Map map=Map::data;bool mapped=false;
+    SceUID uid=-1;void* data=nullptr;uint32_t bytes=0,offset=0;Map map=Map::data;bool mapped=false,in_cdram=false;
     Block(uint32_t requested,SceKernelMemBlockType type,Map m,SceGxmMemoryAttribFlags attr,
           bool prefer_cdram=false):map(m){
         // Prefer dedicated GPU RAM for large render surfaces. CDRAM
@@ -53,12 +53,13 @@ struct Block {
             if(sceKernelGetFreeMemorySize(&info)>=0&&info.size_cdram>0&&
                uint64_t(info.size_cdram)>=uint64_t(rounded)+reserve){
                 uid=sceKernelAllocMemBlock("VitaRecompGxm",SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW,rounded,nullptr);
-                if(uid>=0)bytes=rounded;
+                if(uid>=0){bytes=rounded;in_cdram=true;}
             }
         }
         if(uid<0){
             uint32_t align=type==SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW?cdram_align:4096;
             bytes=(requested+align-1)&~(align-1);
+            in_cdram=type==SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW;
             uid=sceKernelAllocMemBlock("VitaRecompGxm",type,bytes,nullptr);
         }
         check(uid,"gpu allocation");
@@ -224,6 +225,7 @@ class Renderer {
         std::unique_ptr<Block> storage;
         SceGxmTexture texture{};
         uint64_t touched=0;
+        size_t charge=0;
     };
     struct NativeAlias {
         std::weak_ptr<const Texture> source;
@@ -249,10 +251,14 @@ class Renderer {
         return nullptr;
     }
     std::vector<CachedTexture> cache;
-    size_t cache_bytes=0;
+    size_t cache_bytes=0,cache_charge=0,cache_uploads=0,cache_reuses=0;
     uint64_t frame_number=0;
     // Page rounding and at most 64 images must both fit the cache budget.
     static constexpr size_t cache_budget=max_texture_bytes+max_frame_textures*4096;
+    // Charge logical page-rounded images to the established cache limit.
+    // Allow a bounded amount of additional CDRAM-only rounding (never
+    // increase the USER allocation budget).
+    static constexpr size_t cdram_cache_slack=2*1024*1024;
     static size_t allocation_size(const Texture& image){return (texture_storage(image)+4095)&~size_t(4095);}
     static void upload_texture(Block& b,SceGxmTexture& t,const Texture& image){
         auto pitch=texture_pitch(image.width);
@@ -281,17 +287,32 @@ class Renderer {
             auto found=std::find_if(cache.begin(),cache.end(),[&](const auto& t){return t.source.lock()==image;});
             if(found!=cache.end()){descriptors[i+1]=found->texture;continue;}
             size_t bytes=allocation_size(*image);
-            while(cache.size()>=max_frame_textures||cache_bytes+bytes>cache_budget){
+            // Uploads own immutable mapped storage. The prior scene has
+            // completed, so expired weak owners can safely reuse allocations
+            // of the same charge instead of issuing alloc/map/unmap every
+            // frame for streaming video and dynamic textures.
+            auto reusable=std::find_if(cache.begin(),cache.end(),[&](const auto& item){
+                return item.source.expired()&&item.charge==bytes&&item.touched!=frame_number;
+            });
+            if(reusable!=cache.end()){
+                upload_texture(*reusable->storage,reusable->texture,*image);
+                reusable->source=image;reusable->touched=frame_number;
+                descriptors[i+1]=reusable->texture;++cache_reuses;++cache_uploads;continue;
+            }
+            while(cache.size()>=max_frame_textures||cache_charge+bytes>cache_budget){
                 auto old=std::min_element(cache.begin(),cache.end(),[](auto& a,auto& b){return a.touched<b.touched;});
                 if(old==cache.end()||old->touched==frame_number)throw std::runtime_error("GPU texture cache budget");
-                cache_bytes-=old->storage->bytes;cache.erase(old);
+                cache_bytes-=old->storage->bytes;cache_charge-=old->charge;cache.erase(old);
             }
             CachedTexture entry;
-            entry.source=image;entry.touched=frame_number;
-            entry.storage=std::make_unique<Block>(uint32_t(bytes),SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::data,SCE_GXM_MEMORY_ATTRIB_READ);
+            entry.source=image;entry.touched=frame_number;entry.charge=bytes;
+            const size_t cdram_bytes=(bytes+256*1024-1)&~size_t(256*1024-1);
+            const bool prefer_cdram=bytes>=256*1024&&cache_bytes-cache_charge+cdram_bytes-bytes<=cdram_cache_slack;
+            entry.storage=std::make_unique<Block>(uint32_t(bytes),SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::data,SCE_GXM_MEMORY_ATTRIB_READ,prefer_cdram);
             upload_texture(*entry.storage,entry.texture,*image);
             descriptors[i+1]=entry.texture;
-            cache.push_back(std::move(entry));cache_bytes+=bytes;
+            cache_bytes+=entry.storage->bytes;cache_charge+=bytes;cache.push_back(std::move(entry));++cache_uploads;
+
         }
     }
     static SceGxmTextureAddrMode addr(Address a){
@@ -582,6 +603,14 @@ public:
             }
             if(log)std::fprintf(log,"GPU MIXED PROFILES op=%u flat=%02x perspective=%02x\n",i,caps.mixed_flat[i-1],caps.mixed_perspective[i-1]);
         }
+        probe_graph_abi(false,Filter::point);
+        probe_graph_abi(true,Filter::point);
+        probe_graph_abi(false,Filter::linear);
+        probe_graph_abi(true,Filter::linear);
+        // Self-test programs aren't title pipeline entries and must not
+        // occupy the bounded live graph cache.
+        for(auto& p:graph_cache)release_graph(*p);
+        graph_cache.clear();
         if(log){std::fprintf(log,"GPU NATIVE PROFILES clip_uv=%u alpha_cut=%u clip_alpha_cut=%u float_color=%u affine=%u clip_affine=%u dual_mask=%u affine_wide=%u clip_affine_wide=%u dual_flat_mask=%u combine_point=%u combine_point_flat=%u\n",
             unsigned(caps.clip_uv),unsigned(caps.alpha_cut),unsigned(caps.clip_alpha_cut),unsigned(caps.float_color),unsigned(caps.affine_texture),unsigned(caps.clip_affine_texture),unsigned(caps.texture_combine_mask),unsigned(caps.affine_wide),unsigned(caps.clip_affine_wide),unsigned(caps.texture_combine_flat_mask),unsigned(caps.texture_combine_point_mask),unsigned(caps.texture_combine_point_flat_mask));std::fflush(log);}
     }
@@ -907,12 +936,12 @@ public:
         t.current=next;t.valid=true;
     }
     bool submit_graph(const TargetSpec& spec,const NativeGraphPacket& packet,bool depth_valid,
-                      const Frame& source,const Draw& draw){
+                      const Frame& source,const Draw& draw,const std::vector<NativeGraphOracle>* probe_oracle=nullptr){
         finish_pending();prune_aliases();
         auto& p=graph_pipeline(packet);
         if(p.rejected)return false;
         const bool validate=!p.verified||(++p.uses%120==0);
-        auto oracle=validate?native_graph_oracle(source,draw,spec.width,spec.height):std::vector<NativeGraphOracle>{};
+        auto oracle=validate?(probe_oracle?*probe_oracle:native_graph_oracle(source,draw,spec.width,spec.height)):std::vector<NativeGraphOracle>{};
         if(validate&&oracle.size()<16)return false;
         if(!graph_vertices){graph_vertices=&block(sizeof(packet.vertices));graph_indices=&block(6*sizeof(uint16_t));
             constexpr uint16_t order[]={0,1,2,3,4,5};std::memcpy(graph_indices->data,order,sizeof(order));}
@@ -952,19 +981,91 @@ public:
         check(sceGxmEndScene(ctx,nullptr,nullptr),"graph end scene");in_scene=false;pending_scene=true;
         if(validate){
             finish_pending();auto* pixels=static_cast<const uint32_t*>(t.storage[next]->data);
-            unsigned max_error=0;bool diverse=false;uint32_t first=oracle.front().rgba;
+            unsigned max_error=0,mismatches=0;std::array<unsigned,4> lane_error{};bool diverse=false,gpu_diverse=false;uint32_t first=oracle.front().rgba,first_gpu=pixels[size_t(oracle.front().y)*t.pitch+oracle.front().x];
             for(auto& sample:oracle){
                 diverse|=sample.rgba!=first;uint32_t got=pixels[size_t(sample.y)*t.pitch+sample.x];
-                for(unsigned k=0;k<4;++k)max_error=std::max(max_error,unsigned(std::abs(int((got>>(8*k))&255)-int((sample.rgba>>(8*k))&255))));
+                gpu_diverse|=got!=first_gpu;unsigned sample_error=0;
+                for(unsigned k=0;k<4;++k){
+                    unsigned e=unsigned(std::abs(int((got>>(8*k))&255)-int((sample.rgba>>(8*k))&255)));
+                    lane_error[k]=std::max(lane_error[k],e);sample_error=std::max(sample_error,e);
+                }
+                max_error=std::max(max_error,sample_error);
+                if(sample_error>2){
+                    if(probe_log&&mismatches<4)std::fprintf(probe_log,"GPU GRAPH PIXEL xy=%u,%u actual=%08x expected=%08x error=%u\n",sample.x,sample.y,got,sample.rgba,sample_error);
+                    ++mismatches;
+                }
             }
-            if(probe_log){std::fprintf(probe_log,"GPU GRAPH PARITY reads=%u uniform=%u samples=%u error=%u diverse=%u\n",
-                unsigned(packet.reads.size()),packet.uniform_reads,unsigned(oracle.size()),max_error,unsigned(diverse));std::fflush(probe_log);}
+            if(probe_log){std::fprintf(probe_log,"GPU GRAPH PARITY reads=%u uniform=%u samples=%u error=%u diverse=%u gpu_diverse=%u mismatches=%u rgba_error=%u,%u,%u,%u\n",
+                unsigned(packet.reads.size()),packet.uniform_reads,unsigned(oracle.size()),max_error,unsigned(diverse),unsigned(gpu_diverse),mismatches,lane_error[0],lane_error[1],lane_error[2],lane_error[3]);std::fflush(probe_log);}
             if(max_error>2){p.rejected=true;if(!had_target)discard(spec);return false;}
             // A black/flat oracle alone does not certify the shader. On a
             // later diverse draw repeat the parity check before caching.
             p.verified=diverse;
         }
         t.current=next;t.valid=true;return true;
+    }
+    // Actual GXM device/emulator ABI probes, independent of title data.
+    // The dependent case exercises a non-affine query, two raw float2
+    // interpolators, SA constants, VTST, low TEMP, SMP/WDF and PA export.
+    // It locates failures before expensive title shaders are encountered.
+    void probe_graph_abi(bool dependent,Filter filter){
+        const TargetSpec spec{0,8,32,32,32,0};bool passed=false;
+        std::string why;
+        try{
+            Frame frame;auto p=std::make_shared<ProgrammableDraw>();
+            p->pixel=std::make_shared<ShaderProgram>();p->varying_mask=1;
+            Texture tex{4,4,{}};
+            for(unsigned y=0;y<4;++y)for(unsigned x=0;x<4;++x)
+                tex.rgba.push_back((24+53*x)|(uint32_t(17+59*y)<<8)|(uint32_t(31+21*x+27*y)<<16)|(uint32_t(181+13*x+9*y)<<24));
+            p->samplers[0].texture=std::make_shared<const Texture>(std::move(tex));
+            p->samplers[0].filter=filter;p->samplers[0].u=p->samplers[0].v=Address::clamp;
+            for(unsigned j=0;j<4;++j){
+                const float x=float(j&1),y=float(j>>1);
+                ShaderVertex v{{2*x-1,1-2*y,.5f,1},{}};
+                v.varying[0]={.07f+.83f*x,.09f+.81f*y,.21f+.37f*x,.17f+.43f*y};
+                p->vertices.push_back(v);frame.vertices.emplace_back();
+            }
+            frame.indices={0,1,2,2,1,3};
+            Draw d{0,6,Material::color,Blend::opaque,false};d.depth=Depth::always;d.programmable=p;
+            frame.draws={d};
+            using O=FragmentPlan::Op;FragmentPlan g;g.color_mask=g.possible_color_mask=15;
+            auto node=[&](O op,uint16_t a=0,uint16_t b=0,uint16_t c=0,float val=0){
+                g.nodes.push_back({op,a,b,c,val});return uint16_t(g.nodes.size()-1);
+            };
+            auto u=node(O::input,0),v=node(O::input,1);
+            auto c=node(O::literal,0,0,0,.75f),bias=node(O::literal,0,0,0,.125f);
+            g.fetches.push_back({0,uint8_t(filter),uint8_t(filter),false,0,0});
+            auto first=node(O::sample,u,v,0),s=first;
+            if(dependent){
+                auto u2=node(O::input,2),v2=node(O::input,3);
+                auto r=node(O::sample_lane,first,0);
+                g.fetches.push_back({0,uint8_t(filter),uint8_t(filter),false,0,0});
+                s=node(O::sample,node(O::mul,r,u2),v2,1);
+            }
+            for(unsigned i=0;i<4;++i)g.color[i]=node(O::sample_lane,s,uint16_t(i));
+            g.color[0]=node(O::add,node(O::mul,g.color[0],c),bias);
+            if(dependent)g.color[2]=node(O::select_gt,node(O::sub,g.color[0],g.color[1]),g.color[2],g.color[1]);
+            auto packet=compile_native_graph_plan(frame,d,g,32,32,&why);
+            if(packet&&bool(packet->dependent_reads)==dependent&&(!dependent||packet->varying_pairs==2)){
+                ShaderBindings b{};b.context=p.get();
+                b.texture_fetch=[](const void* ctx,unsigned slot,float u,float v,int mag,int min,bool unnorm,float ox,float oy){
+                    FragmentPlan::Fetch f{uint8_t(slot),uint8_t(mag),uint8_t(min),unnorm,ox,oy};
+                    return native_graph_uniform_sample(*static_cast<const ProgrammableDraw*>(ctx),f,u,v);
+                };
+                std::vector<NativeGraphOracle> oracle;std::vector<float> scratch;
+                for(unsigned y=3;y<29;y+=4)for(unsigned x=3;x<29;x+=4){
+                    float u=(x+.5f)/32.f,v=(y+.5f)/32.f;
+                    ShaderVaryings in{};in[0]={.07f+.83f*u,.09f+.81f*v,.21f+.37f*u,.17f+.43f*v};
+                    auto rgba=g.evaluate(b,in,scratch);uint32_t pixel=0;
+                    for(unsigned lane=0;lane<4;++lane)pixel|=uint32_t(std::clamp(rgba[lane],0.f,1.f)*255.f+.5f)<<(8*lane);
+                    oracle.push_back({x,y,pixel});
+                }
+                passed=submit_graph(spec,*packet,false,frame,d,&oracle);
+                if(!passed)why="patch/parity";
+            }else if(packet)why="unexpected shader tier/iterator count";
+        }catch(const std::exception& e){if(in_scene)throw;why=e.what();}
+        if(find(spec))discard(spec);
+        if(probe_log){std::fprintf(probe_log,"GPU GRAPH ABI PROBE tier=%s filter=%u pass=%u reason=%s\n",dependent?"dependent":"independent",unsigned(filter),unsigned(passed),passed?"ok":why.c_str());std::fflush(probe_log);}
     }
     bool try_graph(const TargetSpec& spec,const NativeGraphPacket& packet,bool depth_valid,const Frame& source,const Draw& draw){
         bool had_target=find(spec)!=nullptr;
@@ -1020,6 +1121,15 @@ public:
         return result;
     }
     size_t native_resolve_samples()const noexcept{return alias_samples;}
+    void report_texture_cache(FILE* log)const{
+        size_t user=0,cdram=0,expired=0;
+        for(const auto& t:cache){
+            (t.storage->in_cdram?cdram:user)+=t.storage->bytes;
+            if(t.source.expired())expired+=t.storage->bytes;
+        }
+        std::fprintf(log,"GPU NATIVE CACHE user=%u cdram=%u expired=%u logical=%u uploads=%u reused=%u\n",
+            unsigned(user),unsigned(cdram),unsigned(expired),unsigned(cache_charge),unsigned(cache_uploads),unsigned(cache_reuses));
+    }
     void present_target(const TargetSpec& spec){
         auto t=find(spec);
         if(!t||!t->valid)throw std::invalid_argument("unknown present target");
@@ -1112,7 +1222,7 @@ struct GxmBackend::Impl {
                 (unsigned long long)lower_us,(unsigned long long)cpu_us,(unsigned long long)native_us,
                 unsigned(shadow.replay_hits()),unsigned(shadow.replay_misses()),unsigned(shadow.replay_bytes()),unsigned(lattice_draws),unsigned(depth_write_only),preview_factor,unsigned(preview_draws),(unsigned long long)preview_us);
             std::fprintf(log,"GPU GRAPH attempts=%u compiled=%u draws=%u dependent_compiled=%u dependent_draws=%u us=%llu\n",unsigned(graph_attempts),unsigned(graph_compiled),unsigned(graph_draws),unsigned(graph_dep_compiled),unsigned(graph_dep_draws),(unsigned long long)graph_us);
-            std::fflush(log);
+            renderer.report_texture_cache(log);std::fflush(log);
         }
     }
     explicit Impl(void* p,FILE* log):restore(p){

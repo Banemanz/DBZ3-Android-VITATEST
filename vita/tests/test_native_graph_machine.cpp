@@ -19,25 +19,61 @@ using Reg=u::RegisterRef;
 using Samples=std::array<ShaderVec,native_graph_max_reads>;
 namespace {
 void require(bool b,const char* msg){if(!b)throw std::runtime_error(msg);}
-struct Machine {
-    std::array<float,128> pa{},sa{},temp{};
-    bool predicate=false;
-    const std::array<float,128>& readbank(Bank b)const{
-        if(b==Bank::Temp)return temp;
-        if(b==Bank::PrimaryAttribute)return pa;
-        if(b==Bank::SecondaryAttribute)return sa;
-        throw std::runtime_error("unexpected native source bank");
+// Independent parser and execution of the vertex passthrough. In particular
+// assert the actual output count byte, which the Vita3K translator doesn't use
+// but compiled SGX profiles include.
+void check_vertex(const NativeGraphPacket& p){
+    vsc::gxp::ProgramView view(p.vs.data(),p.vs.size());
+    const unsigned regs=4+2*p.varying_pairs;
+    require(view.valid()&&view.type()==vsc::gxp::ProgramType::Vertex&&view.primary_register_count()==regs,"vertex register count");
+    const auto iface=view.varyings();
+    require(iface.size>=32&&iface.data[19]==regs,"vertex output scalar count");
+    uint32_t coords;std::memcpy(&coords,iface.data+20,4);
+    for(unsigned i=0;i<p.varying_pairs;++i)require(((coords>>(3*i))&7)==1,"vertex float2 output mapping");
+    require(view.parameter_count()==p.varying_pairs+1,"vertex parameter count");
+    const auto code=view.primary_program();
+    for(unsigned i=0;i<view.parameter_count();++i){
+        vsc::gxp::ParameterView param{};
+        require(view.parameter(i,param)&&param.category==0&&param.component_count==(i?2:4)&&param.resource_index==(i?4+2*(i-1):0),"vertex attribute layout");
     }
-    std::array<float,128>& writebank(Bank b){
-        if(b==Bank::Temp)return temp;
-        if(b==Bank::PrimaryAttribute)return pa;
-        throw std::runtime_error("unexpected native destination bank");
+    for(const auto& vertex:p.vertices){
+        std::array<float,32> pa{},out{};
+        std::copy(vertex.position.begin(),vertex.position.end(),pa.begin());
+        std::copy_n(vertex.uv.begin(),2*p.varying_pairs,pa.begin()+4);
+        bool emitted=false;
+        for(size_t i=0;i<code.size;i+=8){
+            uint64_t w;std::memcpy(&w,code.data+i,8);
+            auto ctrl=u::classify_control(w);
+            if(ctrl==u::ControlClass::Phase||ctrl==u::ControlClass::Nop)continue;
+            if(ctrl==u::ControlClass::Emit){emitted=true;break;}
+            u::VmovSemantic mov{};
+            require(u::decode_vmov_semantic(w,&mov)&&mov.src.bank==Bank::PrimaryAttribute&&mov.dst.bank==Bank::Output&&mov.dest_mask==3&&mov.swizzle==4&&mov.predicate==u::Predicate::Always,"vertex passthrough instruction");
+            for(unsigned k=0;k<2;++k)out.at(2*mov.dst.num+k)=pa.at(2*mov.src.num+k);
+        }
+        require(emitted&&std::equal(pa.begin(),pa.begin()+regs,out.begin()),"vertex machine output mismatch");
+    }
+}
+struct Machine {
+    std::array<float,128> pa{},sa{};
+    std::array<float,80> temp{};
+    unsigned declared_temp=0;
+    bool predicate=false;
+    float scalar(Bank b,unsigned index)const{
+        if(b==Bank::Temp){require(index<declared_temp,"TEMP read exceeds declared register file");return temp.at(index);}
+        if(b==Bank::PrimaryAttribute)return pa.at(index);
+        if(b==Bank::SecondaryAttribute)return sa.at(index);
+        throw std::runtime_error("unexpected native source bank");
     }
     float get(Reg r,unsigned channel)const{
         if(channel>=4){constexpr float c[]={0,1,2,.5f};return c[channel-4];}
-        return readbank(r.bank).at(2*r.num+channel);
+        return scalar(r.bank,2*r.num+channel);
     }
-    void set(Reg r,unsigned c,float x){writebank(r.bank).at(2*r.num+c)=x;}
+    void set(Reg r,unsigned c,float x){
+        const unsigned index=2*r.num+c;
+        if(r.bank==Bank::Temp){require(index<declared_temp,"TEMP write exceeds declared register file");temp.at(index)=x;}
+        else if(r.bank==Bank::PrimaryAttribute)pa.at(index)=x;
+        else throw std::runtime_error("unexpected native destination bank");
+    }
     bool enabled(u::Predicate p)const{
         if(p==u::Predicate::Always)return true;
         if(p==u::Predicate::P0)return predicate;
@@ -49,6 +85,8 @@ struct Machine {
                   const std::function<ShaderVec(unsigned,float,float)>& fetch={}){
         auto load32=[&](size_t off){uint32_t v;require(off+4<=p.ps.size(),"GXP field bounds");std::memcpy(&v,p.ps.data()+off,4);return v;};
         auto load16=[&](size_t off){uint16_t v;require(off+2<=p.ps.size(),"GXP field bounds");std::memcpy(&v,p.ps.data()+off,2);return v;};
+        declared_temp=load32(0x34);
+        require(declared_temp&&declared_temp<=temp.size()&&declared_temp==2*p.temp_pairs,"GXP TEMP declaration exceeds translator limits");
         const auto varying=0x2c+load32(0x2c);
         const auto desc=varying+16+load32(varying+16);
         require(load16(varying+12)==p.varying_pairs,"varying count");
@@ -88,6 +126,7 @@ struct Machine {
                 require(((w>>46)&3)==3&&((w>>42)&3)==1&&((w>>40)&3)==0&&((w>>30)&3)==3,"dependent instruction ABI");
                 const auto dest=(w>>21)&127,coord=2*((w>>14)&127),sa_index=2*((w>>7)&127);
                 auto slot=sampler_slot.at(sa_index);require(slot>=0,"SMP state relocation");
+                require(coord+1<declared_temp&&dest+3<declared_temp,"SMP register file bounds");
                 auto rgba=fetch(unsigned(slot),temp.at(coord),temp.at(coord+1));
                 require(i+16<=words.size,"wait after sample bounds");uint64_t wait;std::memcpy(&wait,words.data+i+8,8);
                 require(wait==0xf920000000000000ull,"SMP DRC wait");
@@ -96,7 +135,7 @@ struct Machine {
             u::VmovSemantic mov{};
             if(u::decode_vmov_semantic(w,&mov)){
                 if(!enabled(mov.predicate))continue;
-                ShaderVec v{};for(unsigned k=0;k<4;++k)v[k]=get(mov.src,mov.swizzle<4?mov.swizzle:k);
+                ShaderVec v{};for(unsigned k=0;k<4;++k)if(mov.dest_mask&(1u<<k))v[k]=get(mov.src,mov.swizzle<4?mov.swizzle:k);
                 for(unsigned k=0;k<4;++k)if(mov.dest_mask&(1u<<k))set(mov.dst,k,v[k]);
                 continue;
             }
@@ -104,7 +143,7 @@ struct Machine {
             if(u::decode_v32nmad_semantic(w,&alu)){
                 if(!enabled(alu.predicate))continue;
                 ShaderVec v{};
-                for(unsigned k=0;k<4;++k){
+                for(unsigned k=0;k<4;++k)if(alu.dest_mask&(1u<<k)){
                     float a=get(alu.src1,unsigned(alu.src1_swizzle.c[k])),b=get(alu.src2,unsigned(alu.src2_swizzle.c[k]));
                     if(alu.src1_absolute)a=std::abs(a);
                     if(alu.src1_negative)a=-a;
@@ -138,7 +177,8 @@ struct Machine {
             u::VpckSemantic pack{};
             if(u::decode_vpck_semantic(w,&pack)){
                 require(pack.dest_mask==15&&pack.dst.bank==Bank::PrimaryAttribute&&pack.dst.num==0&&
-                    pack.src_format==u::PackFormat::F32&&pack.dst_format==u::PackFormat::F16,"native output ABI");
+                    pack.src_format==u::PackFormat::F32&&pack.dst_format==u::PackFormat::F16&&
+                    pack.components[0]==0&&pack.components[1]==1&&pack.components[2]==2&&pack.components[3]==3,"native output ABI");
                 // Compare pre-F16 values: this test checks actual machine
                 // operand selection, liveness, predicates and arithmetic.
                 return {get(pack.src1,0),get(pack.src1,1),get(pack.src2,0),get(pack.src2,1)};
@@ -178,6 +218,7 @@ int main(int argc,char** argv){
         }
         std::string reason;auto packet=compile_native_graph_plan(frame,d,graph,640,480,&reason);
         if(!packet)throw std::runtime_error("graph compile: "+reason);
+        check_vertex(*packet);
         std::mt19937 random(121);std::uniform_real_distribution<float> dist(0,1);
         for(unsigned n=0;n<512;++n){
             Samples samples{};for(auto& s:samples)for(auto& x:s)x=dist(random);
@@ -199,6 +240,7 @@ int main(int argc,char** argv){
         dependent.color[3]=special(O::fract,special(O::mul,dependent.color[3],positive));
         auto native_dep=compile_native_graph_plan(frame,d,dependent,640,480,&reason);
         if(!native_dep)throw std::runtime_error("dependent graph compile: "+reason);
+        check_vertex(*native_dep);
         require(native_dep->dependent_reads==9&&native_dep->reads.size()==1&&native_dep->varying_pairs==1,"dependent graph sampler reuse");
         auto sample=[](unsigned slot,float u,float v){
             require(slot==0,"sampler slot");
@@ -256,7 +298,7 @@ int main(int argc,char** argv){
         for(unsigned k=0;k<4;++k)require(std::abs(expected[k]-got[k])<=2e-6f,"uniform folded ALU mismatch");
         auto unsupported=graph;unsupported.nodes[unsupported.color[0]].op=O::sin;
         require(!compile_native_graph_plan(frame,d,unsupported,640,480),"unsupported opcode should fail closed");
-        std::cout<<"NATIVE GRAPH MACHINE: 512 independent and 512 dependent nine-query differential cases passed; GXP descriptors and sampler relocations verified; uniform folded; unsupported rejected\n";
+        std::cout<<"NATIVE GRAPH MACHINE: 512 independent and 512 dependent nine-query differential cases passed; GXP vertex/fragment descriptors, TEMP bounds and sampler relocations verified; uniform folded; unsupported rejected\n";
         return 0;
     }catch(const std::exception& e){std::cerr<<"NATIVE GRAPH MACHINE FAIL: "<<e.what()<<"\n";return 1;}
 }

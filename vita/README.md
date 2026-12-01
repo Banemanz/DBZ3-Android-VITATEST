@@ -2179,3 +2179,29 @@ scene versus display-wait timing breakdown to identify the next cluster.
 See `new chat/VITA_ARCHITECTURE_INDEX.md` for source references, architecture
 boundaries, and continued large-pass plan. No FPS or physical GPU parity
 claim until owner testing.
+
+## M44 — shader execution ABI, bounded register file, native texture reuse
+
+M43 owner trace through frame 526 proved 114 dependent emissions and zero
+successful native graph draws at frame 510; two shader families patched,
+then both failed sampled RGBA parity with error 255. Software submission
+still consumed 1.3s/frame. M44 fixes a concrete translator ABI violation:
+the pinned Vita3K SPIR-V translator allocates only 80 scalar TEMP
+registers, whereas M43 reserved TEMP96–103. Four low pairs now stage
+sampling/comparison/export; live graph allocation never exceeds 40
+pairs, and GXP declares the actual aligned high-water mark. Vertex output
+scalar count is explicitly encoded. Host regression asserts vertex
+passthrough, fragment TEMP declaration/access bounds, SMP placement and
+sampler layout. The original reference and transactional fallback stay
+mandatory.
+
+Startup synthetic GXM parity probes exercise independent/dependent
+texture paths with point and linear filters, constants, ALU, raw
+interpolators, dependent SMP/WDF and export. New log fields provide exact
+sampled pixel actual/expected values, lane error maxima, mismatches and
+GPU diversity. The native texture cache uses bounded CDRAM residency for
+larger mapped copies and safely reuses expired owners' allocations only
+after a scene is retired; logical cache limit is unchanged and CDRAM
+rounding slack is limited to 2 MiB. USER fallback retained.
+See `new chat/VITA_ARCHITECTURE_INDEX.md` for pinned references and next
+measured work. No private executable/asset/shader source is committed.

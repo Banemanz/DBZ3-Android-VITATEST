@@ -132,6 +132,8 @@ bool valid_desc(const ProgramImage &image) {
         return false;
     if (image.secondary_instruction_count && !image.secondary_instructions)
         return false;
+    if (image.dependent_sampler_count > 64 || (image.dependent_sampler_count && !image.dependent_samplers))
+        return false;
     if (image.container_count && !image.containers)
         return false;
     if ((image.sampler_query_info_count && !image.sampler_query_info) ||
@@ -166,6 +168,7 @@ struct Layout {
     size_t primary_off = 0;
     size_t literals_off = 0;
     size_t aux_off = 0;
+    size_t dependent_samplers_off = 0;
     size_t containers_off = 0;
     size_t parameters_off = 0;
     size_t sampler_query_off = 0;
@@ -270,6 +273,8 @@ bool compute_layout(const ProgramImage &image, Layout &l) {
     if (!mul_size(image.literal_count, kLiteralSize, bytes) || !add_size(cursor, bytes)) return false;
     l.aux_off = cursor;
 
+    l.dependent_samplers_off = cursor;
+    if (!mul_size(image.dependent_sampler_count, 4, bytes) || !add_size(cursor, bytes)) return false;
     l.containers_off = cursor;
     if (!mul_size(image.container_count, kContainerSize, bytes) || !add_size(cursor, bytes)) return false;
 
@@ -339,8 +344,13 @@ bool write_program(const ProgramImage &image, uint8_t *output, size_t capacity,
     if (!put_rel32(output, kOffLiterals, l.literals_off)) return false;
     binary::store<uint32_t>(output, kOffUniformBufferCount, 0);
     if (!put_rel32(output, kOffUniformBuffers, l.parameters_off)) return false;
-    binary::store<uint32_t>(output, kOffDependentSamplerCount, 0);
-    if (!put_rel32(output, kOffDependentSamplers, l.aux_off)) return false;
+    binary::store<uint32_t>(output, kOffDependentSamplerCount, static_cast<uint32_t>(image.dependent_sampler_count));
+    if (!put_rel32(output, kOffDependentSamplers, l.dependent_samplers_off)) return false;
+    for (size_t i=0;i<image.dependent_sampler_count;++i) {
+        const auto& d=image.dependent_samplers[i];
+        binary::store<uint16_t>(output,l.dependent_samplers_off+i*4,d.resource_index_layout_offset);
+        binary::store<uint16_t>(output,l.dependent_samplers_off+i*4+2,d.sa_offset);
+    }
     binary::store<uint32_t>(output, kOffTextureDependentSamplerCount, 0);
     if (!put_rel32(output, kOffTextureDependentSamplers, l.aux_off)) return false;
     if (!put_rel32(output, kOffContainers, l.containers_off)) return false;

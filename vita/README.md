@@ -2131,3 +2131,51 @@ fail-closed checks, Python 11, ARM math 124584, native backing shim
 pass. Private ARM EABI hard-float VPK verified with 45 AOT objects,
 17 explicit traps, SFO ATTRIBUTE2=12, title VRTP00001 and archive CRC.
 No physical Vita or Vita3K verification in this environment.
+
+## M43 — dependent sampling and native shader family expansion
+
+The owner's M42 frame-750 trace showed 364 graph attempts, zero compiled,
+zero draws. The 640x480 opaque nine-fetch pass rejected dynamic/nonaffine
+coordinates. Submission averaged 1322816us of a 1845468us wall frame.
+M43 replaces the affine-only constraint with a second generic GXP tier:
+interpolate original live F32 varying lanes, compile scalar DAG operations
+and perform dependent 2D texture fetches on the GPU itself. The independent
+query path remains faster where proven affine. This is not a per-title
+shader fix or a preview quality reduction.
+
+Native dependent texture-state bindings are deduplicated, up to 16
+resource slots/16 guest fetches, no more than nine packed varying pairs,
+with secondary attribute budget bounds. Draw-uniform samples and
+constant operations are still folded using the reference sampler. Native
+USSE SMP uses F32 results, paired-coordinate and state registers, scalar
+destination numbering, DRC0 completion wait; sample lane aliases hold the
+parent allocation until last use. Container 19 and four per-texture
+state relocation entries are emitted by the extended local GXP writer.
+The descriptor iterator offset crosses the interface block; corrected
+multi-query and raw varying layout and added byte-level metadata tests.
+The bounded ALU family expands to fractional/floor, reciprocal square
+root, square root, exp2 and log2; positive finite intervals are required
+for exceptional-domain operations. No guest NaN/Inf semantics are
+silently replaced. The device patcher/parity gate, immutable generations,
+and reference fallback remain mandatory. This tier still requires full
+coverage, full-color opaque depth-independent geometry, so it is not
+arbitrary draw/vertex shader support.
+
+On the same owner-local corpus and identical synthetic bindings:
+M42 14/74 emitted; M43 47/74 emitted (32 dependent). With the observed
+varying mask=1 and dynamically varying four lanes M43 51/74, including
+the sole nine-fetch graph via dependent SMP. Data is aggregate only;
+owner-local XEX, decoded PE, shader words and AOT generated sources stay
+out of git. Remaining normal-binding rejects: 15 state/query coverage,
+12 exceptional/unproven log2 domains. Emission != device parity.
+
+M43 host checks: 291/291 runtime, 551/551 graphics/loader, 512 independent
+plus 512 dependent differential tests, GXP iterator/sampler metadata
+checks, eleven Python tests, 124584 ARM math tests and native backing
+shim. Optional test-native-graph-machine argument emits paired synthetic
+host reference / emitted-machine images, not game or Vita3K screenshots.
+The device report adds dependent_compiled/dependent_draws and a scanout
+scene versus display-wait timing breakdown to identify the next cluster.
+See `new chat/VITA_ARCHITECTURE_INDEX.md` for source references, architecture
+boundaries, and continued large-pass plan. No FPS or physical GPU parity
+claim until owner testing.

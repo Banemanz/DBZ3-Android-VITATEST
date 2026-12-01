@@ -1,0 +1,198 @@
+# Vita native architecture: source-of-truth index (M43)
+
+Read this before rediscovering the stack. This document maps decisions to
+specific implementation files and pinned external references. Read the
+chronological `VITA_HANDOFF.md` only for milestone history. Private title
+inputs, generated code, object files, VPKs and shader words must never be
+committed, attached to the public PR or made part of CI.
+
+## Measured baseline and priorities
+
+M42 owner log (750 frames, opening movie): 364 native graph attempts, zero
+compiled/drawn; first rejection `dependent/nonaffine coordinate`. Movie
+draw is 640x480, six indices, four vertices, opaque full target, no depth
+write, 43 ops, nine fetches, varying_mask=1, one sampler, no discard; do
+not hardcode its ID or assume its uniforms/coordinates are constant.
+At frame 750 rolling averages: draw preparation 182510us, submission
+1322816us, resolve 5110us, scanout 204580us, explicit GPU wait 115073us,
+wall 1845468us. These timers are not necessarily mutually exclusive.
+At frame 720 heap used 38483552 bytes, free USER 19677184 bytes, CDRAM
+100139008 bytes. The title allocation failure was not retested by this
+log. M42 is effectively still a software fragment renderer for the movie.
+
+Priority order and gates:
+
+1. **Shader backend cluster.** Native GXP from generic Xenos IR, including
+   dependent texture sampling, dynamic interpolation, special maths,
+   liveness, native vertex translation and later arbitrary geometry.
+   M43 extends first three; retain exact fallback and device oracle.
+   Success = dependent_compiled and dependent_draws both rising, parity
+   error <=2/255, CPU draw count flattening; no unsupported shader forced
+   to render incorrect color. Native compiler output is not device parity.
+2. **Resource lifetime/transfer cluster.** Keep immutable native texture
+   and color generations in GPU memory, convert once, correct layouts
+   and swizzles, deduplicate samplers. Avoid CPU readbacks/copies when
+   EDRAM resolve is never CPU-observed. Do not skip guest-memory
+   comparisons until write tracking covers every direct generated
+   access and all DMA writes. Track per-pool allocations, fingerprints,
+   ownership, fence/epoch and exact guest-visible byte layout.
+3. **High-level D3D seam.** Android Renut already identifies guarded
+   D3D hooks (27/29) and offline shader inventory. Implement target-
+   validated entry guards and generic resource/state/draw mapping with
+   a PM4 fallback. Don't import Vulkan or D3D12 itself to Vita. Work in
+   this seam can bypass guest D3D implementation, PM4 and repeated
+   decode; preserve guest-visible fences, counters and resource destruction.
+4. **Submission and synchronization cluster.** Separate CPU preparation,
+   queue/finish, render and scanout waits. Use immutable buffers per
+   in-flight scene and release only after the fence proves completion.
+   M43 adds scanout phase timings, not a speculative removal of fences.
+   Preserve direct scanout and scaler geometry; avoid callback-thread
+   regressions. Prefer scene batching, state-diffing and GPU-to-GPU copies.
+5. **AOT/CPU cluster.** Profile scheduler / instruction count separately;
+   replace high-frequency guest APIs at validated boundaries, preserve
+   PPC/ARM ABI and guest endian semantics. Existing instrumented AOT
+   is a foundation, not an excuse to execute guest GPU work on the CPU.
+   Use selective optimization and private batch compilation, not
+   indiscriminate -O3 on all generated functions.
+6. **Assets (later).** SDK explicitly has UBC1, UBC2, UBC3, UBC4, UBC5
+   and PVRT/PVRTII formats. Try retaining compatible BC compressed
+   payloads and retile/endian-correct once, with native format parity,
+   not universal PVRTC recompression. Conversion is owner-local and
+   version-keyed, lossless where feasible. Consider separate texture
+   metadata/cache rather than editing originals. Never ship title assets.
+
+## Local implementation map
+
+| Layer | Files to open first | Boundary / invariants |
+|---|---|---|
+| CPU and local static recomp | `vita/src/local_aot.cpp`, `tools/vita/{prepare_codegen,instrument_codegen}.py`, `vita/src/guest_scheduler.cpp` | AOT private; scheduler/guest ABI; imports and explicit traps |
+| Kernel and memory | `guest_memory.cpp`, `kernel_memory.cpp`, `kernel_pool.cpp`, `kernel_abi.cpp` in vita/src | guest endian, 32-bit addr, page permissions, native memblocks, never assume physical totals are app pool |
+| Guest GPU command frontend | `gpu_ring.cpp`, `graphics_device.cpp`, `edram.cpp` | PM4 packet order, hazards, resolve semantics, exact scanout layout |
+| Translation/fetch | `xenos_draw.cpp`, `xenos_fetch.cpp`, `xenos_shader.cpp`, `xenos_program.cpp` | guest tiling/endian/swizzle; validated shaders; FragmentPlan DAG and reference scalar/NEON |
+| Native lowering | `native_lower.cpp`, `native_graph.cpp`, `include/vita_recomp/native_graph.hpp` | fixed-material fast path first, independent or SMP graph, fail closed |
+| GXP serializer/ISA | `vita/third_party/open-shacccg/{gxp,usse}` | portable words + relative-offset descriptors, sampler state, shader patcher lifetime |
+| GXM submission | `gxm_renderer.cpp` | cached patcher handles, immutable native target generations, parity, alias views and texture upload, scene completion |
+| Tests | `vita/tests/test_native_graph_machine.cpp`, `test_loader.cpp`, `self_test.cpp` | machine-code arithmetic differential, actual GXP ABI parser, renderer and reference fixtures; no guest shaders in tests |
+| Audits/build | `tools/vita/{audit-native-graph.cpp,audit-shader-coverage.py,test-host.sh,build-probe.sh,compile-generated-audit.sh}` | owner-local corpus aggregates only, private output; repeat synthetic vs varying dynamic bindings |
+
+## Pinned external references — use the source, not AI summaries
+
+- **Android fork:** current source PR
+  https://github.com/Banemanz/DBZ3-Android-VITATEST/pull/1 .
+  Local files `docs/renut/HOOKMAP_BUDOKAI.md`,
+  `tools/renut/budokai_hook_map.py`, `tools/renut-shaders.sh`,
+  `cmake/renut.cmake`, `app/src/main/cpp/renut/renut_glue.cpp`,
+  `app/src/main/cpp/android_hooks.cpp`, `patches/renut/0200*`
+  are the higher-level D3D bridge and offline shader inventory. Hookmap
+  documents device layout and FNV guard over function prologues. Do not
+  run an unguarded hook or assume foreign game addresses. The mod/texture
+  subsystem already has pack support (TexturePacks.kt, upstream
+  MODDING_README) but is not the right first bottleneck.
+- **Original parent:** https://github.com/novapowers0/DBZ-Budokai-3-HD-Collection/tree/1dad0c628153ec9b68659a8cf26f6f28ee88e60f .
+  Compare its `patches/rexglue-sdk/src/graphics` texture/render target
+  caches, shader translator/memexport, and texture replacement seams.
+- **ReXGlue:** https://github.com/rexglue/rexglue-sdk/tree/v0.10.0
+  (pinned f5337cdc947ff6d4c4196737e2c807a48f2a1fc2; check exact `git rev-parse HEAD` when
+  restoring). `src/graphics/pipeline/shader/translator.cpp`,
+  `spirv_translator_{alu,fetch,rb}.cpp`,
+  `src/graphics/pipeline/texture/cache.cpp`,
+  `src/graphics/vulkan/{command_processor,render_target_cache,texture_cache}.cpp`.
+  Semantics and resource ordering, not an ARM driver.
+- **Vita3K:** https://github.com/Vita3K/Vita3K/tree/ba1e77e529da011638e421e5093e61e10361a08a .
+  `vita3k/gxm/include/gxm/types.h` (GXP header and descriptors),
+  `vita3k/shader/src/gxp_parser.cpp` (container19 / dependent sampler
+  state), `spirv_recompiler.cpp` (iterator/query PA placement),
+  `usse_translator_entry.cpp` (opcode bit diagrams),
+  `translator/texture.cpp` (SMP F32 result, coord/state banks),
+  `translator/alu.cpp` (VFRC = src1 - floor(src2)).
+  Reimplement the observed ABI independently; no GPL source imported.
+- **open-shacccg:** https://github.com/frangarcj/open-shacccg/tree/26da8ebc44717147d002c60d4a80cd6604aace7f .
+  MIT compact writer and semantic ALU subset already vendored.
+  `research/BACKEND_COVERAGE.md` distinguishes a prefetch pseudo-op
+  from true fragment SMP. M43 extends local writer; don't overwrite it
+  with upstream blindly. The project is not yet a complete compiler.
+- **Independent public GXP evidence:** https://github.com/xmoezzz/siglus_rs/tree/88f9cee3c65061c90e42f3d39bbc4e804644903f
+  under `crates/siglus_scene_vm/src/render/vita/shaders/gxp`, especially
+  emote_f, plain_f and wipe_f. Read metadata/instruction fields for
+  comparison; do not copy binary programs or game resources into ours.
+  Confirmed per-sampler four scalar SA relocation words, base container
+  19 and offset 2, F32 SMP 2D, WDF DRC0, iterator descriptor starts at
+  interface+20. Emote uses multiple raw F32 interpolators.
+- **SGX research:** https://github.com/The1TrueJoe/powervr_sgx/tree/56317ab9f26e60a8b6c17a1a29b2c3fffad783ea
+  `docs/ISA.md` SMP/WDF, caution SGX545 evidence is not SGX543
+  proof; cross-check with Vita fixtures. Supplemental SGX543
+  https://scarletnx.github.io/manual/usse/ ; actual architecture
+  docs/decoder semantics only, avoid treating speculative summaries as
+  hardware measurements.
+- **Melee Vita:** https://github.com/zm2283145/melee-Vita/tree/68f828b9099e863a353c18f74b28e91501c06b85 .
+  `platforms/vita/game/gx_render.c` (GXM state epoch, compare-before-
+  set, shader/texture state, framebuffer copy), `gxm_game.c` (native
+  render queue, present and diagnostic-only GxmFinish), ROADMAP.md.
+  Apply generic resource/state/fence patterns; GX/TEV semantics are
+  not Xenos. Not a direct replacement for our shader compiler.
+- **VitaSDK:** inspect pinned installed `psp2/gxm.h`,
+  `psp2/kernel/sysmem.h`, `psp2/display.h` for exact signatures,
+  compressed formats, memory budget API. libvita2d pinned
+  a8f15ab09d5233f0a4e4ad0e8f6ade0da888cbed provides public basic GXP
+  samples. libvita2d is reference, not the guest backend.
+- **Community knowledge index:** https://github.com/Syscallh00k/PS-Vita-Ai-knowledge-Skills/tree/main .
+  See M42 handoff audit: useful discovery map, not validated technical
+  authority. Check SDK signatures and sources; no external skills or
+  unverified snippets installed.
+
+## M43 GPU ABI notes (avoid repeating reverse engineering)
+
+- Preserve the vertex output Position + packed float2 TEXCOORD pairs.
+  The fragment iterator's descriptor pointer is relative to the
+  interface word at +16, points to +20. A 16-byte descriptor crosses the
+  32-byte interface; for N records the final 4 bytes are serialized in
+  the 8-byte extension. M42's additional record offsets were shifted
+  by four bytes; correct both independent and dependent tiers.
+- Raw F32 vec2 descriptors: input id i<<12, format/component count,
+  size 0x10, texcoord query nibble 0xf; final descriptor bit 25 set.
+  Independent F32 texture query: resource/texcoord i, size 0xc0,
+  component info 0x30. PA count = 2*N or 4*N depending on tier.
+- SMP: explicit F32 2D, implicit LOD, TEMP paired coordinate, SA
+  texture-state bank, 4 consecutive *scalar* temp destination
+  registers, DRC0; WDF 0xf920000000000000. Relocate source1 after the
+  uniform constant count is known; source1 encoding is paired
+  (state/2), destination is scalar. All four state layout entries
+  exist per resource even if Vita3K only needs the base slot.
+- Dedup distinct texture/filter/address state, not merely slot id.
+  Stable immutable snapshots. Shader cache key includes GXP code and
+  dimensions/sampler state; runtime constants aren't baked as GXP IDs.
+- Range proof, uniform-only fold, register limits, supported ops, full
+  coverage, no depth/alpha/blend/discard, patch check and sampled
+  numerical oracle are separate gates. Never disable the oracle to
+  make FPS look better. Pipeline rejection preserves prior target.
+- New log `GPU GRAPH ... dependent_compiled= ... dependent_draws=`;
+  `GPU SCANOUT PHASE ... avg_scene_us= ... avg_display_wait_us=`.
+  This separates actual device execution from GXP generation and
+  helps determine next resource/queue change.
+
+## Private rebuild map
+
+Pinned VitaSDK archive and ReXGlue v0.10.0 host CLI, source checkout,
+libmspack/simde/FFmpeg submodules, libvita2d fixture revision.
+Owner XEX only, no generated source/object in public tree.
+`rexglue codegen dbz3_manifest.toml` in local isolated owner working
+dir -> prepare_codegen.py -> instrument_codegen.py -> compile-generated-audit.sh
+(45 ARMv7 object files, 17 explicit import traps in previous build).
+`build-xma-codec.sh vita` pinned FFmpeg, then `build-probe.sh` with
+VITA_LOCAL_AOT_OBJECT_DIR and VITA_XMA_FFMPEG. Keep the matching private
+ELF/map for fault resolution; only VPK for emulator test. SFO
+ATTRIBUTE2=12, VRTP00001. Host tests with VITA_REXSDK and VITA_HOT_OPT=3.
+Check final ELF ARM hard-float and ZIP CRC, never claim emulator test
+from host reference screenshots.
+
+## M43 measured compiler coverage
+
+Same owner-local corpus (74 decoded PS) and synthetic bindings: M42 14
+emissions; M43 47, of which 32 emit actual SMP. With varying mask 1 and
+four dynamically varying lanes, 51 emissions (10 dependent), including
+the sole nine-fetch plan (1/1 with actual SMP). These are host compiler
+measurements; runtime numerical parity and device execution are distinct.
+Normal-binding remaining rejects: 15 coverage/state/query, 12 log2
+exceptional/unproven range. Extend by family with numerical tests, not
+by suppressing rejections. Do not mistake the 74-count re-audit for the
+previously reported 72-input subset.

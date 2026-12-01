@@ -197,7 +197,7 @@ class Renderer {
             check(sceGxmShaderPatcherRegisterProgram(patcher,&v,&p->vid),"graph VS register");
             check(sceGxmShaderPatcherRegisterProgram(patcher,&f,&p->fid),"graph FS register");
             std::array<SceGxmVertexAttribute,native_graph_max_reads+1> attrs{};
-            for(unsigned i=0;i<=packet.reads.size();++i){
+            for(unsigned i=0;i<=packet.varying_pairs;++i){
                 std::string name=i?"graphUV"+std::to_string(i-1):"graphPosition";
                 auto* parameter=sceGxmProgramFindParameterByName(&v,name.c_str());
                 if(!parameter)throw std::runtime_error("graph vertex reflection");
@@ -206,13 +206,13 @@ class Renderer {
                 a.regIndex=sceGxmProgramParameterGetResourceIndex(parameter);
             }
             SceGxmVertexStream stream{};stream.stride=sizeof(NativeGraphVertex);stream.indexSource=SCE_GXM_INDEX_SOURCE_INDEX_16BIT;
-            check(sceGxmShaderPatcherCreateVertexProgram(patcher,p->vid,attrs.data(),unsigned(packet.reads.size()+1),&stream,1,&p->vertex),"graph VS patch");
+            check(sceGxmShaderPatcherCreateVertexProgram(patcher,p->vid,attrs.data(),unsigned(packet.varying_pairs+1),&stream,1,&p->vertex),"graph VS patch");
             check(sceGxmShaderPatcherCreateFragmentProgram(patcher,p->fid,SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
                 SCE_GXM_MULTISAMPLE_NONE,nullptr,&v,&p->fragment),"graph FS patch");
             p->constants=sceGxmProgramFindParameterByName(&f,"graphConstants");
             if(!p->constants)throw std::runtime_error("graph constant reflection");
-            if(probe_log)std::fprintf(probe_log,"GPU GRAPH PATCH reads=%u vs=%u ps=%u constants=%u temp_pairs=%u\n",
-                unsigned(packet.reads.size()),unsigned(packet.vs.size()),unsigned(packet.ps.size()),unsigned(packet.constants.size()),packet.temp_pairs);
+            if(probe_log)std::fprintf(probe_log,"GPU GRAPH PATCH reads=%u dependent=%u varying_pairs=%u vs=%u ps=%u constants=%u temp_pairs=%u\n",
+                unsigned(packet.reads.size()),packet.dependent_reads,packet.varying_pairs,unsigned(packet.vs.size()),unsigned(packet.ps.size()),unsigned(packet.constants.size()),packet.temp_pairs);
         }catch(const std::exception& e){
             release_graph(*p);p->rejected=true;
             if(probe_log)std::fprintf(probe_log,"GPU GRAPH PATCH REJECT %s\n",e.what());
@@ -823,7 +823,8 @@ public:
         pending_scene=true;
         if(!defer)finish_pending();
     }
-    unsigned scanout_count=0;
+    unsigned scanout_count=0,scanout_timed=0;
+    uint64_t scanout_scene_us=0,scanout_wait_us=0;
     void flip(){
         ++scanout_count;
         if(probe_log&&(scanout_count<=5||scanout_count%30==0)){
@@ -835,11 +836,17 @@ public:
         // scene() has already completed via sceGxmFinish. Direct scanout
         // avoids a second queue drain waiting on an emulated callback thread.
         // Wait for the display handoff before reusing the former front buffer.
-        present_display(framebuffers[back]);
-        front=back;back^=1;
+        {PerfTimer timer{scanout_wait_us};present_display(framebuffers[back]);}
+        front=back;back^=1;++scanout_timed;
+        if(probe_log&&(scanout_count<=5||scanout_count%30==0)){
+            std::fprintf(probe_log,"GPU SCANOUT PHASE %u avg_scene_us=%llu avg_display_wait_us=%llu\n",
+                scanout_count,(unsigned long long)(scanout_scene_us/scanout_timed),
+                (unsigned long long)(scanout_wait_us/scanout_timed));
+            std::fflush(probe_log);scanout_scene_us=scanout_wait_us=0;scanout_timed=0;
+        }
     }
     void draw(const Frame& f,bool clear=false){
-        scene(&f,target,&colors[back],&depth,sync[back],width,height,clear,nullptr);flip();
+        {PerfTimer timer{scanout_scene_us};scene(&f,target,&colors[back],&depth,sync[back],width,height,clear,nullptr);}flip();
     }
     NativeTarget* find(const TargetSpec& spec){
         for(auto& t:targets)if(t->spec==spec)return t.get();
@@ -1016,7 +1023,7 @@ public:
     void present_target(const TargetSpec& spec){
         auto t=find(spec);
         if(!t||!t->valid)throw std::invalid_argument("unknown present target");
-        scene(nullptr,target,&colors[back],&depth,sync[back],width,height,true,&t->image[t->current]);flip();
+        {PerfTimer timer{scanout_scene_us};scene(nullptr,target,&colors[back],&depth,sync[back],width,height,true,&t->image[t->current]);}flip();
     }
 };
 }
@@ -1031,7 +1038,7 @@ struct GxmBackend::Impl {
     uint64_t lower_us=0,cpu_us=0,native_us=0,preview_us=0;
     unsigned preview_factor=0;size_t preview_draws=0;
     size_t native_draws=0,cpu_draws=0,transfers=0,frames=0,dual_draws=0,triple_draws=0,cpu_lowered=0,fast_clears=0,clip_draws=0,alpha_draws=0,msaa_draws=0;
-    size_t graph_attempts=0,graph_compiled=0,graph_draws=0;uint64_t graph_us=0;
+    size_t graph_attempts=0,graph_compiled=0,graph_draws=0,graph_dep_compiled=0,graph_dep_draws=0;uint64_t graph_us=0;
     std::vector<std::string> graph_rejections;
     std::vector<uint64_t> reported_shapes;
     void describe_fallback(FILE* log,const TargetSpec& spec,const Draw& d,unsigned reason,const Draw* native=nullptr){
@@ -1104,7 +1111,7 @@ struct GxmBackend::Impl {
                 unsigned(unsupported_draws),unsigned(profile_rejects),unsigned(depth_rejects),unsigned(avoided_reads),
                 (unsigned long long)lower_us,(unsigned long long)cpu_us,(unsigned long long)native_us,
                 unsigned(shadow.replay_hits()),unsigned(shadow.replay_misses()),unsigned(shadow.replay_bytes()),unsigned(lattice_draws),unsigned(depth_write_only),preview_factor,unsigned(preview_draws),(unsigned long long)preview_us);
-            std::fprintf(log,"GPU GRAPH attempts=%u compiled=%u draws=%u us=%llu\n",unsigned(graph_attempts),unsigned(graph_compiled),unsigned(graph_draws),(unsigned long long)graph_us);
+            std::fprintf(log,"GPU GRAPH attempts=%u compiled=%u draws=%u dependent_compiled=%u dependent_draws=%u us=%llu\n",unsigned(graph_attempts),unsigned(graph_compiled),unsigned(graph_draws),unsigned(graph_dep_compiled),unsigned(graph_dep_draws),(unsigned long long)graph_us);
             std::fflush(log);
         }
     }
@@ -1235,13 +1242,13 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
             PerfTimer timer{b.graph_us};std::string reason;
             auto packet=compile_native_graph(frame,original,spec.width,spec.height,&reason);
             if(packet){
-                ++b.graph_compiled;auto state=b.find(spec);bool depth_valid=state!=b.native_targets.end()&&state->depth_valid;
+                ++b.graph_compiled;if(packet->dependent_reads)++b.graph_dep_compiled;auto state=b.find(spec);bool depth_valid=state!=b.native_targets.end()&&state->depth_valid;
                 if(b.renderer.try_graph(spec,*packet,depth_valid,frame,original)){
                     // This pass never reads/writes depth; retain its existing
                     // validity independently of the new native color generation.
                     if(state==b.native_targets.end())b.native_targets.push_back({{false,true,false},spec});
                     else state->native_written(false);
-                    b.shadow.mark_full_native_color(spec);++b.graph_draws;++b.native_draws;
+                    b.shadow.mark_full_native_color(spec);++b.graph_draws;if(packet->dependent_reads)++b.graph_dep_draws;++b.native_draws;
                     if(spec.samples_log2)++b.msaa_draws;
                     ++first;continue;
                 }

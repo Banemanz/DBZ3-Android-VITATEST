@@ -7,6 +7,8 @@
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <functional>
+#include <fstream>
 #include <random>
 #include <stdexcept>
 using namespace vita_recomp::render;
@@ -42,14 +44,55 @@ struct Machine {
         if(p==u::Predicate::NotP0)return !predicate;
         throw std::runtime_error("unexpected native predicate");
     }
-    ShaderVec run(const NativeGraphPacket& p,const Samples& samples){
-        for(unsigned n=0;n<p.reads.size();++n)std::copy(samples[n].begin(),samples[n].end(),pa.begin()+4*n);
+    ShaderVec run(const NativeGraphPacket& p,const Samples& samples,
+                  const std::array<float,2*native_graph_max_varying_pairs>& inputs={},
+                  const std::function<ShaderVec(unsigned,float,float)>& fetch={}){
+        auto load32=[&](size_t off){uint32_t v;require(off+4<=p.ps.size(),"GXP field bounds");std::memcpy(&v,p.ps.data()+off,4);return v;};
+        auto load16=[&](size_t off){uint16_t v;require(off+2<=p.ps.size(),"GXP field bounds");std::memcpy(&v,p.ps.data()+off,2);return v;};
+        const auto varying=0x2c+load32(0x2c);
+        const auto desc=varying+16+load32(varying+16);
+        require(load16(varying+12)==p.varying_pairs,"varying count");
+        for(unsigned i=0;i<p.varying_pairs;++i){
+            const auto d=desc+16*i;
+            if(p.dependent_reads){
+                require((load32(d)&0x4000f00f)==(i<<12|15u),"raw iterator mapping");
+                require(load32(d+8)==0x10&&load32(d+12)==0,"raw iterator size");
+            }else{
+                require(load32(d)==(0xf900|i)&&load32(d+4)==i&&load32(d+8)==0xc0&&load32(d+12)==0x30,"query iterator mapping");
+            }
+        }
+        if(p.dependent_reads)std::copy(inputs.begin(),inputs.end(),pa.begin());
+        else for(unsigned n=0;n<p.reads.size();++n)std::copy(samples[n].begin(),samples[n].end(),pa.begin()+4*n);
+        const unsigned dep_count=load32(0x80);
+        const auto dep=0x84+load32(0x84);
+        const auto container=0x94+load32(0x94);
+        std::array<int,128> sampler_slot{};sampler_slot.fill(-1);
+        if(p.dependent_reads){
+            require(dep_count==4*p.reads.size()&&load32(0x90)==2,"dependent metadata count");
+            require(load16(container+8)==19,"dependent container");
+            unsigned base=load16(container+12);
+            for(unsigned i=0;i<dep_count;++i){
+                auto layout=load16(dep+4*i),offset=load16(dep+4*i+2);
+                require(layout==i&&offset==i+2,"dependent state layout");
+                if(layout%4==0)sampler_slot.at(base+offset)=int(layout/4);
+            }
+        }else require(dep_count==0,"independent shader has no sampler table");
         std::copy(p.constants.begin(),p.constants.end(),sa.begin());
         vsc::gxp::ProgramView view(p.ps.data(),p.ps.size());require(view.valid(),"GXP structure");
         const auto words=view.primary_program();
         for(size_t i=0;i<words.size;i+=8){
             uint64_t w;std::memcpy(&w,words.data+i,8);
             if(u::classify_control(w)==u::ControlClass::Phase||u::classify_control(w)==u::ControlClass::Nop)continue;
+            if(w>>59==0x1c){
+                require(p.dependent_reads&&bool(fetch),"dependent sample callback");
+                require(((w>>46)&3)==3&&((w>>42)&3)==1&&((w>>40)&3)==0&&((w>>30)&3)==3,"dependent instruction ABI");
+                const auto dest=(w>>21)&127,coord=2*((w>>14)&127),sa_index=2*((w>>7)&127);
+                auto slot=sampler_slot.at(sa_index);require(slot>=0,"SMP state relocation");
+                auto rgba=fetch(unsigned(slot),temp.at(coord),temp.at(coord+1));
+                require(i+16<=words.size,"wait after sample bounds");uint64_t wait;std::memcpy(&wait,words.data+i+8,8);
+                require(wait==0xf920000000000000ull,"SMP DRC wait");
+                std::copy(rgba.begin(),rgba.end(),temp.begin()+dest);i+=8;continue;
+            }
             u::VmovSemantic mov{};
             if(u::decode_vmov_semantic(w,&mov)){
                 if(!enabled(mov.predicate))continue;
@@ -67,7 +110,7 @@ struct Machine {
                     if(alu.src1_negative)a=-a;
                     if(alu.src2_absolute)b=std::abs(b);
                     switch(alu.op){case u::VectorOp::Add:v[k]=a+b;break;case u::VectorOp::Mul:v[k]=a*b;break;
-                    case u::VectorOp::Min:v[k]=std::min(a,b);break;case u::VectorOp::Max:v[k]=std::max(a,b);break;
+                    case u::VectorOp::Frac:v[k]=a-std::floor(b);break;case u::VectorOp::Min:v[k]=std::min(a,b);break;case u::VectorOp::Max:v[k]=std::max(a,b);break;
                     default:throw std::runtime_error("unexpected native ALU");}
                 }
                 for(unsigned k=0;k<4;++k)if(alu.dest_mask&(1u<<k))set(alu.dst,k,v[k]);
@@ -84,8 +127,11 @@ struct Machine {
             }
             u::VcompF32Semantic complex{};
             if(u::decode_vcomp_f32_semantic(w,&complex)){
-                require(complex.op==u::ComplexOp::Reciprocal,"unexpected native math");
-                float x=1/get(complex.src,complex.src_component);
+                float a=get(complex.src,complex.src_component),x=0;
+                switch(complex.op){
+                    case u::ComplexOp::Reciprocal:x=1/a;break;case u::ComplexOp::Rsqrt:x=1/std::sqrt(a);break;
+                    case u::ComplexOp::Log2:x=std::log2(a);break;case u::ComplexOp::Exp2:x=std::exp2(a);break;
+                }
                 for(unsigned k=0;k<4;++k)if(complex.dest_mask&(1u<<k))set(complex.dst,k,x);
                 continue;
             }
@@ -103,7 +149,7 @@ struct Machine {
     }
 };
 }
-int main(){
+int main(int argc,char** argv){
     try{
         Frame frame;auto p=std::make_shared<ProgrammableDraw>();p->pixel=std::make_shared<ShaderProgram>();
         p->varying_mask=1;p->samplers[0].texture=std::make_shared<const Texture>(Texture{4,4,std::vector<uint32_t>(16,0xff010203)});
@@ -145,7 +191,54 @@ int main(){
             for(unsigned k=0;k<4;++k)require(std::abs(expected[k]-got[k])<=2e-6f,"native machine vs graph arithmetic mismatch");
         }
         auto dependent=graph;for(auto& n:dependent.nodes)if(n.op==O::sample&&n.c==1)n.a=lanes[0][0];
-        require(!compile_native_graph_plan(frame,d,dependent,640,480),"dependent sample should fail closed");
+        auto special=[&](O op,uint16_t a,uint16_t b=0){dependent.nodes.push_back({op,a,b});return uint16_t(dependent.nodes.size()-1);};
+        auto positive=special(O::add,dependent.color[0],one);
+        dependent.color[0]=special(O::fract,special(O::sqrt,positive));
+        dependent.color[1]=special(O::sat,special(O::rsqrt,special(O::add,dependent.color[1],one)));
+        dependent.color[2]=special(O::sat,special(O::log2,special(O::exp2,dependent.color[2])));
+        dependent.color[3]=special(O::fract,special(O::mul,dependent.color[3],positive));
+        auto native_dep=compile_native_graph_plan(frame,d,dependent,640,480,&reason);
+        if(!native_dep)throw std::runtime_error("dependent graph compile: "+reason);
+        require(native_dep->dependent_reads==9&&native_dep->reads.size()==1&&native_dep->varying_pairs==1,"dependent graph sampler reuse");
+        auto sample=[](unsigned slot,float u,float v){
+            require(slot==0,"sampler slot");
+            auto wrap=[](float f){return f-std::floor(f);};
+            return ShaderVec{wrap(.17f+u*.73f+v*.31f),wrap(.36f+v*.84f),wrap(.42f+u*.91f),wrap(.57f+u*.21f-v*.45f)};
+        };
+        struct DepRead{decltype(sample)* callback;};DepRead dr{&sample};
+        ShaderBindings db{};db.context=&dr;
+        db.texture_fetch=[](const void* c,unsigned slot,float u,float v,int,int,bool unnormalized,float ox,float oy){
+            auto& r=*static_cast<const DepRead*>(c);if(unnormalized){u/=4;v/=4;}
+            return (*r.callback)(slot,u+ox/4,v+oy/4);};
+        for(unsigned n=0;n<512;++n){
+            ShaderVaryings varying{};varying[0]={dist(random),dist(random),0,0};
+            std::vector<float> tmp;const auto expected=dependent.evaluate(db,varying,tmp);
+            std::array<float,2*native_graph_max_varying_pairs> interp{};interp[0]=varying[0][0];interp[1]=varying[0][1];
+            const auto got=Machine{}.run(*native_dep,{},interp,sample);
+            for(unsigned k=0;k<4;++k)require(std::abs(expected[k]-got[k])<=4e-6f,"dependent machine vs graph sampling mismatch");
+        }
+        // Optional reference image: both panels are produced independently
+        // by the original graph and the decoder of the emitted GXP words.
+        // This is a host-machine visualization, never an emulator capture.
+        if(argc==2){
+            constexpr unsigned width=96,height=96;
+            std::vector<uint8_t> rgb(2*width*height*3);
+            for(unsigned y=0;y<height;++y)for(unsigned x=0;x<width;++x){
+                ShaderVaryings varying{};varying[0]={(x+.5f)/width,(y+.5f)/height,0,0};
+                std::vector<float> tmp;auto expected=dependent.evaluate(db,varying,tmp);
+                std::array<float,2*native_graph_max_varying_pairs> interp{};interp[0]=varying[0][0];interp[1]=varying[0][1];
+                auto got=Machine{}.run(*native_dep,{},interp,sample);
+                for(unsigned k=0;k<3;++k){
+                    require(std::abs(expected[k]-got[k])<=4e-6f,"dependent image parity");
+                    rgb[(size_t(y)*2*width+x)*3+k]=uint8_t(std::lround(255*std::clamp(expected[k],0.f,1.f)));
+                    rgb[(size_t(y)*2*width+width+x)*3+k]=uint8_t(std::lround(255*std::clamp(got[k],0.f,1.f)));
+                }
+            }
+            std::ofstream out(argv[1],std::ios::binary);
+            out<<"P6\n"<<2*width<<" "<<height<<"\n255\n";
+            out.write(reinterpret_cast<const char*>(rgb.data()),rgb.size());
+            require(bool(out),"reference image output");
+        }else require(argc==1,"expected optional PPM argument");
         // A real dependency on a uniform query is not a per-fragment
         // dependency. Sample once, use that exact value in the next UV.
         auto uniform=dependent;
@@ -163,7 +256,7 @@ int main(){
         for(unsigned k=0;k<4;++k)require(std::abs(expected[k]-got[k])<=2e-6f,"uniform folded ALU mismatch");
         auto unsupported=graph;unsupported.nodes[unsupported.color[0]].op=O::sin;
         require(!compile_native_graph_plan(frame,d,unsupported,640,480),"unsupported opcode should fail closed");
-        std::cout<<"NATIVE GRAPH MACHINE: 512 nine-query ALU/compare/select/reciprocal cases passed; uniform dependent folded; varying dependent/unsupported rejected\n";
+        std::cout<<"NATIVE GRAPH MACHINE: 512 independent and 512 dependent nine-query differential cases passed; GXP descriptors and sampler relocations verified; uniform folded; unsupported rejected\n";
         return 0;
     }catch(const std::exception& e){std::cerr<<"NATIVE GRAPH MACHINE FAIL: "<<e.what()<<"\n";return 1;}
 }

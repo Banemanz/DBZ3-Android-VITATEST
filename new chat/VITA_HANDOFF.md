@@ -2177,3 +2177,41 @@ Never assume emulator defects are always application bugs. No need to
 switch to vitaGL or require proprietary libshacccg merely because the
 reference collection recommends them. Our native GXP emitter and
 owner-local precompile/cache route remain the preferred architecture.
+
+## M43 — architecture pass: true dependent GPU sampling
+
+Start with `VITA_ARCHITECTURE_INDEX.md`; it consolidates external and local
+source paths, pins, verified ISA/GXP evidence, boundaries, and next cluster
+priorities. M42 owner's opening movie trace through frame750: 364 native
+graph attempts, zero emissions/draws, rejection dependent/nonaffine
+coordinates. 1845ms wall, 1323ms submit, 183ms draw prep, 205ms scanout,
+115ms explicit wait. No title reached; allocation issue remains unverified.
+
+M43 implements general raw-varying + fragment USSE SMP/WDF pipeline,
+16 fetch limit, sampler-state deduplication, liveness-based sample aliases,
+uniform folds, corrected multi-input GXP metadata, bounded special math
+(VFRC/floor, VCOMP rsqrt/log2/exp2, derived sqrt). Verified GXP layout
+against public homebrew shader structures, Vita3K parser/translator and
+SGX research, not copied shaders. Independent fast tier retained. Native
+path remains fully transactional and parity gated. Actual nine-fetch
+graph with dynamic mask=1 inputs now emits through dependent tier in
+owner-local synthetic corpus. Identical input corpus M42 14/74 -> M43
+47/74 (32 dependent). Dynamic mask=1 scenario 51/74 (10 dependent;
+nine-fetch 1/1 dependent). This is emission coverage, not device parity.
+Remaining normal corpus 15 unsupported state/coverage and 12 unproven
+log2 domains. Don't extrapolate corpus pass % to in-game FPS.
+
+Host validation: runtime 291/291, graphics/loader 551/551, 1024
+emitted-machine arithmetic/texture differential cases, GXP metadata
+iterator and sampler relocation checks, 11 Python, 124584 ARM nearest-even
+cases, native memblock backing shim. Synthetic reference screenshot
+optional test-native-graph-machine output. New diagnostics:
+GPU GRAPH PATCH (reads, dependent, varying_pairs), cumulative dependent
+compiled/draws, GPU SCANOUT PHASE scene vs display wait. Preserve old log
+counters for comparison. Next test should verify GPU GRAPH PARITY,
+dependent_draws advancing, wall time and title heap/cdram.
+
+Final private build: 5640432 bytes, SHA256 007f286340da06473b865b0951bfe8c51821e915b61a65b87a90a965f5d8d6d0.
+45 private AOT objects; 17 explicit fail-closed imports; ARM EABI hard-float,
+SFO ATTRIBUTE2=12 and VRTP00001, archive CRC passed. No title data or
+AOT artifact included in source PR.

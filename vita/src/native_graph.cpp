@@ -69,6 +69,7 @@ bool image(const g::ProgramImage& im,std::vector<uint8_t>& bytes){
 }
 void word(uint8_t* dst,uint32_t v){for(unsigned i=0;i<4;++i)dst[i]=uint8_t(v>>(8*i));}
 bool vertex_gxp(unsigned n,std::vector<uint8_t>& out){
+    if(!n||n>native_graph_max_varying_pairs)return false;
     Code c;if(!c.start())return false;
     // Position first, then each TEXCOORD float2. All vertex inputs are
     // ordinary native attributes; the GPU owns interpolation.
@@ -96,6 +97,10 @@ bool vertex_gxp(unsigned n,std::vector<uint8_t>& out){
 struct Compiler {
     const FragmentPlan& graph;
     const std::vector<int>& sample_index;
+    const std::vector<int>* input_index=nullptr;
+    const std::vector<Bounds>* input_bounds=nullptr;
+    const NativeGraphPacket* dependent=nullptr;
+    std::vector<std::pair<size_t,unsigned>> sample_fixups;
     Code code;
     Compiler(const FragmentPlan& g,const std::vector<int>& s):graph(g),sample_index(s){}
     std::vector<float> constants;
@@ -104,6 +109,7 @@ struct Compiler {
     std::vector<unsigned> uses;
     std::array<bool,48> used{};
     unsigned high=0;
+    int failed_node=-1;
     Value zero{},one{};
     Value literal(float v){
         if(!std::isfinite(v)||std::abs(v)>1e6f)return {};
@@ -117,17 +123,31 @@ struct Compiler {
         auto i=unsigned(it-used.begin());*it=true;high=std::max(high,i+1);
         return {{Bank::Temp,uint8_t(i)},0,int(i)};
     }
+    Value allocate_sample(){
+        for(unsigned i=0;i+1<used.size();++i)if(!used[i]&&!used[i+1]){
+            used[i]=used[i+1]=true;high=std::max(high,i+2);return {{Bank::Temp,uint8_t(i)},0,int(i)};
+        }
+        return {};
+    }
     void release(uint16_t n){
         if(!uses[n]||--uses[n])return;
-        if(values[n].temporary>=0)used[unsigned(values[n].temporary)]=false;
+        if(dependent&&graph.nodes[n].op==O::sample_lane){
+            // A lane is an alias of the four-register sample result.
+            // Keep its parent alive until this lane's last consumer.
+            release(graph.nodes[n].a);return;
+        }
+        if(values[n].temporary>=0){unsigned i=unsigned(values[n].temporary);used[i]=false;
+            if(dependent&&graph.nodes[n].op==O::sample)used[i+1]=false;
+        }
     }
     bool mark(uint16_t n){
         if(n>=graph.nodes.size())return false;
         if(uses[n]++)return true;
         const auto& a=graph.nodes[n];
-        if(a.op==O::sample_lane)return a.a<n&&a.b<4&&sample_index[a.a]>=0;
+        if(a.op==O::sample_lane)return a.a<n&&a.b<4&&sample_index[a.a]>=0&&(!dependent||mark(a.a));
         if(a.op==O::literal)return true;
-        if(a.op==O::input||a.op==O::sample||a.op==O::kill_if)return false;
+        if(a.op==O::input)return dependent&&(*input_index)[n]>=0;
+        if((a.op==O::sample&&!dependent)||a.op==O::kill_if)return false;
         const uint16_t ids[]={a.a,a.b,a.c};
         for(unsigned k=0;k<operands(a.op);++k)if(ids[k]>=n||!mark(ids[k]))return false;
         return true;
@@ -136,6 +156,41 @@ struct Compiler {
         auto a=graph.nodes[n];
         auto& v=values[n];auto& range=ranges[n];
         if(a.op==O::literal){v=literal(a.value);range=bounds(a.value,a.value);return v.reg.bank!=Bank::Invalid;}
+        if(a.op==O::input&&dependent){
+            unsigned id=unsigned((*input_index)[n]);
+            v={{Bank::PrimaryAttribute,uint8_t(id/2)},uint8_t(id%2),-1};
+            range=(*input_bounds)[n];return range.finite();
+        }
+        if(a.op==O::sample&&dependent){
+            v=allocate_sample();if(v.reg.bank==Bank::Invalid)return false;
+            unsigned q=unsigned(sample_index[n]);if(q>=dependent->reads.size())return false;
+            const auto& f=graph.fetches[a.c];const auto& tex=*dependent->reads[q].texture;
+            const uint16_t coords[]={a.a,a.b};
+            for(unsigned lane=0;lane<2;++lane){
+                auto x=values[coords[lane]];auto A=ranges[coords[lane]];
+                float dim=float(lane?tex.height:tex.width),offset=(lane?f.oy:f.ox)/dim;
+                float scale=f.unnormalized?1.f/dim:1.f;
+                if(!A.finite()||std::max(std::abs(A.lo*scale+offset),std::abs(A.hi*scale+offset))>4096)return false;
+                Reg stage{Bank::Temp,48};
+                if(scale!=1.f){auto factor=literal(scale);if(factor.reg.bank==Bank::Invalid||!code.alu(VecOp::Mul,stage,x,factor,false,false,lane))return false;}
+                else if(!code.move(stage,lane,x))return false;
+                if(offset!=0.f){auto bias=literal(offset);if(bias.reg.bank==Bank::Invalid||!code.alu(VecOp::Add,stage,{stage,uint8_t(lane),-1},bias,false,false,lane))return false;}
+            }
+            // SGX543 SMP: F32 2D, implicit LOD, TEMP coordinates, SA
+            // texture state. Four scalar results, DRC0 followed by WDF.
+            // SA address is patched after constant allocation completes.
+            if(code.words.size()+2>2048)return false;
+            sample_fixups.emplace_back(code.words.size(),q);
+            code.words.push_back((uint64_t(0x1c)<<59)|(uint64_t(1)<<48)|(uint64_t(3)<<46)|
+                (uint64_t(1)<<42)|(uint64_t(3)<<30)|(uint64_t(2)<<28)|
+                (uint64_t(v.reg.num*2)<<21)|(uint64_t(48)<<14));
+            code.words.push_back(0xf920000000000000ull);
+            release(a.a);release(a.b);range=bounds(0,1);return true;
+        }
+        if(a.op==O::sample_lane&&dependent){
+            v=values[a.a];v.reg.num+=uint8_t(a.b/2);v.lane=uint8_t(a.b%2);v.temporary=-1;
+            range=bounds(0,1);return true;
+        }
         if(a.op==O::sample_lane){
             unsigned id=unsigned(sample_index[a.a]);v={{Bank::PrimaryAttribute,uint8_t(2*id+a.b/2)},uint8_t(a.b%2),-1};
             range=bounds(0,1);return true;
@@ -150,9 +205,15 @@ struct Compiler {
         case O::neg:range=bounds(-A.hi,-A.lo);ok=code.alu(VecOp::Add,v.reg,x,zero,true);break;
         case O::add:range=bounds(A.lo+B.lo,A.hi+B.hi);ok=code.alu(VecOp::Add,v.reg,x,y);break;
         case O::sub:range=bounds(A.lo-B.hi,A.hi-B.lo);ok=code.alu(VecOp::Add,v.reg,y,x,true);break;
-        case O::mul:range=mul_bounds(A,B);ok=code.alu(VecOp::Mul,v.reg,x,y);break;
+        case O::mul:
+            range=mul_bounds(A,B);
+            if(a.a==a.b&&A.finite())range=bounds(A.lo<=0&&A.hi>=0?0.f:std::min(A.lo*A.lo,A.hi*A.hi),std::max(A.lo*A.lo,A.hi*A.hi));
+            ok=code.alu(VecOp::Mul,v.reg,x,y);break;
         case O::max:range=bounds(std::max(A.lo,B.lo),std::max(A.hi,B.hi));ok=code.alu(VecOp::Max,v.reg,x,y);break;
         case O::min:range=bounds(std::min(A.lo,B.lo),std::min(A.hi,B.hi));ok=code.alu(VecOp::Min,v.reg,x,y);break;
+        case O::fract:range=bounds(0,1);ok=code.alu(VecOp::Frac,v.reg,x,x);break;
+        case O::floor:range=bounds(std::floor(A.lo),std::floor(A.hi));
+            ok=code.alu(VecOp::Frac,v.reg,x,x)&&code.alu(VecOp::Add,v.reg,v,x,true);break;
         case O::sat:range=bounds(std::clamp(A.lo,0.f,1.f),std::clamp(A.hi,0.f,1.f));
             ok=code.alu(VecOp::Max,v.reg,x,zero)&&code.alu(VecOp::Min,v.reg,v,one);break;
         case O::eq:case O::ne:case O::gt:case O::ge:{
@@ -161,6 +222,22 @@ struct Compiler {
         case O::select_eq:case O::select_gt:case O::select_ge:{
             auto cmp=a.op==O::select_eq?u::CompareOp::Equal:a.op==O::select_gt?u::CompareOp::Greater:u::CompareOp::GreaterEqual;
             range=bounds(std::min(B.lo,C.lo),std::max(B.hi,C.hi));ok=code.choose(v.reg,x,zero,y,z,cmp);break;}
+        case O::rsqrt:case O::rsqrt_clamp:case O::rsqrt_zero:case O::sqrt:
+        case O::exp2:case O::log2:case O::log_clamp:{
+            const bool square_root=a.op==O::sqrt;
+            const bool exp=a.op==O::exp2,log=a.op==O::log2||a.op==O::log_clamp;
+            // Restrict the initial special-math tier to finite, positive
+            // nonzero inputs. This is a range proof, not a clamp of guest
+            // behavior. Exceptional NaN/Inf or zero-sensitive paths fall back.
+            if(!A.finite()||(!exp&&A.lo<=0))return false;
+            auto complex=exp?u::ComplexOp::Exp2:log?u::ComplexOp::Log2:u::ComplexOp::Rsqrt;
+            if(exp)range=bounds(std::exp2(A.lo),std::exp2(A.hi));
+            else if(log)range=bounds(std::log2(A.lo),std::log2(A.hi));
+            else if(square_root)range=bounds(std::sqrt(A.lo),std::sqrt(A.hi));
+            else range=bounds(1.f/std::sqrt(A.hi),1.f/std::sqrt(A.lo));
+            if(!range.finite()||!code.move({Bank::Temp,48},0,x))return false;
+            u::VcompF32Semantic op{};op.op=complex;op.dst=v.reg;op.src={Bank::Temp,48};op.exp2_base_dest_type=exp;
+            ok=code.emit(op)&&(!square_root||code.alu(VecOp::Mul,v.reg,v,x));break;}
         case O::reciprocal:case O::reciprocal_clamp:case O::reciprocal_zero:{
             if(A.lo<=0&&A.hi>=0)return false;
             range=bounds(1.f/A.hi,1.f/A.lo);
@@ -178,7 +255,7 @@ struct Compiler {
         for(auto n:graph.color)if(!mark(n))return false;
         zero=literal(0);one=literal(1);
         if(!code.start())return false;
-        for(unsigned n=0;n<uses.size();++n)if(uses[n]&&!compile_node(n))return false;
+        for(unsigned n=0;n<uses.size();++n)if(uses[n]&&!compile_node(n)){failed_node=int(n);return false;}
         // Accumulate all channels in reserved TEMP50/51. Do not overwrite
         // query PA0 until every live sampled channel has been copied.
         for(unsigned lane=0;lane<4;++lane)if(!code.move({Bank::Temp,uint8_t(50+lane/2)},lane%2,values[graph.color[lane]]))return false;
@@ -186,32 +263,62 @@ struct Compiler {
         out.src_format=u::PackFormat::F32;out.dst_format=u::PackFormat::F16;out.dest_mask=15;out.no_schedule=false;
         if(!code.emit(out))return false;
         while(constants.size()%4)constants.push_back(0);
-        uint8_t iface[32]={0,0,0,0,0,0,0,0,0,0,1,4,0,0,0,0,4,0,0,0,0,0xf9,0,0,0,0,0,0,0xc0,0,0,0};
-        iface[12]=iface[14]=uint8_t(read_count);
-        std::array<uint8_t,16*(native_graph_max_reads-1)> records{};
+        const unsigned input_count=dependent?packet.varying_pairs:read_count;
+        if(!input_count||input_count>native_graph_max_varying_pairs)return false;
+        std::array<g::DependentSamplerDesc,4*native_graph_max_reads> samplers{};
+        unsigned sa_size=unsigned(constants.size());
+        if(dependent){
+            const unsigned base=sa_size;
+            if(base+2+4*read_count>128)return false;
+            for(unsigned i=0;i<read_count;++i)
+                for(unsigned j=0;j<4;++j)samplers[i*4+j]={uint16_t(i*4+j),uint16_t(2+i*4+j)};
+            for(auto [where,q]:sample_fixups)code.words[where]|=uint64_t((base+2+4*q)/2)<<7;
+            sa_size+=2+4*read_count;
+        }
+        // The descriptor pointer is relative to the word at interface+16.
+        // The first descriptor begins at +20, crosses the 32-byte block,
+        // and the final four bytes belong in the extension, not a record.
+        uint8_t iface[32]={0,0,0,0,0,0,0,0,0,0,1,4,0,0,0,0,4};
+        iface[12]=uint8_t(input_count);iface[14]=dependent?0:uint8_t(read_count);
+        std::array<uint8_t,16*native_graph_max_varying_pairs> descriptors{};
+        for(unsigned i=0;i<input_count;++i){
+            auto* d=descriptors.data()+16*i;
+            if(dependent){
+                word(d,0x0c40000fu | (i<<12) | (i+1==input_count?0x02000000u:0));
+                word(d+8,0x10);
+            }else{
+                word(d,uint32_t(0xf900|i));word(d+4,i);word(d+8,0xc0);word(d+12,0x30);
+            }
+        }
+        std::memcpy(iface+20,descriptors.data(),12);
+        std::array<uint8_t,16*(native_graph_max_varying_pairs-1)> records{};
+        std::memcpy(records.data(),descriptors.data()+12,16*(input_count-1));
+        uint8_t extension[8]{};
+        std::memcpy(extension,descriptors.data()+16*input_count-4,4);
         std::array<uint16_t,16> queries{};
         std::array<std::string,native_graph_max_reads> names;
         std::array<g::ParameterDesc,native_graph_max_reads+1> params{};
         params[0]={"graphConstants",1,0,4,14,0,0,uint32_t(constants.size()/4),0};
         for(unsigned i=0;i<read_count;++i){
-            if(i){auto* a=records.data()+16*(i-1);word(a,uint32_t(0xf900|i));word(a+4,i);word(a+12,0xc0u);}
             queries[i]=0x0301;names[i]="graphTexture"+std::to_string(i);
             params[i+1]={names[i].c_str(),2,0,4,0,1,0,1,i};
         }
-        const uint8_t extension[8]={0x30};
-        const g::ParameterContainerDesc container{14,0,0,uint16_t(constants.size())};
+        const g::ParameterContainerDesc containers[]={{14,0,0,uint16_t(constants.size())},
+            {19,0,uint16_t(constants.size()),uint16_t(sa_size-constants.size())}};
         g::ProgramImage im{};im.type=g::ProgramType::Fragment;im.minor_version=5;im.sdk_version=0x0300;
-        im.program_flags=0x00180801;im.buffer_flags=0x10000000;
-        for(unsigned i=0;i<read_count;++i)im.texunit_flags[i/8]|=1u<<(4*(i%8));
-        im.primary_register_count=uint16_t(read_count*4);im.secondary_register_count=uint16_t(constants.size());
+        im.program_flags=dependent?0x00181001:0x00180801;im.buffer_flags=0x10000000;
+        for(unsigned i=0;i<read_count;++i)im.texunit_flags[i/8]|=uint32_t(dependent?2:1)<<(4*(i%8));
+        im.primary_register_count=uint16_t(input_count*(dependent?2:4));im.secondary_register_count=uint16_t(sa_size);
+        if(dependent)im.data_buffer_count=sa_size-unsigned(constants.size());
         im.temp_register_count=104;im.primary_phase_count=1;im.default_uniform_buffer_count=uint32_t(constants.size());
         im.compiler_version_raw=0x00033a90;im.interface_block=iface;im.interface_block_size=sizeof(iface);
-        im.fragment_additional_inputs=uint8_t(read_count-1);im.fragment_input_components=4;
-        if(read_count>1){im.fragment_additional_input_records=records.data();im.fragment_additional_input_records_size=16*(read_count-1);}
+        im.fragment_additional_inputs=uint8_t(input_count-1);im.fragment_input_components=dependent?2:4;
+        if(input_count>1){im.fragment_additional_input_records=records.data();im.fragment_additional_input_records_size=16*(input_count-1);}
         im.fragment_interface_extension=extension;im.fragment_interface_extension_size=sizeof(extension);
         im.sampler_query_info=queries.data();im.sampler_query_info_count=16;
         im.primary_instructions=code.words.data();im.primary_instruction_count=code.words.size();
-        im.containers=&container;im.container_count=1;im.parameters=params.data();im.parameter_count=read_count+1;
+        im.containers=containers;im.container_count=dependent?2:1;im.parameters=params.data();im.parameter_count=read_count+1;
+        if(dependent){im.dependent_samplers=samplers.data();im.dependent_sampler_count=read_count*4;packet.dependent_reads=unsigned(sample_fixups.size());}
         packet.constants=constants;packet.temp_pairs=high;
         return image(im,packet.ps);
     }
@@ -220,6 +327,90 @@ struct Affine {
     bool valid=false,constant=false;
     std::array<float,6> at{};
 };
+// General dependent tier: interpolate the original live inputs, then
+// perform the complete scalar dataflow and texture reads on USSE.
+std::optional<NativeGraphPacket> dependent_graph(const FragmentPlan& graph,
+        const ProgrammableDraw& draw,const std::array<const ShaderVertex*,6>& verts,
+        NativeGraphPacket packet,std::string* reason){
+    auto reject=[&](const char* why)->std::optional<NativeGraphPacket>{if(reason)*reason=why;return {};};
+    packet.reads.clear();packet.uniform_reads=0;packet.varying_pairs=0;
+    for(auto& v:packet.vertices)v.uv.fill(0);
+    FragmentPlan folded=graph;
+    std::vector<int> samples(graph.nodes.size(),-1),inputs(graph.nodes.size(),-1);
+    std::vector<Bounds> input_ranges(graph.nodes.size());
+    std::vector<std::optional<ShaderVec>> uniform_samples(graph.nodes.size());
+    std::array<int,64> input_slots{};input_slots.fill(-1);unsigned lane_count=0,read_count=0;
+    for(unsigned n=0;n<graph.nodes.size();++n){
+        const auto a=graph.nodes[n];
+        auto constant=[&](unsigned id){return id<n&&folded.nodes[id].op==O::literal;};
+        auto fold=[&](float v){folded.nodes[n]={O::literal,0,0,0,v};};
+        if(a.op==O::literal)continue;
+        if(a.op==O::input){
+            if(a.a>=64)return reject("dependent input bounds");
+            std::array<float,6> values{};
+            for(unsigned j=0;j<6;++j)values[j]=(draw.varying_mask&(1u<<(a.a/4)))?verts[j]->varying[a.a/4][a.a%4]:0.f;
+            auto mm=std::minmax_element(values.begin(),values.end());
+            if(!std::all_of(values.begin(),values.end(),[](float v){return std::isfinite(v)&&std::abs(v)<=1e6f;}))return reject("dependent input range");
+            if(*mm.first==*mm.second){fold(values[0]);continue;}
+            if(input_slots[a.a]<0){
+                if(lane_count>=2*native_graph_max_varying_pairs)return reject("dependent varying limit");
+                input_slots[a.a]=int(lane_count++);
+                for(unsigned j=0;j<6;++j)packet.vertices[j].uv[input_slots[a.a]]=values[j];
+            }
+            inputs[n]=input_slots[a.a];input_ranges[n]=bounds(*mm.first,*mm.second);
+            continue;
+        }
+        if(a.op==O::sample){
+            if(a.a>=n||a.b>=n||a.c>=graph.fetches.size())return reject("dependent topology");
+            const auto& f=graph.fetches[a.c];
+            if(f.guard!=UINT16_MAX||f.slot>=32)return reject("dependent guarded query");
+            const auto& t=draw.samplers[f.slot];
+            if(!t.texture||!t.texture->width||!t.texture->height||t.texture->depth24||
+                t.u>Address::mirror_once||t.v>Address::mirror_once)return reject("dependent sampler state");
+            const auto mag=f.mag==3?t.filter:Filter(f.mag),min=f.min==3?t.min_filter.value_or(t.filter):Filter(f.min);
+            if(mag>Filter::linear||min>Filter::linear)return reject("dependent filter");
+            if(constant(a.a)&&constant(a.b)){
+                uniform_samples[n]=native_graph_uniform_sample(draw,f,folded.nodes[a.a].value,folded.nodes[a.b].value);
+                ++packet.uniform_reads;continue;
+            }
+            NativeGraphRead read{t.texture,mag==Filter::linear||min==Filter::linear?Filter::linear:Filter::point,t.u,t.v};
+            auto it=std::find_if(packet.reads.begin(),packet.reads.end(),[&](const NativeGraphRead& r){
+                return r.texture==read.texture&&r.filter==read.filter&&r.u==read.u&&r.v==read.v;});
+            unsigned q=unsigned(it-packet.reads.begin());
+            if(it==packet.reads.end()){
+                if(q>=native_graph_max_reads)return reject("dependent sampler limit");
+                packet.reads.push_back(read);
+            }
+            samples[n]=int(q);++read_count;continue;
+        }
+        if(a.op==O::sample_lane){
+            if(a.a>=n||a.b>=4)return reject("dependent sample lane");
+            if(uniform_samples[a.a])fold((*uniform_samples[a.a])[a.b]);
+            continue;
+        }
+        if(a.op==O::kill_if)return reject("dependent discard");
+        const uint16_t ids[]={a.a,a.b,a.c};bool all=true;
+        for(unsigned k=0;k<operands(a.op);++k){if(ids[k]>=n)return reject("dependent topology");all&=constant(ids[k]);}
+        if(all){
+            float args[3]{};for(unsigned k=0;k<operands(a.op);++k)args[k]=folded.nodes[ids[k]].value;
+            fold(evaluate_fragment_scalar(a.op,args[0],args[1],args[2]));
+        }
+    }
+    if(packet.reads.empty()||read_count+packet.uniform_reads!=graph.fetches.size())return reject("dependent query mapping");
+    packet.varying_pairs=(lane_count+1)/2;
+    if(!packet.varying_pairs)return reject("dependent varying empty");
+    Compiler compiler{folded,samples};
+    compiler.dependent=&packet;compiler.input_index=&inputs;compiler.input_bounds=&input_ranges;
+    if(!compiler.fragment(unsigned(packet.reads.size()),packet)){
+        if(reason){
+            *reason="dependent GXP/ALU/range/register limit";
+            if(compiler.failed_node>=0)*reason+=" op="+std::to_string(unsigned(folded.nodes[compiler.failed_node].op));
+        }
+        return {};
+    }
+    if(!vertex_gxp(packet.varying_pairs,packet.vs))return reject("dependent vertex GXP");
+    return packet;
+}
 }
 std::optional<NativeGraphPacket> compile_native_graph_plan(const Frame& frame,const Draw& d,const FragmentPlan& graph,
     uint32_t w,uint32_t h,std::string* reason){
@@ -258,8 +449,9 @@ std::optional<NativeGraphPacket> compile_native_graph_plan(const Frame& frame,co
             r.valid=true;for(unsigned j=0;j<6;++j)r.at[j]=(p.varying_mask&(1u<<(a.a/4)))?verts[j]->varying[a.a/4][a.a%4]:0.f;
             r.constant=std::all_of(r.at.begin(),r.at.end(),[&](float x){return x==r.at[0];});
         }else if(a.op==O::sample){
-            if(a.a>=n||a.b>=n||a.c>=graph.fetches.size()||!coords[a.a].valid||!coords[a.b].valid)
-                return reject("dependent/nonaffine coordinate");
+            if(a.a>=n||a.b>=n||a.c>=graph.fetches.size())return reject("query topology");
+            if(!coords[a.a].valid||!coords[a.b].valid)
+                return dependent_graph(graph,p,verts,std::move(packet),reason);
             const auto& f=graph.fetches[a.c];if(f.slot>=32||f.guard!=UINT16_MAX)return reject("guarded query");
             const auto& s=p.samplers[f.slot];if(!s.texture||!s.texture->width||!s.texture->height||s.texture->depth24||
                 s.u>Address::mirror_once||s.v>Address::mirror_once)return reject("sampler state");
@@ -272,7 +464,7 @@ std::optional<NativeGraphPacket> compile_native_graph_plan(const Frame& frame,co
                 uniform_samples[n]=native_graph_uniform_sample(p,f,coords[a.a].at[0],coords[a.b].at[0]);
                 ++packet.uniform_reads;continue;
             }
-            unsigned q=unsigned(packet.reads.size());if(q>=native_graph_max_reads)return reject("query count");
+            unsigned q=unsigned(packet.reads.size());if(q>=native_graph_max_varying_pairs)return dependent_graph(graph,p,verts,std::move(packet),reason);
             sample_index[n]=int(q);packet.reads.push_back({s.texture,mag==Filter::linear||min==Filter::linear?Filter::linear:Filter::point,s.u,s.v});
             for(unsigned j=0;j<6;++j){
                 float u=coords[a.a].at[j],v=coords[a.b].at[j];
@@ -307,8 +499,9 @@ std::optional<NativeGraphPacket> compile_native_graph_plan(const Frame& frame,co
         if(r.valid&&r.constant)folded.nodes[n]={O::literal,0,0,0,r.at[0]};
     }
     if(packet.reads.empty()||packet.reads.size()+packet.uniform_reads!=graph.fetches.size())return reject("query mapping");
+    packet.varying_pairs=unsigned(packet.reads.size());
     Compiler compiler{folded,sample_index};
-    if(!compiler.fragment(unsigned(packet.reads.size()),packet))return reject("native ALU/range/register limit");
+    if(!compiler.fragment(unsigned(packet.reads.size()),packet))return dependent_graph(graph,p,verts,std::move(packet),reason);
     if(!vertex_gxp(unsigned(packet.reads.size()),packet.vs))return reject("vertex GXP encoding");
     return packet;
 }

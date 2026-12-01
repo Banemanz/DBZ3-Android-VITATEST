@@ -6,10 +6,11 @@ namespace vita_recomp::render {
 // execution tier only accepts full-color, depth-independent
 // full-target draws, so a rejected native attempt can be overwritten
 // exactly by the reference path without corrupting other state.
-constexpr unsigned native_graph_max_reads=9;
+constexpr unsigned native_graph_max_reads=16;
+constexpr unsigned native_graph_max_varying_pairs=9;
 struct NativeGraphVertex {
     ShaderVec position{};
-    std::array<float,2*native_graph_max_reads> uv{};
+    std::array<float,2*native_graph_max_varying_pairs> uv{};
 };
 struct NativeGraphRead {
     std::shared_ptr<const Texture> texture;
@@ -23,7 +24,7 @@ struct NativeGraphPacket {
     std::array<NativeGraphVertex,6> vertices{};
     Viewport viewport{};
     uint32_t width=0,height=0;
-    unsigned temp_pairs=0,uniform_reads=0;
+    unsigned temp_pairs=0,uniform_reads=0,varying_pairs=0,dependent_reads=0;
     bool perspective=false;
 };
 // Build portable GXP, never executable CPU memory. Rejection is transactional.

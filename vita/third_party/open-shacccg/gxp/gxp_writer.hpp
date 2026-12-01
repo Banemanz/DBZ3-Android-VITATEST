@@ -19,6 +19,12 @@ struct ParameterDesc {
     uint32_t resource_index = 0;
 };
 
+// Local extension: four scalar texture-state words per dependent sampler.
+struct DependentSamplerDesc {
+    uint16_t resource_index_layout_offset = 0;
+    uint16_t sa_offset = 0;
+};
+
 struct ParameterContainerDesc {
     uint16_t container_index = 0;
     uint16_t unknown = 0;
@@ -120,6 +126,8 @@ struct ProgramImage {
     const uint16_t *sampler_query_info = nullptr;
     size_t sampler_query_info_count = 0;
 
+    const DependentSamplerDesc *dependent_samplers = nullptr;
+    size_t dependent_sampler_count = 0;
     const ParameterContainerDesc *containers = nullptr;
     size_t container_count = 0;
     const ParameterDesc *parameters = nullptr;

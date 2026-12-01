@@ -1549,7 +1549,7 @@ struct GxmBackend::Impl {
 #endif
     size_t preview_draws=0;
     size_t native_draws=0,cpu_draws=0,transfers=0,uniform_seeds=0,frames=0,dual_draws=0,triple_draws=0,cpu_lowered=0,fast_clears=0,clip_draws=0,alpha_draws=0,msaa_draws=0;
-    size_t graph_attempts=0,graph_compiled=0,graph_draws=0,graph_dep_compiled=0,graph_dep_draws=0,depth_only_elided=0;uint64_t graph_us=0;
+    size_t graph_attempts=0,graph_compiled=0,graph_draws=0,graph_dep_compiled=0,graph_dep_draws=0,depth_only_elided=0,depth_only_journaled=0;uint64_t graph_us=0;
     std::vector<std::string> graph_rejections;
     std::vector<uint64_t> reported_shapes;
     void describe_fallback(FILE* log,const TargetSpec& spec,const Draw& d,unsigned reason,const Draw* native=nullptr){
@@ -1624,6 +1624,7 @@ struct GxmBackend::Impl {
                 unsigned(shadow.replay_hits()),unsigned(shadow.replay_misses()),unsigned(shadow.replay_bytes()),unsigned(lattice_draws),unsigned(depth_write_only),preview_factor,unsigned(preview_draws),(unsigned long long)preview_us);
             std::fprintf(log,"GPU GRAPH attempts=%u compiled=%u draws=%u dependent_compiled=%u dependent_draws=%u us=%llu\n",unsigned(graph_attempts),unsigned(graph_compiled),unsigned(graph_draws),unsigned(graph_dep_compiled),unsigned(graph_dep_draws),(unsigned long long)graph_us);
             std::fprintf(log,"GPU UNIFORM DEPTH fast=%u resolves=%u elided_scenes=%u solid_tiles=%u dense_tiles=%u archive_bytes=%u\n",unsigned(shadow.uniform_depth_fast()),unsigned(shadow.uniform_depth_resolves()),unsigned(depth_only_elided),unsigned(shadow.backing_solid_tiles()),unsigned(shadow.backing_dense_tiles()),unsigned(shadow.backing_bytes()));
+            std::fprintf(log,"GPU DEPTH JOURNAL elided=%u\n",unsigned(depth_only_journaled));
             renderer.report_texture_cache(log);std::fflush(log);
         }
     }
@@ -1799,13 +1800,16 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
                 }
             }
         }
-        // Isolate only a *proven* depth/stencil clear before mixing it
-        // with color draws. An unsuccessful proof leaves normal grouping
-        // unchanged (never creates an extra native scene).
+        // Isolate exact depth-only operations before mixing with color
+        // draws: a compact metadata operation must not create a fake
+        // GXM color producer/readback. Complex depth work stays native.
         if(plans[first]==NativeLower::supported&&!lowered[first].color_mask){
             native.draws={lowered[first]};
             if(b.shadow.try_uniform_depth_only(spec,native)){
                 b.cpu_written(spec,false,true);++b.depth_only_elided;++first;continue;
+            }
+            if(b.shadow.try_defer_depth_only(spec,native)){
+                b.cpu_written(spec,false,true);++b.depth_only_journaled;++first;continue;
             }
         }
         bool gpu=executable[first]==NativeLower::supported;

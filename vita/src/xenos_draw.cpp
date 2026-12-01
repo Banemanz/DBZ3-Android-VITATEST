@@ -158,6 +158,11 @@ void XenosDrawBridge::begin(uint32_t clear,uint32_t w,uint32_t h,bool seed){
 std::shared_ptr<const Texture> XenosDrawBridge::cached_texture(const GpuRing& r,const TextureFetch& desc){
     if(desc.unbound){static const auto missing=std::make_shared<const Texture>(Texture{1,1,{0}});return missing;}
     auto extent=texture_extent(desc);
+    if(auto key=resolve_projection_key(desc))
+        if(auto image=r.deferred_physical(desc.physical,extent,key)){
+            ++resolve_hits_;
+            return std::static_pointer_cast<const Texture>(std::move(image));
+        }
     auto bytes=r.physical_read(desc.physical,extent);
     for(auto it=textures_.begin();it!=textures_.end();++it){
         if(same_texture(it->desc,desc)&&it->bytes.size()==extent&&!std::memcmp(bytes,it->bytes.data(),extent)){

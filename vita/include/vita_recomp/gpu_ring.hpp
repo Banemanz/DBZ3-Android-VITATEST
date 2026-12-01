@@ -40,6 +40,15 @@ public:
     const uint8_t* physical_read(uint32_t address,uint32_t bytes)const;
     // Guarded write span: rejects overlap with command and writeback memory.
     uint8_t* physical_write(uint32_t address,uint32_t bytes)const;
+    bool can_defer_physical_write(uint32_t address,uint32_t bytes)const;
+    bool defer_physical_write(uint32_t address,uint32_t bytes,uint64_t key,
+                              std::shared_ptr<const void> payload,GuestMemory::DeferredWriter writer)const;
+    std::shared_ptr<const void> deferred_physical(uint32_t address,uint32_t bytes,uint64_t key)const{
+        return memory_.deferred_physical(address,bytes,key);
+    }
+    GuestMemory::DeferredStats deferred_stats()const{return memory_.deferred_stats();}
+    void flush_deferred_physical()const{memory_.flush_deferred_physical();}
+
     std::vector<uint32_t> indices(const DrawPacket&)const;
     static constexpr uint32_t mmio_base=0x7fc80000,reg_base=0x1c0,reg_control=0x1c1,
         reg_readback=0x1c3,reg_read=0x1c4,reg_write=0x1c5;

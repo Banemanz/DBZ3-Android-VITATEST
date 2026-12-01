@@ -53,6 +53,7 @@ public:
     // A pure depth/stencil operation may remain entirely in the logical
     // plane: no GPU scene, color handoff, or deferred pixel raster.
     bool try_uniform_depth_only(const TargetSpec&,const Frame&);
+    bool try_defer_depth_only(const TargetSpec&,const Frame&);
     size_t backing_solid_tiles()const noexcept{return backing_?backing_->solid_tiles():0;}
     size_t backing_dense_tiles()const noexcept{return backing_?backing_->dense_tiles():0;}
     size_t deferred_metadata_count() const noexcept;

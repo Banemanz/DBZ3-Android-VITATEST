@@ -2232,3 +2232,14 @@ all relevant inputs match, with no unsafe depth/stencil shortcuts.
 New focused host fixture tests timeout and exact replay invalidation.
 See `new chat/M51_EVENT_DRIVEN_D3D_AND_NATIVE_REPLAY.md` for details
 and next device test gates. No device FPS or visual correctness claim.
+
+
+### M52 — deferred physical resolve projection
+
+Full compatible RGBA8 resolves can publish immutable images rather than eagerly
+pack Xbox-tiled memory. Ordinary checked guest/raw accesses through all three
+physical aliases materialize exact data before observation; incompatible or
+unsafe mappings fall back. Bounded compact depth-only passes use the existing
+metadata journal without a color scene. The GPU capture/readback itself remains;
+see [M52 architecture notes](../new%20chat/M52_DEFERRED_PHYSICAL_RESOLVE_PROJECTOR.md)
+for contracts, trace interpretation and the next native-resource ownership gate.

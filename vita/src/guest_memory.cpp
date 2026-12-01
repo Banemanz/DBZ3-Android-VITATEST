@@ -8,6 +8,8 @@
 #include <malloc.h>
 #endif
 #include <limits>
+#include <mutex>
+#include <unordered_map>
 
 namespace vita_recomp {
 namespace {
@@ -17,6 +19,133 @@ std::string describe(FaultCode code, uint32_t address, size_t size) {
                   unsigned(code), unsigned(address), unsigned(size));
     return buf;
 }
+}
+namespace {
+// Kept outside GuestMemory to preserve the exact private-AOT ABI. Hot
+// scalar loads still use the original inlined Page::data test. Only
+// trapped pages enter the checked slow path.
+struct DeferredRange {
+    uint32_t physical;size_t size;uint8_t* data;uint64_t key;
+    std::shared_ptr<const void> payload;GuestMemory::DeferredWriter writer;
+};
+struct DeferredState {std::vector<DeferredRange> entries;GuestMemory::DeferredStats stats;};
+struct DeferredRegistry {std::mutex lock;std::unordered_map<const GuestMemory*,DeferredState> states;};
+DeferredRegistry& deferred_registry(){static DeferredRegistry r;return r;}
+constexpr uint32_t physical_limit=0x20000000;
+constexpr uint32_t physical_page=uint32_t(GuestMemory::page_size);
+std::array<uint32_t,3> physical_views(uint32_t p){return {0xa0000000u+p,0xc0000000u+p,0xe0000000u+p-physical_page};}
+bool overlap(uint32_t a,size_t n,uint32_t b,size_t m){return uint64_t(a)<uint64_t(b)+m&&uint64_t(b)<uint64_t(a)+n;}
+}
+GuestMemory::~GuestMemory(){
+    auto& r=deferred_registry();std::lock_guard lock(r.lock);r.states.erase(this);
+}
+uint8_t* GuestMemory::deferred_destination(uint32_t p,size_t n)const{
+    // Caller holds registry lock. Full pages only; no E alias for physical
+    // page zero. Reject extra alias registrations or mixed backing blocks.
+    if(p<page_size||p%page_size||!n||n%page_size||p>=physical_limit||n>physical_limit-p)return nullptr;
+    auto& registry=deferred_registry();
+    if(auto it=registry.states.find(this);it!=registry.states.end()){
+        for(auto& e:it->second.entries)if(overlap(p,n,e.physical,e.size)){
+            // Exact replacement is safe because alias/protect/unmap
+            // materializes a trapped mapping before changing it.
+            return p==e.physical&&n==e.size?e.data:nullptr;
+        }
+    }
+    const auto views=physical_views(p);
+    const auto* first=page(views[0]);
+    if(!first||!first->data||!first->block||!first->writable)return nullptr;
+    auto* b=first->block;
+    if(b->refs!=3*(b->bytes/page_size))return nullptr;
+    const auto start=reinterpret_cast<uintptr_t>(first->data),base=reinterpret_cast<uintptr_t>(b->data);
+    if(start<base||start-base>b->bytes||n>b->bytes-(start-base)||p<start-base+page_size)return nullptr;
+    // Prove the *whole block* has exactly the canonical three aliases.
+    // A mere reference count could hide a missing alias elsewhere and
+    // an extra alias of a trapped page. Validate actual backing offsets.
+    const uint32_t block_phys=p-uint32_t(start-base);
+    if(b->bytes>physical_limit-block_phys)return nullptr;
+    auto state=registry.states.find(this);
+    for(auto view:physical_views(block_phys))for(size_t i=0;i<b->bytes;i+=page_size){
+        const auto* pg=page(view+uint32_t(i));
+        if(!pg||pg->block!=b)return nullptr;
+        const uint32_t at=block_phys+uint32_t(i);
+        if(at>=p&&uint64_t(at)<uint64_t(p)+n&&!pg->writable)return nullptr;
+        if(pg->data==b->data+i)continue;
+        if(pg->data||state==registry.states.end())return nullptr;
+        bool trapped=false;
+        for(auto& e:state->second.entries)
+            if(at>=e.physical&&uint64_t(at)<uint64_t(e.physical)+e.size&&
+               e.data+(at-e.physical)==b->data+i){trapped=true;break;}
+        if(!trapped)return nullptr;
+    }
+    return first->data;
+}
+bool GuestMemory::can_defer_physical(uint32_t p,size_t n)const{
+    auto& r=deferred_registry();std::lock_guard lock(r.lock);return deferred_destination(p,n)!=nullptr;
+}
+void GuestMemory::publish_deferred_pages(uint32_t p,size_t n,uint8_t* data)noexcept{
+    for(auto view:physical_views(p))for(size_t i=0;i<n;i+=page_size)
+        page(view+uint32_t(i))->data=data?data+i:nullptr;
+}
+bool GuestMemory::defer_physical(uint32_t p,size_t n,uint64_t key,
+                              std::shared_ptr<const void> payload,DeferredWriter writer){
+    constexpr size_t budget=8*1024*1024;
+    if(!payload||!writer||!key||n>budget)return false;
+    auto& registry=deferred_registry();std::lock_guard lock(registry.lock);
+    auto* data=deferred_destination(p,n);if(!data)return false;
+    try{
+        auto& state=registry.states[this];
+        auto& entries=state.entries;
+        for(auto& e:entries)if(e.physical==p&&e.size==n){
+            e={p,n,data,key,std::move(payload),writer};++state.stats.installed;++state.stats.replaced;state.stats.bytes+=n;
+            return true; // prior bytes fully overwritten, never packed
+        }
+        size_t bytes=0;for(auto& e:entries)bytes+=e.size;
+        while(!entries.empty()&&(entries.size()>=4||bytes+n>budget)){
+            auto& e=entries.front();
+            e.writer(e.data,e.size,e.payload.get(),e.key);
+            publish_deferred_pages(e.physical,e.size,e.data);bytes-=e.size;
+            entries.erase(entries.begin());++state.stats.materialized;
+        }
+        entries.push_back({p,n,data,key,std::move(payload),writer});
+        publish_deferred_pages(p,n,nullptr);++state.stats.installed;state.stats.bytes+=n;
+        return true;
+    }catch(const std::bad_alloc&){return false;}
+}
+std::shared_ptr<const void> GuestMemory::deferred_physical(uint32_t p,size_t n,uint64_t key)const{
+    auto& r=deferred_registry();std::lock_guard lock(r.lock);
+    if(auto it=r.states.find(this);it!=r.states.end())for(auto& e:it->second.entries)
+        if(e.physical==p&&e.size==n&&e.key==key){++it->second.stats.hits;return e.payload;}
+    return {};
+}
+void GuestMemory::materialize_deferred(uint32_t a)const{
+    auto& r=deferred_registry();std::lock_guard lock(r.lock);
+    auto state=r.states.find(this);if(state==r.states.end())return;
+    auto& entries=state->second.entries;
+    for(auto it=entries.begin();it!=entries.end();++it){
+        bool covered=false;for(auto view:physical_views(it->physical))covered|=a>=view&&uint64_t(a)<uint64_t(view)+it->size;
+        if(!covered)continue;
+        it->writer(it->data,it->size,it->payload.get(),it->key);
+        const_cast<GuestMemory*>(this)->publish_deferred_pages(it->physical,it->size,it->data);
+        entries.erase(it);++state->second.stats.materialized;return;
+    }
+}
+void GuestMemory::flush_deferred_physical(){
+    auto& r=deferred_registry();std::lock_guard lock(r.lock);
+    if(auto it=r.states.find(this);it!=r.states.end()){
+        auto& es=it->second.entries;
+        while(!es.empty()){
+            auto& e=es.back();e.writer(e.data,e.size,e.payload.get(),e.key);
+            publish_deferred_pages(e.physical,e.size,e.data);
+            es.pop_back();++it->second.stats.materialized;
+        }
+    }
+}
+GuestMemory::DeferredStats GuestMemory::deferred_stats()const{
+    auto& r=deferred_registry();std::lock_guard lock(r.lock);
+    if(auto it=r.states.find(this);it!=r.states.end()){
+        auto s=it->second.stats;s.pending=it->second.entries.size();return s;
+    }
+    return {};
 }
 Fault::Fault(FaultCode code, uint32_t address, size_t size)
     : std::runtime_error(describe(code, address, size)), code_(code), address_(address), size_(size) {}
@@ -31,14 +160,14 @@ bool GuestMemory::page_range(uint32_t a, size_t n) noexcept {
 bool GuestMemory::vacant(uint32_t a, size_t n) const {
     for (size_t offset = 0; offset < n; offset += page_size) {
         auto p = page(a + uint32_t(offset));
-        if (p && p->data) return false;
+        if (p && p->block) return false;
     }
     return true;
 }
 bool GuestMemory::present(uint32_t a, size_t n) const {
     for (size_t offset = 0; offset < n; offset += page_size) {
         auto p = page(a + uint32_t(offset));
-        if (!p || !p->data) return false;
+        if (!p || !p->block) return false;
     }
     return true;
 }
@@ -203,6 +332,8 @@ bool GuestMemory::alias(uint32_t dst, uint32_t src, size_t n, bool writable) {
     if (writable)
         for (size_t off = 0; off < n; off += page_size)
             if (!page(src + uint32_t(off))->writable) return false;
+    // Ensure new aliases cannot bypass a deferred physical projection.
+    for(size_t off=0;off<n;off+=page_size){auto a=src+uint32_t(off);if(!page(a)->data)materialize_deferred(a);}
     try { prepare_tables(dst,n); } catch (const std::bad_alloc&) { return false; }
     for (size_t off = 0; off < n; off += page_size) {
         auto p = *page(src + uint32_t(off));
@@ -216,7 +347,8 @@ bool GuestMemory::alias(uint32_t dst, uint32_t src, size_t n, bool writable) {
 bool GuestMemory::unmap(uint32_t a, size_t n) {
     if (!page_range(a,n) || !present(a,n)) return false;
     for (size_t off = 0; off < n; off += page_size) {
-        auto& p = *page(a + uint32_t(off));
+        auto at=a+uint32_t(off);if(!page(at)->data)materialize_deferred(at);
+        auto& p = *page(at);
         --p.block->refs;
         p = {};
     }
@@ -231,7 +363,7 @@ bool GuestMemory::unmap(uint32_t a, size_t n) {
 }
 bool GuestMemory::protect(uint32_t a, size_t n, bool writable) {
     if (!page_range(a,n) || !present(a,n)) return false;
-    for (size_t off = 0; off < n; off += page_size) page(a + uint32_t(off))->writable = writable;
+    for (size_t off = 0; off < n; off += page_size){auto at=a+uint32_t(off);if(!page(at)->data)materialize_deferred(at);page(at)->writable=writable;}
     return true;
 }
 size_t GuestMemory::metadata_bytes() const noexcept {
@@ -243,8 +375,10 @@ size_t GuestMemory::metadata_bytes() const noexcept {
 const GuestMemory::Page& GuestMemory::checked(uint32_t a, Access access) const {
     if (is_mmio(a)) throw Fault(FaultCode::mmio,a,1);
     auto p = page(a);
-    if (!p || !p->data) throw Fault(FaultCode::unmapped,a,1);
+    if (!p || !p->block) throw Fault(FaultCode::unmapped,a,1);
     if (access == Access::write && !p->writable) throw Fault(FaultCode::protection,a,1);
+    if(!p->data)materialize_deferred(a);
+    if(!p->data)throw Fault(FaultCode::unmapped,a,1);
     return *p;
 }
 void GuestMemory::validate(uint32_t a, size_t n, Access access) const {

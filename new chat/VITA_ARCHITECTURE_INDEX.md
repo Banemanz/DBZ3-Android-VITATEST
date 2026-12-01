@@ -1,6 +1,8 @@
-# Vita native architecture: source-of-truth index (M51)
+# Vita native architecture: source-of-truth index (M52)
 
 Read this before rediscovering the stack.
+
+**M52:** [M52_DEFERRED_PHYSICAL_RESOLVE_PROJECTOR.md](M52_DEFERRED_PHYSICAL_RESOLVE_PROJECTOR.md) — latest M51 trace, alias-safe deferred physical resolve projection, compact depth journal, next native-generation fence gate.
 
 **M51:** [M51_EVENT_DRIVEN_D3D_AND_NATIVE_REPLAY.md](M51_EVENT_DRIVEN_D3D_AND_NATIVE_REPLAY.md) — latest M50 trace, SDK blocker event-driven waits, immutable native pass replay, and next gates.
 

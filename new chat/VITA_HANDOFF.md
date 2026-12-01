@@ -2302,3 +2302,12 @@ fallbacks, incremental rebuild commands and next owner log checks.
 ## M51 event-driven SDK blocker and exact native replay
 
 See [M51_EVENT_DRIVEN_D3D_AND_NATIVE_REPLAY.md](M51_EVENT_DRIVEN_D3D_AND_NATIVE_REPLAY.md) for the M50 trace, guards, immutable cache rules, validation, rebuild and next emulator gates. No private AOT or assets in git.
+
+
+## M52 continuation
+
+M51 polling was successfully reduced but exact replay had no hits; the remaining
+resolve and wait cost motivates an immutable physical projection boundary. Read
+[M52_DEFERRED_PHYSICAL_RESOLVE_PROJECTOR.md](M52_DEFERRED_PHYSICAL_RESOLVE_PROJECTOR.md)
+for scope, invariants, logs, fixture, and the next native resource dependency
+step. Exact/Preview4 owner packages retain existing private AOT ABI.

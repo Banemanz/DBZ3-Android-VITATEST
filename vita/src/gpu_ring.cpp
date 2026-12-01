@@ -73,6 +73,7 @@ void GpuRing::refresh_display_clock(){
 }
 void GpuRing::shutdown(){
     if(pending()||(sink_&&!sink_->complete()))throw std::runtime_error("GPU shutdown with pending work");
+    memory_.flush_deferred_physical();
     if(installed_){memory_.set_mmio({});installed_=false;}
     vblank_=timed_vblank_=false;vblank_counter_=0;wait_status_={};scaler_={};regs_.reset();indirect_.clear();me_init_.clear();shaders_={};shader_cache_={};
     address_=capacity_=read_=write_=writeback_=frequency_=since_writeback_=0;
@@ -215,6 +216,17 @@ uint8_t* GpuRing::physical_write(uint32_t p,uint32_t bytes)const{
     auto a=mapped(p,bytes,true);
     if(!safe_write(a,bytes))throw std::invalid_argument("GPU write overlaps command memory");
     return memory_.raw_write(a,bytes,4);
+}
+bool GpuRing::can_defer_physical_write(uint32_t p,uint32_t bytes)const{
+    if(!bytes||p>=0x20000000u||uint64_t(p)+bytes>0x20000000u||
+       physical_.physical_address(0xa0000000u+p)!=p||!safe_write(0xa0000000u+p,bytes))return false;
+    return memory_.can_defer_physical(p,bytes);
+}
+bool GpuRing::defer_physical_write(uint32_t p,uint32_t bytes,uint64_t key,
+        std::shared_ptr<const void> payload,GuestMemory::DeferredWriter writer)const{
+    if(!bytes||p>=0x20000000u||uint64_t(p)+bytes>0x20000000u||
+       physical_.physical_address(0xa0000000u+p)!=p||!safe_write(0xa0000000u+p,bytes))return false;
+    return memory_.defer_physical(p,bytes,key,std::move(payload),writer);
 }
 bool GpuRing::register_range(uint32_t offset,uint32_t count,bool typed,uint32_t& first)const{
     if(!count)return false;

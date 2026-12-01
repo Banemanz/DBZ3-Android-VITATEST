@@ -45,6 +45,7 @@ public:
     static constexpr uint32_t mmio_begin = 0x7f000000u;
     static constexpr uint32_t mmio_end = 0x80000000u;
     explicit GuestMemory(size_t backing_budget_bytes) : budget_(backing_budget_bytes) {}
+    ~GuestMemory();
     GuestMemory(const GuestMemory&) = delete;
     GuestMemory& operator=(const GuestMemory&) = delete;
 
@@ -73,6 +74,19 @@ public:
     // ABI callers validating a buffer need not require host-contiguous RAM.
     void check_read(uint32_t address,size_t size,size_t alignment=1) const;
     void check_write(uint32_t address,size_t size,size_t alignment=1) const;
+    // Full page-aligned physical writes may be represented by an immutable
+    // payload until a CPU/incompatible GPU access actually needs bytes.
+    // The three A/C/E views are trapped together using the existing
+    // null-data slow-path sentinel; no AOT object layout changes.
+    using DeferredWriter=void(*)(uint8_t*,size_t,const void*,uint64_t);
+    struct DeferredStats {uint64_t installed=0,replaced=0,materialized=0,bytes=0,hits=0;size_t pending=0;};
+    bool can_defer_physical(uint32_t physical,size_t bytes)const;
+    bool defer_physical(uint32_t physical,size_t bytes,uint64_t key,
+                        std::shared_ptr<const void> payload,DeferredWriter writer);
+    std::shared_ptr<const void> deferred_physical(uint32_t physical,size_t bytes,uint64_t key)const;
+    void flush_deferred_physical();
+    DeferredStats deferred_stats()const;
+
     void read(uint32_t address, void* destination, size_t size) const;
     void write(uint32_t address, const void* source, size_t size);
     std::string read_string(uint32_t address, size_t size) const;
@@ -174,6 +188,10 @@ private:
     bool vacant(uint32_t address, size_t size) const;
     bool present(uint32_t address, size_t size) const;
     const Page& checked(uint32_t address, Access access) const;
+    uint8_t* deferred_destination(uint32_t physical,size_t bytes)const;
+    void materialize_deferred(uint32_t address)const;
+    void publish_deferred_pages(uint32_t physical,size_t bytes,uint8_t* data)noexcept;
+
     void validate(uint32_t address, size_t size, Access access) const;
     uint8_t* fast_page(uint32_t a, size_t n, Access access) const noexcept {
         if ((a & (page_size - 1)) > page_size - n) return nullptr;

@@ -246,6 +246,13 @@ void pack_resolve_rgba8(uint8_t* out,size_t span,const Texture& image,uint32_t p
         }
       }
 }
+namespace {
+void materialize_resolve(uint8_t* out,size_t span,const void* payload,uint64_t key){
+    const auto& image=*static_cast<const Texture*>(payload);
+    pack_resolve_rgba8(out,span,image,image.width,{0,0,image.width,image.height},
+                      unsigned((key>>1)&3),bool(key&1));
+}
+}
 size_t edram_sample_address(const TargetSpec& t,bool depth,uint32_t x,uint32_t y,unsigned sample){
     validate_target(t);
     if(x>=t.width||y>=t.height||sample>=(1u<<t.samples_log2))throw std::invalid_argument("EDRAM sample coordinate");
@@ -561,6 +568,18 @@ bool ReferenceTargetRenderer::try_uniform_depth_only(const TargetSpec& t,const F
     }
     throw std::invalid_argument("unknown depth-only target");
 }
+bool ReferenceTargetRenderer::try_defer_depth_only(const TargetSpec& t,const Frame& f){
+    // Compact, nonprogrammable depth/stencil-only draws need no native
+    // color generation. Keep the exact metadata journal already required
+    // for physical EDRAM; defer materialization until a genuine depth
+    // consumer. Do not divert complex geometry or alpha-dependent work.
+    if(f.draws.empty()||f.draws.size()>4)return false;
+    for(const auto& d:f.draws)
+        if(d.color_mask||d.programmable||d.alpha_test||d.count>6||native_reads_depth(d)||
+           !native_writes_depth(d))return false;
+    defer_metadata(t,f);
+    return true;
+}
 void ReferenceTargetRenderer::defer_metadata(const TargetSpec& t,const Frame& f){
     for(auto& e:targets_)if(e.spec==t){
         if(std::any_of(f.draws.begin(),f.draws.end(),[](const Draw& d){return d.color_mask!=0;}))e.uniform_color.reset();
@@ -815,7 +834,7 @@ bool EdramBridge::present(const GpuRing& r,uint32_t physical,uint32_t w,uint32_t
     // headroom rather than waiting for larger title-screen resources to fail.
     if(mallinfo().uordblks>56u*1024u*1024u){
         const auto before=pending_.cached_texture_bytes();
-        trim_optional_caches();
+        r.flush_deferred_physical();trim_optional_caches();
         if(before!=pending_.cached_texture_bytes()||presents_%120==0)allocation_log("pressure selective");
     }
 #endif
@@ -825,7 +844,7 @@ bool EdramBridge::present(const GpuRing& r,uint32_t physical,uint32_t w,uint32_t
         try{image=pending_.scanout(r,desc);}
         catch(const std::bad_alloc&){
             allocation_log("scanout allocation failed; reclaim");
-            trim_optional_caches();
+            r.flush_deferred_physical();trim_optional_caches();
             // Safe retry: no swap/guest-visible write has occurred.
             image=pending_.scanout(r,desc);
         }
@@ -883,6 +902,10 @@ bool EdramBridge::present(const GpuRing& r,uint32_t physical,uint32_t w,uint32_t
             unsigned(resolve_us_/timed_frames_),unsigned(present_us_/timed_frames_),unsigned(texture_decodes()),unsigned(resolved_texture_hits()),
             (unsigned long long)(presents_>1?wall_us_/timed_frames_:0),
             (unsigned long long)(wait_us_/timed_frames_),sync_calls_,unsigned(submissions_),unsigned(pending_.null_texture_bindings()));
+        const auto lazy=r.deferred_stats();
+        std::fprintf(log_,"GPU RESOLVE PROJECTION installed=%llu replaced=%llu materialized=%llu hits=%llu pending=%u bytes=%llu\n",
+            (unsigned long long)lazy.installed,(unsigned long long)lazy.replaced,(unsigned long long)lazy.materialized,
+            (unsigned long long)lazy.hits,unsigned(lazy.pending),(unsigned long long)lazy.bytes);
         std::fflush(log_);draw_us_=submit_us_=resolve_us_=present_us_=wall_us_=wait_us_=0;timed_frames_=sync_calls_=0;
     }
     return true;
@@ -1031,8 +1054,16 @@ bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
     TextureFetch dest{};dest.physical=base;dest.width=pitch;dest.height=h;dest.pitch=pitch;
     dest.tiled=true;dest.swizzle=0x688;dest.endian=info&7;
     auto span=texture_extent(dest);
-    // Validate the entire writable backing before retiring or modifying it.
-    auto out=r.physical_write(base,span);
+    const bool rb_swap=!depth_resolve&&(info&(1u<<24))!=0;
+    const bool identity=!depth_resolve&&!rect.x0&&!rect.y0&&rect.x1==spec.width&&rect.y1==spec.height&&
+                        pitch==spec.width&&h==spec.height;
+    if(rb_swap)dest.swizzle=0x60a;
+    const auto projection=identity&&backend_.edram_transfers()?resolve_projection_key(dest):0;
+    // A full-page overwrite can replace a previous unobserved
+    // projection. Partial and unusual descriptors validate/materialize
+    // ordinary writable RAM before any producer/clear side effect.
+    const bool defer=projection&&r.can_defer_physical_write(base,span);
+    auto out=defer?nullptr:r.physical_write(base,span);
     synchronize();
     if(!entry&&backend_.edram_transfers()&&
        (alias||(flags&&(partial||targets_.size()>=max_targets)))){
@@ -1040,9 +1071,6 @@ bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
         if(alias)++replacements_;
     }
     if(entry)entry->age=++age_;
-    const bool rb_swap=!depth_resolve&&(info&(1u<<24))!=0;
-    const bool identity=!depth_resolve&&!rect.x0&&!rect.y0&&rect.x1==spec.width&&rect.y1==spec.height&&
-                        pitch==spec.width&&h==spec.height;
     std::shared_ptr<const Texture> captured;
     Texture fallback;
     try{
@@ -1079,10 +1107,22 @@ bool EdramBridge::resolve(const GpuRing& r,const GpuRing::DrawPacket& packet){
     // is still an identity view of the captured GXM image. Register
     // that view under the exact physical bytes and composed swizzle.
     // Other fetch swizzles still decode normally.
-    if(rb_swap)dest.swizzle=0x60a;
-    const bool unchanged=identity&&pending_.unchanged_resolve(dest,out,span,image);
-    if(!unchanged)pack_resolve_rgba8(out,span,image,tiled_pitch,{rect.x0,rect.y0,rect.x1,rect.y1},dest.endian,rb_swap);
-    if(identity&&!unchanged)pending_.remember_resolve(dest,out,span,std::move(captured));
+    bool projected=false;
+    if(defer){
+        // Canonicalize a byte-identical image across producer generations.
+        // The saved immutable native association remains safe even if the
+        // new GPU allocation is different. No hash/sparse-sample proof.
+        auto prior=std::static_pointer_cast<const Texture>(r.deferred_physical(base,span,projection));
+        if(prior&&(prior==captured||prior->rgba==captured->rgba))captured=std::move(prior);
+        projected=r.defer_physical_write(base,span,projection,captured,materialize_resolve);
+    }
+    if(!projected){
+        if(!out)out=r.physical_write(base,span);
+        const auto& current=captured?*captured:fallback;
+        const bool unchanged=identity&&pending_.unchanged_resolve(dest,out,span,current);
+        if(!unchanged)pack_resolve_rgba8(out,span,current,tiled_pitch,{rect.x0,rect.y0,rect.x1,rect.y1},dest.endian,rb_swap);
+        if(identity&&!unchanged)pending_.remember_resolve(dest,out,span,std::move(captured));
+    }
     ++resolves_;
     if(flags){
         try{

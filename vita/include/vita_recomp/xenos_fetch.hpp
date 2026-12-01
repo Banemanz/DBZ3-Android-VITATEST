@@ -18,6 +18,17 @@ struct TextureFetch {
     std::optional<Filter> min_filter{};
     uint32_t border=0;
 };
+// Exact image view of a full RGBA8 resolve. Only complete 32x32 macro
+// tiles are eligible; padding, partial rectangles and other swizzles
+// require the ordinary guest byte projection. Sampler state is separate.
+inline uint64_t resolve_projection_key(const TextureFetch& f)noexcept{
+    if(f.unbound||!f.tiled||f.format!=TextureFormat::rgba8||!f.width||!f.height||
+       f.width%32||f.height%32||f.pitch!=f.width||f.width>max_surface_dimension||
+       f.height>max_surface_dimension||f.endian>3||(f.swizzle!=0x688&&f.swizzle!=0x60a))
+        return 0;
+    return 0x52534c5600000000ull|(uint64_t(f.width)<<20)|(uint64_t(f.height)<<8)|
+           (uint64_t(f.endian)<<1)|uint64_t(f.swizzle==0x60a);
+}
 TextureFetch texture_fetch(const GpuRing&,unsigned slot,bool allow_null=false);
 TextureFetch scanout_fetch(const GpuRing&,uint32_t physical,uint32_t w,uint32_t h);
 uint32_t xenos_tiled_offset(uint32_t x,uint32_t y,uint32_t pitch_blocks,uint32_t block_bytes);

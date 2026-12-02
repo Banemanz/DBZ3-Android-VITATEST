@@ -50,6 +50,10 @@ bool native_needs_depth(const Draw&) noexcept;
 bool native_point_lattice(const Frame&,Draw&,uint32_t width,uint32_t height) noexcept;
 // Explicitly approximate testing mode: only proven full-color, depth-free
 // programmable postprocessing may be shaded at a lower resolution.
+// Explicit speed tier: omit a full-screen, same-source neighborhood
+// effect and forward its immutable input instead. The color effect is
+// approximate; coverage, sampler identity and texture geometry are proved.
+std::shared_ptr<const Texture> postprocess_speed_source(const Frame&,const Draw&,uint32_t width,uint32_t height);
 std::optional<Frame> postprocess_preview(const Frame&,const Draw&,uint32_t width,uint32_t height,
                                          unsigned factor,uint32_t& reduced_width,uint32_t& reduced_height);
 // Preview-only compact color producer: finite, flat, depth-free fixed

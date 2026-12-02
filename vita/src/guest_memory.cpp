@@ -36,6 +36,8 @@ constexpr uint32_t physical_page=uint32_t(GuestMemory::page_size);
 std::array<uint32_t,3> physical_views(uint32_t p){return {0xa0000000u+p,0xc0000000u+p,0xe0000000u+p-physical_page};}
 bool overlap(uint32_t a,size_t n,uint32_t b,size_t m){return uint64_t(a)<uint64_t(b)+m&&uint64_t(b)<uint64_t(a)+n;}
 }
+GuestMemory::GuestMemory(size_t backing_budget_bytes)
+    : flat_tags_(std::make_unique<uintptr_t[]>(flat_page_count)), budget_(backing_budget_bytes) {}
 GuestMemory::~GuestMemory(){
     auto& r=deferred_registry();std::lock_guard lock(r.lock);r.states.erase(this);
 }
@@ -83,8 +85,11 @@ bool GuestMemory::can_defer_physical(uint32_t p,size_t n)const{
     auto& r=deferred_registry();std::lock_guard lock(r.lock);return deferred_destination(p,n)!=nullptr;
 }
 void GuestMemory::publish_deferred_pages(uint32_t p,size_t n,uint8_t* data)noexcept{
-    for(auto view:physical_views(p))for(size_t i=0;i<n;i+=page_size)
-        page(view+uint32_t(i))->set_data(data?data+i:nullptr);
+    for(auto view:physical_views(p))for(size_t i=0;i<n;i+=page_size){
+        const auto address=view+uint32_t(i);
+        page(address)->set_data(data?data+i:nullptr);
+        publish_tag(address);
+    }
 }
 bool GuestMemory::defer_physical(uint32_t p,size_t n,uint64_t key,
                               std::shared_ptr<const void> payload,DeferredWriter writer){
@@ -250,8 +255,11 @@ void GuestMemory::publish_block(uint32_t a,std::unique_ptr<Block> block,bool wri
     auto n=owner->bytes;
     owner->refs=n/page_size;
     blocks_.push_back(std::move(block));
-    for(size_t off=0;off<n;off+=page_size)
-        *page(a+uint32_t(off))={owner->data+off,owner,writable};
+    for(size_t off=0;off<n;off+=page_size){
+        const auto address=a+uint32_t(off);
+        *page(address)={owner->data+off,owner,writable};
+        publish_tag(address);
+    }
     committed_+=n;mapped_+=n/page_size;
 }
 bool GuestMemory::commit(uint32_t a,size_t n,bool writable){
@@ -351,6 +359,7 @@ bool GuestMemory::alias(uint32_t dst, uint32_t src, size_t n, bool writable) {
         p.set_writable(writable);
         ++p.block->refs;
         *page(dst + uint32_t(off)) = p;
+        publish_tag(dst + uint32_t(off));
     }
     mapped_ += n / page_size;
     return true;
@@ -362,6 +371,7 @@ bool GuestMemory::unmap(uint32_t a, size_t n) {
         auto& p = *page(at);
         --p.block->refs;
         p = {};
+        publish_tag(at);
     }
     mapped_ -= n / page_size;
     blocks_.erase(std::remove_if(blocks_.begin(), blocks_.end(), [&](const auto& b) {
@@ -374,11 +384,11 @@ bool GuestMemory::unmap(uint32_t a, size_t n) {
 }
 bool GuestMemory::protect(uint32_t a, size_t n, bool writable) {
     if (!page_range(a,n) || !present(a,n)) return false;
-    for (size_t off = 0; off < n; off += page_size){auto at=a+uint32_t(off);if(!page(at)->data())materialize_deferred(at,DeferredReason::mapping);page(at)->set_writable(writable);}
+    for (size_t off = 0; off < n; off += page_size){auto at=a+uint32_t(off);if(!page(at)->data())materialize_deferred(at,DeferredReason::mapping);page(at)->set_writable(writable);publish_tag(at);}
     return true;
 }
 size_t GuestMemory::metadata_bytes() const noexcept {
-    size_t bytes = sizeof(tables_) + blocks_.size() * sizeof(Block) + backing_stats().segments * sizeof(Backing)
+    size_t bytes = sizeof(tables_) + flat_page_count*sizeof(uintptr_t) + blocks_.size() * sizeof(Block) + backing_stats().segments * sizeof(Backing)
                  + blocks_.capacity() * sizeof(std::unique_ptr<Block>);
     for (const auto& t : tables_) if (t) bytes += sizeof(Table);
     return bytes;

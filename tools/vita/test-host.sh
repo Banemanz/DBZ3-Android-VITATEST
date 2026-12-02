@@ -62,6 +62,9 @@ for src in "${COMMON[@]}"; do
 done
 drain
 "$CXX" "${FLAGS[@]}" "${OBJECTS[@]}" vita/tests/self_test.cpp "${EXTRA_SOURCES[@]}" vita/tests/host_main.cpp "${CODEC_LIBS[@]}" -o "$OUT/host-probe"
+# Flat translation ownership/permission/deferred alias regression.
+"$CXX" "${FLAGS[@]}" "$OUT/host-objects/guest_memory.cpp.o" vita/tests/test_flat_memory.cpp -o "$OUT/test-flat-memory"
+"$OUT/test-flat-memory"
 "$OUT/host-probe"
 "$CXX" "${FLAGS[@]}" "${OBJECTS[@]}" vita/tests/test_loader.cpp "${CODEC_LIBS[@]}" -o "$OUT/host-loader"
 "$OUT/host-loader" "$OUT/host-import-screen.ppm"

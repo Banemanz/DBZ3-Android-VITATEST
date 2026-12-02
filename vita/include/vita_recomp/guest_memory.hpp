@@ -44,7 +44,7 @@ public:
     static constexpr uint64_t address_limit = uint64_t{1} << 32;
     static constexpr uint32_t mmio_begin = 0x7f000000u;
     static constexpr uint32_t mmio_end = 0x80000000u;
-    explicit GuestMemory(size_t backing_budget_bytes) : budget_(backing_budget_bytes) {}
+    explicit GuestMemory(size_t backing_budget_bytes);
     ~GuestMemory();
     GuestMemory(const GuestMemory&) = delete;
     GuestMemory& operator=(const GuestMemory&) = delete;
@@ -203,6 +203,11 @@ private:
         void set_writable(bool value)noexcept{tagged=(tagged&~uintptr_t(1))|uintptr_t(value);}
     };
     static_assert(sizeof(Page)==2*sizeof(void*), "compact page ABI");
+    // Dense tagged translation plane: one indexed load, no directory chase.
+    // The sparse ownership tables remain authoritative for mapping transactions.
+    // Only the mapping owner writes either plane; deferred aliases update both.
+    static constexpr size_t flat_page_count = size_t(1) << 20;
+    std::unique_ptr<uintptr_t[]> flat_tags_;
     using Table = std::array<Page, 1024>;
     std::array<std::unique_ptr<Table>, 1024> tables_{};
     std::vector<std::unique_ptr<Block>> blocks_;
@@ -221,6 +226,7 @@ private:
         return const_cast<Page*>(static_cast<const GuestMemory&>(*this).page(a));
     }
     void prepare_tables(uint32_t address, size_t size);
+    void publish_tag(uint32_t address) noexcept { flat_tags_[address >> 12] = page(address)->tagged; }
     bool vacant(uint32_t address, size_t size) const;
     bool present(uint32_t address, size_t size) const;
     const Page& checked(uint32_t address, Access access) const;
@@ -232,9 +238,7 @@ private:
     void validate(uint32_t address, size_t size, Access access) const;
     uint8_t* fast_page(uint32_t a, size_t n, Access access) const noexcept {
         if ((a & (page_size - 1)) > page_size - n) return nullptr;
-        auto p = page(a);
-        if(!p)return nullptr;
-        const auto entry=p->tagged;
+        const auto entry=flat_tags_[a >> 12];
         if(entry<=1u||(access==Access::write&&!(entry&1u)))return nullptr;
         // The offset and permission bit never overlap the page base.
         return reinterpret_cast<uint8_t*>((entry&~uintptr_t(1))+(a&(page_size-1)));

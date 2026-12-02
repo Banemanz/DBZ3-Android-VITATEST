@@ -3330,6 +3330,7 @@ struct GxmBackend::Impl {
     size_t preview_draws=0,preview_gpu_attempts=0,preview_gpu_draws=0,preview_expands=0,preview_early=0,preview_native_scales=0;
     size_t detached_batches=0,detached_draws=0,restore_elisions=0;
     size_t compact_fixed_attempts=0,compact_fixed_draws=0,compact_fixed_seeds=0;
+    size_t speed_source_attempts=0,speed_source_forwards=0,compact_msaa_forwards=0;
     uint64_t compact_fixed_pixels=0;
     size_t depth_seed_passes=0,depth_seed_rectangles=0,depth_seed_rejects=0;
     size_t native_draws=0,cpu_draws=0,transfers=0,uniform_seeds=0,frames=0,dual_draws=0,triple_draws=0,cpu_lowered=0,fast_clears=0,clip_draws=0,alpha_draws=0,msaa_draws=0;
@@ -3434,6 +3435,8 @@ struct GxmBackend::Impl {
                 unsigned(shadow.backing_color_restores()),unsigned(shadow.backing_depth_restores()));
             std::fprintf(log,"GPU DEPTH JOURNAL elided=%u\n",unsigned(depth_only_journaled));
             std::fprintf(log,"GPU DETACHED DEPTH batches=%u draws=%u prefix_restore_elisions=%u\n",unsigned(detached_batches),unsigned(detached_draws),unsigned(restore_elisions));
+            std::fprintf(log,"GPU SPEED SOURCE attempts=%u forwards=%u compact_msaa=%u\n",
+                unsigned(speed_source_attempts),unsigned(speed_source_forwards),unsigned(compact_msaa_forwards));
             std::fprintf(log,"GPU COMPACT FIXED attempts=%u draws=%u seeds=%u pixels_avoided=%llu\n",
                 unsigned(compact_fixed_attempts),unsigned(compact_fixed_draws),unsigned(compact_fixed_seeds),
                 (unsigned long long)compact_fixed_pixels);
@@ -3449,7 +3452,7 @@ struct GxmBackend::Impl {
             unsigned v=0;if(std::fscanf(file,"%u",&v)==1&&(v==0||v==2||v==4||v==8))preview_factor=v;
             std::fclose(file);
         }
-        if(log&&preview_factor){std::fprintf(log,"GPU APPROXIMATE POSTFX PREVIEW factor=%u (testing only; compact cinematic producer at factor>=4)\n",preview_factor);std::fflush(log);}
+        if(log&&preview_factor){std::fprintf(log,"GPU APPROXIMATE POSTFX PREVIEW factor=%u (8=omit same-source neighborhood effects; compact cinematic producer at factor>=4)\n",preview_factor);std::fflush(log);}
         renderer.init(log,movie_only);
     }
     ~Impl(){if(restore){try{renderer.finish_display();present_display(restore);}catch(...){}}}
@@ -3539,6 +3542,19 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
     validate(frame);
     if(!preserve)b.cpu_written(spec,true,true);
     b.shadow.prepare_native(spec,preserve);
+    // The common isolated screen graph needs neither the generic lowering
+    // transaction nor a new scene in Speed8. Keep all ordinary geometry on
+    // the existing route. No CPU pixel read is needed to select this path.
+    if(b.preview_factor==8&&frame.draws.size()==1&&frame.draws.front().programmable){
+        ++b.speed_source_attempts;
+        try{
+            if(auto source=postprocess_speed_source(frame,frame.draws.front(),spec.width,spec.height)){
+                b.shadow.adopt_full_color_lease(spec,std::move(source));
+                b.cpu_written(spec,true,false);
+                ++b.speed_source_forwards;++b.preview_draws;return;
+            }
+        }catch(const std::bad_alloc&){}
+    }
     // GXM rasterizes the same representative sample as the reference
     // path. MSAA dirty color lanes are tracked by the cheap metadata
     // raster, leaving untouched physical samples in EDRAM.
@@ -3679,6 +3695,18 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
         if(executable[first]==NativeLower::unsupported&&frame.draws[first].programmable){
             const auto& original=frame.draws[first];++b.graph_attempts;
             PerfTimer timer{b.graph_us};std::string reason;
+            // Speed8 is an explicit opt-in removal of same-source screen
+            // post-effects, not a shader fidelity shortcut in exact mode.
+            if(b.preview_factor==8&&frame.draws.size()>1){
+                ++b.speed_source_attempts;
+                try{
+                    if(auto source=postprocess_speed_source(frame,original,spec.width,spec.height)){
+                        b.shadow.adopt_full_color_lease(spec,std::move(source));
+                        b.cpu_written(spec,true,false);
+                        ++b.speed_source_forwards;++b.preview_draws;++first;continue;
+                    }
+                }catch(const std::bad_alloc&){}
+            }
             if(b.preview_factor&&try_preview(first,false,4)){
                 ++b.graph_compiled;++b.graph_dep_compiled;++first;continue;
             }
@@ -3817,10 +3845,21 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
             if(clear)++b.uniform_seeds;
             // Preview4 only: native cinematic/three-plane color producer
             // at half width/height, with an immutable logical point lease.
-            // Never reduce multisample or depth-dependent mesh geometry.
-            if(b.preview_factor>=4&&detached&&!spec.samples_log2){
+            // In Speed8 an opaque full-target replacement or a previously
+            // authoritative equal-color MSAA plane may use the shared
+            // all-samples approximation. Independent sample colors are
+            // not reduced. Depth/stencil remain full-sized and journaled.
+            const bool compact_msaa=b.preview_factor==8&&spec.samples_log2&&
+                ((overwrite&&fully_overwrites_target(batch,spec.width,spec.height))||
+                    b.shadow.all_color_samples_written(spec));
+            if(b.preview_factor>=4&&detached&&(!spec.samples_log2||compact_msaa)){
                 uint32_t rw=0,rh=0;
-                if(auto compact=fixed_color_preview(batch,spec.width,spec.height,2,rw,rh)){
+                unsigned compact_factor=b.preview_factor==8?4:2;
+                auto compact=fixed_color_preview(batch,spec.width,spec.height,compact_factor,rw,rh);
+                if(!compact&&compact_factor==4){
+                    compact_factor=2;compact=fixed_color_preview(batch,spec.width,spec.height,compact_factor,rw,rh);
+                }
+                if(compact){
                     ++b.compact_fixed_attempts;
                     auto restore=cpu_seed;
                     if(!overwrite&&!needs_seed)restore=b.renderer.capture(spec,true);
@@ -3829,7 +3868,7 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
                     // a real seed available before publishing the result.
                     if(overwrite&&!native_color_independent(*compact,rw,rh))compact.reset();
                     if(compact&&(overwrite||clear||restore)){
-                        auto image=b.renderer.try_preview_fixed(spec,*compact,2,clear,restore);
+                        auto image=b.renderer.try_preview_fixed(spec,*compact,compact_factor,clear,restore);
                         if(image){
                             b.shadow.adopt_full_color_lease(spec,point_scaled_texture(image,spec.width,spec.height));
                             // Original full-resolution depth/stencil
@@ -3839,7 +3878,7 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
                                 b.shadow.defer_metadata(spec,native);
                             b.cpu_written(spec,true,true);
                             b.renderer.note_virtual_lease();
-                            ++b.compact_fixed_draws;b.compact_fixed_seeds+=bool(restore);
+                            ++b.compact_fixed_draws;b.compact_fixed_seeds+=bool(restore);b.compact_msaa_forwards+=compact_msaa;
                             b.compact_fixed_pixels+=uint64_t(spec.width)*spec.height-uint64_t(rw)*rh;
                             b.native_draws+=batch.draws.size();b.detached_draws+=native.draws.size();++b.detached_batches;
                             for(const auto& draw:batch.draws){b.clip_draws+=draw.clip_position;b.triple_draws+=draw.texture_combine==TextureCombine::triple_poly;}

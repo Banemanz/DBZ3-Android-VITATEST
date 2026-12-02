@@ -2455,3 +2455,17 @@ Read [M78_NATIVE_D3D_SUBMISSION.md](M78_NATIVE_D3D_SUBMISSION.md). Six native SD
 ## M79 continuation (2026-12-02)
 
 Read [M79_NATIVE_CONTINUATIONS_AND_COLOR_PLANES.md](M79_NATIVE_CONTINUATIONS_AND_COLOR_PLANES.md) first. M78 trace shows four native state uploads 100% admitted, but whole Begin 0/1062; changing-frame renderer wall remains 171.7 ms (explicit waits only 3.4 ms). M79 uses original state/allocator prelude and native late draw packet continuation, lazy GXM planes, exact composition of grid/point views, and Preview4-only reduced cinematic fixed color producer. Keep all existing feedback certification gates and exact model/depth paths. No new title test or proven crash fix. Next: measure actual M79 admissions, investigate native GPU dependency chaining/scene fusion and direct hardware programmable vertex/palette execution; actual in-game SFD lifecycle remains unproven. Do not require lengthy owner tests for synthetic checks. Owner-private compatible 45-object cache separate from source-only PR.
+
+## M80 continuation (2026-12-02)
+
+Read [M80_FLAT_MEMORY_AND_SPEED8.md](M80_FLAT_MEMORY_AND_SPEED8.md) first.
+The newer M79 log is the 10:43 file, 1,368 frames (not the 630-frame M78
+10:20 file), native late Begin 3,283/3,283; compact fixed zero, 253 ms
+changing-frame renderer wall. Flat tagged memory and all 45 rebuilt AOT
+objects, Speed8 direct immutable neighborhood-source forwarding and
+MSAA-aware 4x compact cinematic producer; explicit L+Square quick-skip /
+R+Square native intro with bounded input and original guest ownership.
+Native codec lifecycle and actual model crash still unproved; don't demand
+another extended test. See fresh Wii-port research, concrete differential
+receipts and rebuild directions in M80. Only source/tests/docs on PR #1;
+private checkpoint has the new memory ABI.

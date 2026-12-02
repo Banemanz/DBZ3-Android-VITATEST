@@ -2977,6 +2977,79 @@ int main(int argc,char** argv){
                 reference_submit(post,fast,640,480,false,true);
                 auto quick=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
                 check(matches(ref,fast),"M40 four-lane nonuniform nine-tap raster matches interpreter");
+                // Speed8 removes a complete neighborhood effect and adopts
+                // its immutable input. Use a true 640x480 source so the
+                // forwarding route does not need resampling or any GPU work.
+                auto speed_program=std::make_shared<ProgrammableDraw>(*p);
+                for(auto& vertex:speed_program->vertices){float qw=vertex.position[3];for(auto& q:vertex.position)q/=qw;}
+                uint32_t speed_reads=0;
+                auto speed_source=std::make_shared<Texture>();speed_source->width=640;speed_source->height=480;
+                speed_source->deferred=std::make_shared<DeferredTexturePixels>(640*480,[&speed_reads]{
+                    ++speed_reads;RenderPixels pixels(640*480);
+                    for(unsigned y=0;y<480;++y)for(unsigned x=0;x<640;++x)
+                        pixels[y*640+x]=0xff000000u|(x*255/639)|(y*255/479)<<8|((x+y)*255/1118)<<16;
+                    return pixels;
+                });
+                speed_program->samplers[0].texture=speed_source;
+                auto speed_draw=pd;speed_draw.programmable=speed_program;
+                auto speed_frame=post;speed_frame.draws={speed_draw};speed_frame.textures.push_back(speed_source);
+                auto begin_speed=std::chrono::steady_clock::now();
+                std::shared_ptr<const Texture> forwarded;
+                for(unsigned n=0;n<100;++n)forwarded=postprocess_speed_source(speed_frame,speed_draw,640,480);
+                auto speed_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-begin_speed).count();
+                check(forwarded==speed_source&&speed_reads==0,"M80 nine-tap speed route forwards immutable source without reading texels");
+                if(forwarded){
+                    // Exact reference for the smooth synthetic image; not a
+                    // claim the deliberately omitted effect is exact.
+                    auto old_begin=std::chrono::steady_clock::now();
+                    auto exact=reference_draw(speed_frame,640,480);
+                    auto old_exact_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-old_begin).count();
+                    uint32_t sw=0,sh=0;
+                    auto quarter=postprocess_preview(speed_frame,speed_draw,640,480,4,sw,sh);
+                    check(bool(quarter),"M80 baseline Preview4 fixture");
+                    old_begin=std::chrono::steady_clock::now();
+                    if(quarter)(void)reference_draw(*quarter,sw,sh);
+                    auto old_preview_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-old_begin).count();
+                    std::printf("BENCH M80 reference full=%lld us Preview4=%lld us; source forwarding mean %.2f us (different renderer work)\n",
+                        (long long)old_exact_us,(long long)old_preview_us,double(speed_us)/100);
+                    const auto& proxy=forwarded->pixels();
+                    unsigned worst=0;uint64_t sum=0;
+                    for(size_t j=0;j<proxy.size();++j)for(unsigned lane=0;lane<3;++lane){
+                        unsigned diff=unsigned(std::abs(int((proxy[j]>>(lane*8))&255)-int((exact[j]>>(lane*8))&255)));
+                        worst=std::max(worst,diff);sum+=diff;
+                    }
+                    check(worst<=4,"M80 synthetic smooth neighborhood preview bounded visual error");
+                    std::printf("BENCH M80 speed source 100 forwards=%lld us, mean RGB error %.3f, max=%u (smooth fixture)\n",(long long)speed_us,double(sum)/(proxy.size()*3),worst);
+                    if(argc>1)for(auto kind:{0,1}){
+                        std::ofstream ppm(std::string(argv[1])+(kind?".m80-speed8.ppm":".m80-full-effect.ppm"),std::ios::binary);
+                        ppm<<"P6\n640 480\n255\n";for(auto c:kind?proxy:exact){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}
+                    }
+                }
+                speed_draw.depth_write=true;
+                check(!postprocess_speed_source(speed_frame,speed_draw,640,480),"M80 speed route rejects depth writes");
+                speed_draw.depth_write=false;speed_draw.scissor=Scissor{1,0,640,480};
+                check(!postprocess_speed_source(speed_frame,speed_draw,640,480),"M80 speed route rejects partial target");
+                speed_draw.scissor.reset();speed_program->vertices[0].varying[0][0]+=.5f;
+                check(!postprocess_speed_source(speed_frame,speed_draw,640,480),"M80 speed route rejects displaced coordinates");
+                speed_program->vertices[0].varying[0][0]-=.5f;speed_program->vertices[0].position[3]=2.f;
+                check(!postprocess_speed_source(speed_frame,speed_draw,640,480),"M80 speed route rejects perspective");
+                speed_program->vertices[0].position[3]=1.f;
+                speed_program->samplers[0].u=Address::repeat;
+                check(!postprocess_speed_source(speed_frame,speed_draw,640,480),"M80 speed route rejects repeated texture");
+                speed_program->samplers[0].u=Address::clamp;
+                // Authoritative all-sample publication without making a
+                // color/depth dense copy or changing the original depth.
+                if(forwarded){
+                    const TargetSpec ms{0,1024,640,640,480,2};
+                    ReferenceTargetRenderer shadow(true);shadow.restore_edram_target(ms);
+                    shadow.clear_depth(ms,.375f,23);
+                    auto depth_before=shadow.resolve_samples(ms,0,true)->rgba;
+                    shadow.adopt_full_color_lease(ms,forwarded);
+                    bool same=shadow.all_color_samples_written(ms);
+                    for(uint8_t sample:{0,1,2,3,4,5,6})same&=shadow.resolve_samples(ms,sample,false)->pixels()==forwarded->pixels();
+                    check(same&&shadow.resolve_samples(ms,0,true)->rgba==depth_before,"M80 forward all MSAA samples while preserving depth");
+                }
+
                 std::string graph_error;
                 auto gpu_plan=compile_native_graph(post,pd,640,480,&graph_error);
                 if(!gpu_plan)std::printf("M42 native graph rejection: %s\n",graph_error.c_str());

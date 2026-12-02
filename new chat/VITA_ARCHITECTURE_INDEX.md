@@ -1,8 +1,10 @@
-# Vita native architecture: source-of-truth index (M79)
+# Vita native architecture: source-of-truth index (M80)
 
 Read this before rediscovering the stack.
 
-**Owner priority (M79):** aggressive native subsystem replacement; Vita3K title is intolerably slow and the last reported crash was at a player character model (e.g. Goku). Do not request another 45-minute reproduction for generic validation. Latest M78 trace reaches 630 frames/first changing opening SFD, no crash evidence. Ordinary exact launch and Preview4 remain accessible. Native actual guest decoder replacement, major GXM producer/consumer waits, model/animation/geometry lowering and model crash are still open.
+**Owner priority (M80):** pursue major subsystem replacements rather than serial tiny speedups. Current M79 trace is 1,368 frames, 3,283/3,283 late D3D Begin hits, zero compact cinematic admissions, ~253 ms renderer wall in changing movie phase. Actual title remains intolerably slow; no model-crash fix proved. Do not ask for another lengthy title test. Exact and Speed8 are separate fidelity routes. Native CRI playback ABI, whole frame pipeline, hardware vertex/skin and crash analysis still open.
+
+**M80:** [M80_FLAT_MEMORY_AND_SPEED8.md](M80_FLAT_MEMORY_AND_SPEED8.md) — fresh Monster Hunter Tri / Wiitacompiled study, flat tagged 4-KiB VPN translation (45 AOT units rebuilt), Speed8 full-screen same-source neighborhood effect elimination, MSAA-aware compact cinematic producer, bounded native opening skip request/quick launch. 825/825 Linux loader; no actual title FPS claim.
 
 **M79:** [M79_NATIVE_CONTINUATIONS_AND_COLOR_PLANES.md](M79_NATIVE_CONTINUATIONS_AND_COLOR_PLANES.md) — late native Begin/Indexed continuation after exact SDK linkage/allocator, lazy GXM color/depth planes, exact point/grid view composition, opt-in compact three-plane video producer. Latest M78 trace 630 frames; zero whole-Begin hits despite all four native upload paths hitting 100%. No title-speed or model-crash fix claim.
 

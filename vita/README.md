@@ -6,6 +6,22 @@ contains no game binary, generated game code, game-derived shaders or assets.
 M15 additionally supports an explicit local link with an existing, user-supplied
 ARMv7 AOT object set; that build is for private owner testing, not CI or distribution.
 
+## M80 flat translated RAM / Speed8
+
+See [M80 handoff](../new%20chat/M80_FLAT_MEMORY_AND_SPEED8.md).
+The dense tagged VPN plane replaces sparse lookup in scalar AOT memory
+access, retaining all checked slow paths, ownership and deferred aliases
+(4 MiB ARM metadata overhead); recompile all AOT objects after the ABI
+change with tools/vita/rebuild-prepared-aot.sh. Separate factor 8 speed
+tier intentionally omits admitted same-source full-screen neighborhood
+effects and reduces admitted detached cinematic producers to quarter-axis
+resolution including eligible equal-color MSAA. Ordinary exact path
+unchanged in rendering policy. Square normal, L+Square quick request
+opening skip, R+Square native pre-play + skip request, L native movie test.
+Guest title must accept its own skip controls. Native SFD MPEG/ADX is
+CPU decoding; verified compatible AVC/AAC cache uses hardware.
+No claim of playable title FPS or player-model crash fix.
+
 ## M79 native continuation / color planes
 
 See [M79 handoff](../new%20chat/M79_NATIVE_CONTINUATIONS_AND_COLOR_PLANES.md).

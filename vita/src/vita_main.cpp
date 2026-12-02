@@ -101,7 +101,7 @@ int main() {
 #ifdef VITA_RECOMP_LOCAL_AOT
             screen.message("ORIGINAL MEDIA VERIFIED",summary,"LOCAL AOT CORE LINKED. EXPERIMENTAL BOOT.",
                 #if defined(VITA_RECOMP_HARDWARE_MOVIE)
-                "SQUARE: GAME   R+SQUARE: NATIVE INTRO");
+                "SQUARE GAME  R+SQUARE NATIVE  L+SQUARE SKIP");
 #elif defined(VITA_RECOMP_NATIVE_MOVIE)
                 "SQUARE: LAUNCH   L: MOVIE TEST   START: EXIT");
 #else
@@ -123,7 +123,7 @@ int main() {
     for(;;) {
         SceCtrlData pad{};
         sceCtrlPeekBufferPositive(0,&pad,1);
-        const auto pressed=pad.buttons&~last;
+        auto pressed=pad.buttons&~last;
         last=pad.buttons;
         if(pressed&SCE_CTRL_START)break;
         if(pressed&SCE_CTRL_SELECT){
@@ -158,7 +158,15 @@ int main() {
 #endif
 #ifdef VITA_RECOMP_LOCAL_AOT
 #ifdef VITA_RECOMP_NATIVE_MOVIE
-        if(!failed&&ready&&(pressed&SCE_CTRL_LTRIGGER)){
+        // L alone remains the standalone test. If Square joins while L
+        // is held, dispatch the explicit quick-launch chord instead.
+        if(!failed&&ready&&(pressed&SCE_CTRL_LTRIGGER)&&!(pad.buttons&SCE_CTRL_SQUARE)){
+            while((pad.buttons&SCE_CTRL_LTRIGGER)&&!(pad.buttons&SCE_CTRL_SQUARE)){
+                sceDisplayWaitVblankStart();sceCtrlPeekBufferPositive(0,&pad,1);
+            }
+            if(pad.buttons&SCE_CTRL_SQUARE)pressed|=SCE_CTRL_SQUARE;
+        }
+        if(!failed&&ready&&(pressed&SCE_CTRL_LTRIGGER)&&!(pad.buttons&SCE_CTRL_SQUARE)){
             screen.message("NATIVE MOVIE BENCHMARK","UNPACED VIDEO / AUDIO DECODE ONLY","CIRCLE OR START RETURNS","SEE PROBE.LOG");
             present_status();
             const auto movie=installed_movie(destination,"opening",true);
@@ -187,13 +195,14 @@ int main() {
 #endif
         if(!failed&&ready&&(pressed&SCE_CTRL_SQUARE)){
             bool native_intro=false;
+            const bool quick_intro_skip=(pad.buttons&SCE_CTRL_LTRIGGER)!=0;
 #ifdef VITA_RECOMP_HARDWARE_MOVIE
-            if(pad.buttons&SCE_CTRL_RTRIGGER){
+            if(!quick_intro_skip&&(pad.buttons&SCE_CTRL_RTRIGGER)){
                 // Explicit alternative launch: native playback before
-                // any guest/GXM/audio ownership, then one ordinary guest
-                // Start request during the observed opening file session.
+                // any guest/GXM/audio ownership, then bounded ordinary
+                // Start requests during the observed opening file session.
                 // The title must actually honor its own skip control.
-                screen.message("NATIVE INTRO + GAME","PLAYS MOVIE BEFORE GUEST BOOT","THEN ATTEMPTS ONE GUEST START PRESS","CIRCLE OR START SKIPS NATIVE MOVIE");
+                screen.message("NATIVE INTRO + GAME","PLAYS MOVIE BEFORE GUEST BOOT","THEN REQUESTS GUEST INTRO SKIP","CIRCLE OR START SKIPS NATIVE MOVIE");
                 present_status();
                 const auto movie=installed_movie(destination,"opening",true);
                 if(movie.state==MovieInstallState::cache_verified)
@@ -206,11 +215,15 @@ int main() {
                 do {sceCtrlPeekBufferPositive(0,&pad,1);sceDisplayWaitVblankStart();}while(pad.buttons&(SCE_CTRL_SQUARE|SCE_CTRL_RTRIGGER|SCE_CTRL_START|SCE_CTRL_CIRCLE));
             }
 #endif
+            if(quick_intro_skip){
+                if(log)std::fprintf(log,"QUICK LAUNCH user requested opening skip\n");
+                do {sceCtrlPeekBufferPositive(0,&pad,1);sceDisplayWaitVblankStart();}while(pad.buttons&(SCE_CTRL_SQUARE|SCE_CTRL_LTRIGGER|SCE_CTRL_START|SCE_CTRL_CIRCLE));
+            }
             screen.message("LAUNCHING LOCAL AOT","ORIGINAL DISC INSTALL VERIFIED","EXPERIMENTAL BOOT. UNIMPLEMENTED IMPORTS STOP.","PLEASE WAIT");
             present_status();
             try{
                 render::GxmBackend graphics(address,true,log);
-                run_local_aot(root,destination,graphics,log,native_intro);
+                run_local_aot(root,destination,graphics,log,native_intro,quick_intro_skip);
                 screen.message("AOT ENTRY RETURNED","SEE PROBE.LOG","SQUARE: RETRY","START: EXIT");
             }catch(const std::exception& e){
                 if(log){std::fprintf(log,"AOT STOPPED %s\n",e.what());std::fflush(log);}

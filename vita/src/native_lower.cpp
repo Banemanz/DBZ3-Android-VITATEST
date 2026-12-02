@@ -612,6 +612,129 @@ std::optional<Frame> postprocess_preview(const Frame& source,const Draw& d,uint3
     if(!fully_overwrites_target(coverage,a,b))return {};
     rw=a;rh=b;return result;
 }
+std::shared_ptr<const Texture> postprocess_speed_source(const Frame& frame,const Draw& draw,uint32_t w,uint32_t h){
+    using Op=FragmentPlan::Op;
+    // Reuse the complete two-triangle coverage and no-depth/no-discard
+    // contract of the existing preview. No title shader ID or content hash.
+    uint32_t rw=0,rh=0;
+    if(w<320||h<240||!postprocess_preview(frame,draw,w,h,8,rw,rh))return {};
+    const auto& p=*draw.programmable;
+    auto graph=prepare_draw_fragment(p,false);
+    if(!graph||graph->fetches.size()<4||graph->fetches.size()>16||graph->nodes.size()>2048)return {};
+    std::array<const ShaderVertex*,6> verts{};
+    const auto vp=draw.viewport.value_or(default_viewport(w,h));
+    for(unsigned j=0;j<6;++j){
+        verts[j]=&p.vertices[frame.indices[draw.first+j]-p.first_vertex];
+        const auto& q=verts[j]->position;
+        if(!std::isfinite(q[3])||q[3]<=0||(j&&q[3]!=verts[0]->position[3]))return {};
+    }
+    // A sample coordinate must be an affine function of the interpolated
+    // inputs with a bounded deviation (e.g. flooring a texel coordinate).
+    // Never bypass screen distortion, dependent/sample-driven coordinates,
+    // a different resource, a mask, or a picture-in-picture texture.
+    struct Coordinate {bool valid=false,constant=false;std::array<double,6> at{};double error=0;};
+    std::vector<Coordinate> coords(graph->nodes.size());
+    auto literal=[](double x){Coordinate r;if(std::isfinite(x)){r.valid=r.constant=true;r.at.fill(x);}return r;};
+    auto scale=[](Coordinate a,double k){if(!std::isfinite(k))return Coordinate{};for(auto& x:a.at)x*=k;a.error*=std::abs(k);return a;};
+    auto add_coords=[](Coordinate a,const Coordinate& b){if(!a.valid||!b.valid)return Coordinate{};for(unsigned j=0;j<6;++j)a.at[j]+=b.at[j];a.error+=b.error;a.constant&=b.constant;return a;};
+    std::shared_ptr<const Texture> source;
+    unsigned samples=0;
+    for(size_t i=0;i<graph->nodes.size();++i){
+        const auto& n=graph->nodes[i];auto& c=coords[i];
+        auto get=[&](uint16_t a){return a<i?coords[a]:Coordinate{};};
+        switch(n.op){
+        case Op::literal:c=literal(n.value);break;
+        case Op::input:
+            if(n.a>=64)return {};
+            c.valid=true;
+            for(unsigned j=0;j<6;++j)c.at[j]=(p.varying_mask&(1u<<(n.a/4)))?verts[j]->varying[n.a/4][n.a%4]:0;
+            c.constant=std::all_of(c.at.begin(),c.at.end(),[&](double v){return v==c.at[0];});break;
+        case Op::flush:c=get(n.a);break;
+        case Op::neg:c=scale(get(n.a),-1);break;
+        case Op::add:c=add_coords(get(n.a),get(n.b));break;
+        case Op::sub:c=add_coords(get(n.a),scale(get(n.b),-1));break;
+        case Op::mul:{auto a=get(n.a),b=get(n.b);
+            if(a.valid&&a.constant&&!a.error)c=scale(b,a.at[0]);
+            else if(b.valid&&b.constant&&!b.error)c=scale(a,b.at[0]);
+            break;}
+        case Op::floor:case Op::trunc:c=get(n.a);if(c.valid){c.error+=1;c.constant=false;}break;
+        case Op::sat:{
+            c=get(n.a);if(c.valid){
+                double deviation=0;for(double x:c.at)deviation=std::max(deviation,std::abs(x-std::clamp(x,0.0,1.0)));
+                c.error+=deviation;c.constant=false;
+            }break;}
+        case Op::min:case Op::max:{
+            auto a=get(n.a),b=get(n.b);
+            if(a.valid&&a.constant&&!a.error)std::swap(a,b);
+            if(a.valid&&b.valid&&b.constant&&!b.error){
+                c=a;double deviation=0;
+                for(double x:a.at)deviation=std::max(deviation,std::abs(x-(n.op==Op::min?std::min(x,b.at[0]):std::max(x,b.at[0]))));
+                c.error+=deviation;
+            }break;}
+
+        case Op::sample:{
+            if(n.c>=graph->fetches.size())return {};
+            const auto& f=graph->fetches[n.c];
+            if(f.slot>=p.samplers.size()||f.guard!=UINT16_MAX)return {};
+            const auto& sampler=p.samplers[f.slot];const auto& t=sampler.texture;
+            if(!t||t->depth24||!t->width||!t->height||t->pixel_count()!=size_t(t->width)*t->height||
+               sampler.u!=Address::clamp||sampler.v!=Address::clamp||f.mag>3||f.min>3||f.mag==2||f.min==2||
+               (source&&t!=source))return {};
+            // Forward exact dimensions or an integer point-expansion. A
+            // new arbitrary resample is not a lease and may cost another scene.
+            if(w%t->width||h%t->height)return {};
+            auto u=get(n.a),v=get(n.b);if(!u.valid||!v.valid)return {};
+            constexpr double radius=8.0;
+            for(unsigned j=0;j<6;++j){
+                auto q=verts[j]->position;
+                auto x=(double(q[0])/q[3]*vp.xs+vp.xo)*t->width/w;
+                auto y=(double(q[1])/q[3]*vp.ys+vp.yo)*t->height/h;
+                auto ue=(f.unnormalized?u.at[j]:u.at[j]*t->width)+f.ox;
+                auto ve=(f.unnormalized?v.at[j]:v.at[j]*t->height)+f.oy;
+                auto du=std::abs(ue-x)+u.error*(f.unnormalized?1:t->width);
+                auto dv=std::abs(ve-y)+v.error*(f.unnormalized?1:t->height);
+                if(!std::isfinite(du)||!std::isfinite(dv)||du>radius||dv>radius)return {};
+            }
+            source=t;++samples;break;}
+        default:break; // may be part of the omitted color effect, never a coordinate
+        }
+        if(c.valid&&(!std::isfinite(c.error)||std::any_of(c.at.begin(),c.at.end(),[](double x){return !std::isfinite(x)||std::abs(x)>1e9;})))c={};
+    }
+    if(!source||samples<4)return {};
+    // At least one same-channel sample must actually contribute to each
+    // RGB output. Exclude constant fills, masks and channel-only buffers.
+    // Speed tier intentionally removes all neighborhood color math
+    // (blur, sharpen, tonemapping, etc.), not just the texture reads.
+    struct Dependencies {uint8_t lanes=0;bool supported=false;};
+    std::vector<Dependencies> live(graph->nodes.size());
+    for(size_t i=0;i<graph->nodes.size();++i){
+        const auto& n=graph->nodes[i];auto& r=live[i];
+        auto get=[&](uint16_t k){return k<i?live[k]:Dependencies{};};
+        auto merge=[](Dependencies a,Dependencies b){return Dependencies{uint8_t(a.lanes|b.lanes),a.supported&&b.supported};};
+        switch(n.op){
+        case Op::literal:r={0,true};break;
+        case Op::sample_lane:if(n.b<4&&n.a<i&&graph->nodes[n.a].op==Op::sample)r={uint8_t(1u<<n.b),true};break;
+        case Op::abs:case Op::neg:case Op::flush:case Op::sat:case Op::fract:case Op::trunc:case Op::floor:
+        case Op::exp2:case Op::log2:case Op::log_clamp:case Op::reciprocal:case Op::reciprocal_clamp:case Op::reciprocal_zero:
+        case Op::rsqrt:case Op::rsqrt_clamp:case Op::rsqrt_zero:case Op::sqrt:case Op::sin:case Op::cos:r=get(n.a);break;
+        case Op::add:case Op::sub:case Op::mul:case Op::min:case Op::max:
+            r=merge(get(n.a),get(n.b));break;
+        default:break; // reject input gradients, conditional masks, etc.
+        }
+    }
+    for(unsigned lane=0;lane<3;++lane){
+        auto k=graph->color[lane];if(k>=live.size()||!live[k].supported||!(live[k].lanes&(1u<<lane)))return {};
+    }
+    // Preserve alpha convention: same-source alpha or explicit opaque/
+    // transparent literal. No arbitrary alpha compositing is bypassed.
+    auto ak=graph->color[3];if(ak>=live.size()||!live[ak].supported)return {};
+    const auto& an=graph->nodes[ak];
+    uint16_t swizzle=0x688;
+    if(an.op==Op::literal&&(an.value==0||an.value==1))swizzle=uint16_t((swizzle&0x1ff)|((an.value==1?5:4)<<9));
+    else if(live[ak].lanes!=8)return {};
+    if(swizzle!=0x688)source=channel_texture_view(source,swizzle);
+    return source->width==w&&source->height==h?source:point_scaled_texture(source,w,h);
+}
 std::optional<uint32_t> NativeTextureViews::constant_color(const std::shared_ptr<const Texture>& src){
     if(!src||src->depth24||!src->cpu_resident()||!src->pixel_count())return {};
     for(auto it=uniform_textures_.begin();it!=uniform_textures_.end();){

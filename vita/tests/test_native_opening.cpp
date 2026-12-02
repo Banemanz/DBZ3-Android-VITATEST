@@ -34,5 +34,25 @@ int main(){
         check(!h.open("game:/us/opening.sfd",9,1000000),"cannot rearm");
         ++cases;
     }
-    std::printf("M77 native opening: %u launch, exact path, read, close, physical input and one-pulse state replays PASS\n",cases);
+    for(unsigned stop=0;stop<=8;++stop){
+        NativeOpeningHandoff h(true,8);
+        check(h.open("game:/us/opening.sfd",7,1000000),"retry exact opening");
+        check(h.read(7,4,524288,524288),"retry read gate");
+        unsigned pulses=0;
+        for(unsigned i=0;i<256;++i){
+            if(pulses==stop&&stop<8){h.close(7);break;}
+            uint16_t b=0;bool hit=h.filter(b);
+            if(hit){check(b==0x10,"retry start only");++pulses;
+                b=0;check(!h.filter(b)&&b==0,"retry releases between edges");
+            }else check(b==0,"retry no extra input");
+        }
+        check(pulses==stop&&h.pulses()==stop,"bounded retries/close");
+        uint16_t b=0;check(!h.filter(b),"no pulse after close/exhaustion");
+    }
+    NativeOpeningHandoff manual(true,8);
+    check(manual.open("game:/us/opening.sfd",5,1000000)&&manual.read(5,4,524288,524288),"manual retry gate");
+    uint16_t physical=0;check(manual.filter(physical),"first request");
+    physical=0x1000;check(!manual.filter(physical)&&physical==0x1000,"physical input ends retry");
+    physical=0;check(!manual.filter(physical),"manual input cancels future retries");
+    std::printf("M80 native opening: %u launch-state replays plus bounded retry and cancellation PASS\n",cases);
 }

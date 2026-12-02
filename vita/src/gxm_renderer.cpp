@@ -5,6 +5,7 @@
 #include "vita_recomp/native_lower.hpp"
 #include "vita_recomp/native_graph.hpp"
 #include "vita_recomp/completion_fence.hpp"
+#include "vita_recomp/fixed_flight.hpp"
 #include "vita_recomp/native_replay.hpp"
 #include "vita_recomp/native_residency.hpp"
 #include "vita_recomp/native_shaders_generated.hpp"
@@ -174,7 +175,8 @@ class Renderer {
     // context fence, even after the logical EDRAM binding goes away.
     std::array<std::unique_ptr<NativeTarget>,max_targets> pending_discards{};
     // Bounded queue: graph vertex streams and all sampled owners remain
-    // immutable until a context-wide fence. Fixed scenes remain serial.
+    // immutable until a context-wide fence. Fixed scenes use separately
+    // certified bounded flight streams.
     static constexpr unsigned flight_limit=3;
     struct GenerationFence {bool complete=false;};
     struct Flight {
@@ -196,6 +198,12 @@ class Renderer {
     // Independent fixed->graph admission is NOT a texture-feedback certificate.
     uint8_t fixed_graph_queue_mask=0;
     size_t fixed_graph_queued=0;
+    bool fixed_queue_enabled=false,fixed_queue_preserve_enabled=false;
+    size_t fixed_queued=0,fixed_queue_oversize=0,fixed_queue_alloc_fail=0;
+    // Two optional extra streams; slot zero reuses the existing serial
+    // stream. Cap each extra slot at 1 MiB (rounded vertex/index storage).
+    struct FixedStream {std::unique_ptr<Block> v,i;};
+    std::array<FixedStream,flight_limit-1> fixed_streams{};
     // Consumer profiles (point/linear, independent/dependent), separately
     // certified for fixed and graph producers and direct/swizzle edges.
     std::array<uint8_t,8> feedback_masks{};
@@ -596,6 +604,8 @@ class Renderer {
         }
         for(const auto& v:p.variants)if(v.word==word&&v.mask==d.color_mask)return v.program;
         if(p.variants.size()>=48)throw std::runtime_error("GXM blend variant scene budget");
+        // No patcher mutation while an earlier scene owns programs.
+        finish_pending();
         SceGxmBlendInfo b{};
         b.colorFunc=gxm_op((word>>5)&7);b.alphaFunc=gxm_op((word>>21)&7);
         b.colorSrc=gxm_factor(word&31);b.colorDst=gxm_factor((word>>8)&31);
@@ -687,7 +697,9 @@ public:
         clear_passes();aliases.clear();targets.clear();idle_targets.clear();
         if(target)sceGxmDestroyRenderTarget(target);
         if(ctx)sceGxmDestroyContext(ctx);
-        cache.clear();blocks.clear();
+        cache.clear();
+        for(auto& stream:fixed_streams){stream.v.reset();stream.i.reset();}
+        blocks.clear();
         for(auto& b:direct_buffers)b.reset();
         readback_buffer.reset();clear_scene_leases();
         if(mapped_pool)sceGxmUnmapMemory(mapped_pool);
@@ -740,6 +752,7 @@ public:
         f.rt=rt;f.graph=graph;f.color=output?sceGxmColorSurfaceGetData(output):nullptr;
         f.textures.swap(scene_texture_leases);f.native.swap(scene_native_leases);f.compact.swap(scene_compact_leases);
         if(graph&&flight_count>1&&!graph_flight)++fixed_graph_queued;
+        if(!graph&&flight_count>1&&!graph_flight)++fixed_queued;
         pending_scene=true;graph_flight=graph;flight_peak=std::max(flight_peak,flight_count);
         graph_queued+=graph&&flight_count>1;
     }
@@ -903,6 +916,8 @@ public:
         certify_layer_restore();
         certify_depth_seed();
         certify_notifications();
+        certify_fixed_queue();
+        certify_fixed_preserve_queue();
         if(log){std::fprintf(log,"GPU POOLED TEXTURE PROBE pass=%u\n",unsigned(pool_direct_enabled));std::fflush(log);}
         if(log){std::fprintf(log,"GPU NATIVE PROFILES clip_uv=%u alpha_cut=%u clip_alpha_cut=%u float_color=%u affine=%u clip_affine=%u dual_mask=%u affine_wide=%u clip_affine_wide=%u dual_flat_mask=%u combine_point=%u combine_point_flat=%u\n",
             unsigned(caps.clip_uv),unsigned(caps.alpha_cut),unsigned(caps.clip_alpha_cut),unsigned(caps.float_color),unsigned(caps.affine_texture),unsigned(caps.clip_affine_texture),unsigned(caps.texture_combine_mask),unsigned(caps.affine_wide),unsigned(caps.clip_affine_wide),unsigned(caps.texture_combine_flat_mask),unsigned(caps.texture_combine_point_mask),unsigned(caps.texture_combine_point_flat_mask));std::fflush(log);}
@@ -1339,14 +1354,15 @@ public:
             return false;
         }
     }
-    // One in-flight offscreen scene may overlap guest work. All mutable
-    // streams, aliases and patched programs remain owned until the next
-    // scene/resource mutation, readback or explicit guest fence.
+    // Additional fixed scenes may overlap only after independent scene
+    // certification. Each recorded scene owns immutable geometry until
+    // retirement; legacy texture storage and same-target dependencies
+    // retain the serial path.
     void scene(const Frame* frame,SceGxmRenderTarget* rt,SceGxmColorSurface* output,
                SceGxmDepthStencilSurface* ds,SceGxmSyncObject* object,uint32_t w,uint32_t h,
                bool seed,const SceGxmTexture* previous,bool defer=false,uint32_t clear_color=0xff000000,
-               const std::shared_ptr<const Texture>& restore={}){
-        finish_pending();
+               const std::shared_ptr<const Texture>& restore={},bool queue_fixed=false){
+        if(!queue_fixed||graph_flight||flight_count==flight_limit||target_in_flight(rt))finish_pending();
         std::shared_ptr<const Texture> restore_binding=restore;
         std::optional<std::array<float,4>> restore_uv;
         if(seed&&restore&&restore->deferred&&restore->deferred->physical_view()){
@@ -1374,12 +1390,11 @@ public:
         std::vector<SceGxmFragmentProgram*> fragments;
         if(frame){
             validate(*frame);
-            for(auto p:{&color,&tex,&tinted,&clip_tex,&clip_tinted,&alpha_tex,&clip_alpha_tex,&float_color,&affine_tex,&clip_affine_tex})if(p->variants.size()>32)clear_variants(*p);
-            for(auto& p:dual)if(p.variants.size()>32)clear_variants(p);
+            for(auto p:{&color,&tex,&tinted,&clip_tex,&clip_tinted,&alpha_tex,&clip_alpha_tex,&float_color,&affine_tex,&clip_affine_tex})if(p->variants.size()>32){finish_pending();clear_variants(*p);}
+            for(auto& p:dual)if(p.variants.size()>32){finish_pending();clear_variants(p);}
             fragments.reserve(frame->draws.size());
             for(const auto& d:frame->draws)fragments.push_back(fragment(pipeline(d),d));
-            std::memcpy(vertices->data,frame->vertices.data(),frame->vertices.size()*sizeof(Vertex));
-            std::memcpy(indices->data,frame->indices.data(),frame->indices.size()*sizeof(uint16_t));
+            if(!frame->texture.rgba.empty())finish_pending();
             prepare_textures(*frame,descriptors,restore_binding);
             if(restore){
                 auto& desc=descriptors.back();
@@ -1399,10 +1414,30 @@ public:
             check(sceGxmTextureSetVAddrMode(&desc,SCE_GXM_TEXTURE_ADDR_CLAMP),"restore V");
             previous=&desc;
         }
-        // Reserve separate stream/index ranges for the restore quad, so
-        // even a max-sized guest batch cannot overflow U16 indices.
-        auto quad_v=static_cast<Vertex*>(vertices->data)+max_vertices;
-        auto quad_i=static_cast<uint16_t*>(indices->data)+max_indices;
+        // Texture hazards and patcher operations may have drained older
+        // scenes. Select the stream only after all those possible fences.
+        const size_t nv=frame?frame->vertices.size():0,ni=frame?frame->indices.size():0;
+        Block* vertex_buffer=vertices;Block* index_buffer=indices;
+        if(flight_count){
+            const auto sizes=fixed_flight_sizes(nv,ni,sizeof(Vertex));
+            auto& slot=fixed_streams[flight_count-1];
+            // Retained allocations must also fit the cap, not merely the
+            // current request. Shrink the other buffer if necessary.
+            if(!sizes){++fixed_queue_oversize;finish_pending();}
+            else try{
+                if(fixed_flight_rebuild(*sizes,slot.v?slot.v->bytes:0u,slot.i?slot.i->bytes:0u)){slot.v.reset();slot.i.reset();}
+                if(!slot.v||slot.v->bytes<sizes->vertex)slot.v=std::make_unique<Block>(sizes->vertex,SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::data,SCE_GXM_MEMORY_ATTRIB_READ);
+                if(!slot.i||slot.i->bytes<sizes->index)slot.i=std::make_unique<Block>(sizes->index,SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::data,SCE_GXM_MEMORY_ATTRIB_READ);
+                vertex_buffer=slot.v.get();index_buffer=slot.i.get();
+            }catch(const std::exception&){++fixed_queue_alloc_fail;finish_pending();}
+        }
+        if(frame){
+            std::memcpy(vertex_buffer->data,frame->vertices.data(),nv*sizeof(Vertex));
+            std::memcpy(index_buffer->data,frame->indices.data(),ni*sizeof(uint16_t));
+        }
+        // Restore quad has independent vertex base and indices.
+        auto quad_v=static_cast<Vertex*>(vertex_buffer->data)+nv;
+        auto quad_i=static_cast<uint16_t*>(index_buffer->data)+ni;
         if(seed){
             const Vertex quad[]={{-1,1,1,clear_color,0,0},{1,1,1,clear_color,1,0},
                 {1,-1,1,clear_color,1,1},{-1,-1,1,clear_color,0,1}};
@@ -1444,7 +1479,7 @@ public:
             auto fragment=fragments.at(draw_index++);
             if(last_vertex!=p.vertex){
                 sceGxmSetVertexProgram(ctx,p.vertex);last_vertex=p.vertex;
-                check(sceGxmSetVertexStream(ctx,0,vertices->data),"vertex stream");
+                check(sceGxmSetVertexStream(ctx,0,vertex_buffer->data),"vertex stream");
             }
             if(last_fragment!=fragment){sceGxmSetFragmentProgram(ctx,fragment);last_fragment=fragment;}
             if(last_depth!=int(call.depth)){
@@ -1502,7 +1537,7 @@ public:
                     bind(2,call.third_texture_slot,call.third_filter,call.third_u,call.third_v);
             }
             check(sceGxmDraw(ctx,SCE_GXM_PRIMITIVE_TRIANGLES,SCE_GXM_INDEX_FORMAT_U16,
-                static_cast<uint16_t*>(indices->data)+call.first,call.count),"indexed draw");
+                static_cast<uint16_t*>(index_buffer->data)+call.first,call.count),"indexed draw");
         }
         end_native_scene("end scene");
         mark_pending(rt,output);
@@ -1716,6 +1751,95 @@ public:
         if(probe_log)std::fprintf(probe_log,"GPU FRAGMENT NOTIFICATION PROBE pass=%u checked=%u timeout=%u mismatches=%u\n",
             unsigned(notification_certified),checked,timeout,mismatch);
     }
+    void certify_fixed_queue(){
+        if(!readback_certified||explicit_readback)return;
+        bool pass=true;unsigned checked=0,queued=0;
+        for(auto [w,h]:{std::pair{64u,64u},std::pair{128u,96u}}){
+            TargetSpec a{0,0,w,w,h,0};const auto n=target_tiles(a);
+            std::array<TargetSpec,3> specs{};
+            for(unsigned i=0;i<3;++i)specs[i]={2*i*n,(2*i+1)*n,w,w,h,0};
+            try{
+                // Prime slots first so the certification measures queue
+                // admission rather than a necessary cold-surface fence.
+                for(auto& spec:specs){auto& t=ensure(spec,false);prime_color_slot(t,0);prime_color_slot(t,1);}
+                for(unsigned generation=0;generation<2;++generation){
+                    std::array<Frame,3> frames;
+                    std::array<Texture,3> expected;
+                    for(unsigned i=0;i<3;++i){
+                        auto image=std::make_shared<Texture>(Texture{w,h,RenderPixels(size_t(w)*h)});
+                        for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x)
+                            image->rgba[size_t(y)*w+x]=0xff000000u|((x*3+y*11+i*67+generation*37)&255u)|
+                                (((x*7+y*5+i*31+generation*61)&255u)<<8)|(((x*13+y*3+i*47+generation*23)&255u)<<16);
+                        frames[i]=texture_frame(image);
+                        // Distinct geometry, color and depth state test
+                        // both the copied stream and GXM uniform lifetime.
+                        auto inset=clear_frame(0xff31457du^(i*0x002a170bu)^(generation*0x001b290du));
+                        for(auto& v:inset.vertices){v.x=v.x*(.35f+.1f*i)+.08f*i;v.y*=.42f;v.z=.25f;}
+                        auto& f=frames[i];auto d=inset.draws.front();d.first=uint32_t(f.indices.size());d.depth=Depth::less;d.depth_write=true;
+                        for(auto j:inset.indices)f.indices.push_back(uint16_t(j+f.vertices.size()));
+                        f.vertices.insert(f.vertices.end(),inset.vertices.begin(),inset.vertices.end());f.draws.push_back(d);
+                    }
+                    fixed_queue_enabled=false;
+                    for(unsigned i=0;i<3;++i){clear_passes();submit(specs[i],frames[i],false,{},true);finish_pending();expected[i]=snapshot(specs[i]);}
+                    pass&=expected[0].rgba!=expected[1].rgba&&expected[1].rgba!=expected[2].rgba&&expected[0].rgba!=expected[2].rgba;
+                    fixed_queue_enabled=true;const auto before=fixed_queued;
+                    for(unsigned i=0;i<3;++i){clear_passes();submit(specs[i],frames[i],false,{},true);}
+                    pass&=flight_count==3&&fixed_queued-before==2;queued+=unsigned(fixed_queued-before);
+                    finish_pending();
+                    for(unsigned i=0;i<3;++i){pass&=snapshot(specs[i]).rgba==expected[i].rgba;++checked;}
+                }
+            }catch(const std::exception& e){if(in_scene)throw;pass=false;if(probe_log)std::fprintf(probe_log,"GPU FIXED QUEUE REJECT %s\n",e.what());}
+            finish_pending();clear_passes();
+            for(auto& spec:specs)if(find(spec))discard(spec);
+            if(!pass)break;
+        }
+        fixed_queue_enabled=pass&&checked==12&&queued==8;
+        if(!fixed_queue_enabled)for(auto& stream:fixed_streams){stream.v.reset();stream.i.reset();}
+        if(probe_log)std::fprintf(probe_log,"GPU FIXED QUEUE PROBE pass=%u checked=%u queued=%u\n",unsigned(fixed_queue_enabled),checked,queued);
+    }
+    void certify_fixed_preserve_queue(){
+        if(!fixed_queue_enabled)return;
+        constexpr unsigned w=65,h=49;
+        TargetSpec a{0,0,w,w,h,0};const auto n=target_tiles(a);
+        std::array<TargetSpec,3> specs{};
+        for(unsigned i=0;i<3;++i)specs[i]={2*i*n,(2*i+1)*n,w,w,h,0};
+        std::array<Frame,3> base,overlay;std::array<Texture,3> expected;
+        unsigned checked=0,queued=0;bool pass=true;
+        try{
+            for(unsigned i=0;i<3;++i){
+                auto& t=ensure(specs[i],false);prime_color_slot(t,0);prime_color_slot(t,1);
+                base[i]=clear_frame(0x60503010u+i*0x00102b31u);
+                for(auto& v:base[i].vertices)v.z=.25f+.2f*i;
+                base[i].draws.front().depth_write=true;
+                overlay[i]=clear_frame(0x80d0a030u-i*0x000d1907u);
+                for(auto& v:overlay[i].vertices)v.z=.35f;
+                auto& d=overlay[i].draws.front();d.depth=Depth::less;d.depth_write=true;
+                d.scissor=Scissor{7+i,5,w-9,h-11-i};d.blend=Blend::alpha;d.color_mask=uint8_t(i?7:15);
+            }
+            for(unsigned mode=0;mode<2;++mode){
+                fixed_queue_preserve_enabled=false;
+                for(unsigned i=0;i<3;++i){clear_passes();submit(specs[i],base[i],false);}
+                fixed_queue_preserve_enabled=mode!=0;const auto before=fixed_queued;
+                for(unsigned i=0;i<3;++i){clear_passes();submit(specs[i],overlay[i],true,{},true);}
+                if(mode){queued=unsigned(fixed_queued-before);pass&=flight_count==3&&queued==2;}
+                finish_pending();
+                for(unsigned i=0;i<3;++i){
+                    auto actual=snapshot(specs[i]);
+                    if(!mode)expected[i]=std::move(actual);
+                    else{pass&=actual.rgba==expected[i].rgba;++checked;}
+                }
+            }
+            // The preserved depth test must produce a genuinely rejected
+            // first overlay and a changed later target, not flat images.
+            pass&=expected[0].rgba!=expected[1].rgba&&expected[1].rgba!=expected[2].rgba;
+            pass&=expected[0].rgba[size_t(h/2)*w+w/2]==0x60503010u;
+            pass&=expected[2].rgba[size_t(h/2)*w+w/2]!=0x60503010u+2*0x00102b31u;
+        }catch(const std::exception& e){if(in_scene)throw;pass=false;if(probe_log)std::fprintf(probe_log,"GPU FIXED PRESERVE QUEUE REJECT %s\n",e.what());}
+        finish_pending();clear_passes();
+        for(auto& spec:specs)if(find(spec))discard(spec);
+        fixed_queue_preserve_enabled=pass&&checked==3&&queued==2;
+        if(probe_log)std::fprintf(probe_log,"GPU FIXED PRESERVE QUEUE PROBE pass=%u checked=%u queued=%u\n",unsigned(fixed_queue_preserve_enabled),checked,queued);
+    }
     unsigned direct_front=0;bool direct_active=false;
     void flip(){
         ++scanout_count;
@@ -1914,8 +2038,13 @@ public:
         if(match)if(auto* existing=find(spec);existing&&replay_color(*existing,fixed_replay)){
             graph_saved_replay_waits+=pending_scene;++fixed_replays;return;
         }
-        finish_pending();
+        // Independent resident color/depth preservation has its own
+        // certificate. CPU/dense seeds and legacy uploads stay serial.
+        const bool queue_fixed=fixed_flight_admit(fixed_queue_enabled,fixed_queue_preserve_enabled,defer,preserve,
+            bool(reset_depth),bool(cpu_seed),bool(depth_seed),!f.texture.rgba.empty());
+        if(!queue_fixed||graph_flight||flight_count==flight_limit)finish_pending();
         auto& t=ensure(spec,preserve,match?fixed_replay->storage.get():nullptr);
+        if(target_in_flight(t.rt)){++graph_hazard_waits;finish_pending();}
         if(preserve&&!t.valid&&!uniform_seed&&!cpu_seed)throw std::logic_error("native target has no prior contents");
         if(match&&replay_color(t,fixed_replay)){++fixed_replays;return;}
         if(match)fixed_replay.reset();
@@ -1937,7 +2066,7 @@ public:
             combined=f;
             if(!prepend_native_depth_seed(*combined,*depth_seed))throw std::logic_error("depth seed batch bounds");
         }
-        scene(combined?&*combined:&f,t.rt,&t.color[next],&t.depth,t.color_sync[next],spec.width,spec.height,seed,restore&&!cpu_seed?&t.image[t.current]:nullptr,defer,uniform_seed.value_or(0xff000000),restore?cpu_seed:nullptr);
+        scene(combined?&*combined:&f,t.rt,&t.color[next],&t.depth,t.color_sync[next],spec.width,spec.height,seed,restore&&!cpu_seed?&t.image[t.current]:nullptr,defer,uniform_seed.value_or(0xff000000),restore?cpu_seed:nullptr,queue_fixed);
         t.current=next;t.valid=true;t.gpu_written[next]=true;
         if(key)store_pass(fixed_replay,std::move(*key),t);
     }
@@ -2636,6 +2765,7 @@ public:
         std::fprintf(log,"GPU GRAPH QUEUE enabled=%u peak=%u queued=%u hazard_waits=%u replay_waits_avoided=%u\n",
             unsigned(graph_queue_enabled),flight_peak,unsigned(graph_queued),unsigned(graph_hazard_waits),unsigned(graph_saved_replay_waits));
         std::fprintf(log,"GPU INDEPENDENT FIXED GRAPH mask=%x queued=%u\n",unsigned(fixed_graph_queue_mask),unsigned(fixed_graph_queued));
+        std::fprintf(log,"GPU FIXED QUEUE enabled=%u preserve=%u queued=%u oversize=%u alloc_fail=%u\n",unsigned(fixed_queue_enabled),unsigned(fixed_queue_preserve_enabled),unsigned(fixed_queued),unsigned(fixed_queue_oversize),unsigned(fixed_queue_alloc_fail));
         std::fprintf(log,"GPU FEEDBACK QUEUE graph=%x,%x,%x,%x fixed=%x,%x,%x,%x edges=%u\n",
             feedback_masks[0],feedback_masks[1],feedback_masks[2],feedback_masks[3],
             feedback_masks[4],feedback_masks[5],feedback_masks[6],feedback_masks[7],unsigned(feedback_edges));

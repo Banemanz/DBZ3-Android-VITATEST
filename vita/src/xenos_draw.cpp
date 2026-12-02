@@ -434,11 +434,12 @@ bool XenosDrawBridge::draw_programmable(const GpuRing& ring,const GpuRing::DrawP
         }
         verts.resize(unique.size());
         const bool simd=std::fegetround()==FE_TONEAREST;
+        std::shared_ptr<const NativeVertexPlan> native;
         auto run_vertices=[&](size_t first,size_t last,NativeVertexCache::Witness* witness){
             const StreamSet local{&streams,witness};
             auto bound=bindings;bound.context=&local;
             for(size_t i=first;i<last;++i){
-                auto r=execute_program(*vs,bound,unique[i],nullptr,simd);
+                auto r=native?execute_native_vertex(*native,bound,unique[i]):execute_program(*vs,bound,unique[i],nullptr,simd);
                 if(r.position_mask!=15)throw std::invalid_argument("incomplete vertex position export");
                 auto v=r.vertex;
                 v.position=viewport.lower(v.position,width_,height_);
@@ -460,6 +461,12 @@ bool XenosDrawBridge::draw_programmable(const GpuRing& ring,const GpuRing::DrawP
         const auto* cached=env_valid?vertex_cache_.lookup(key):nullptr;
         if(cached)verts=*cached;
         else{
+            // Compile only when enough vertices amortize the bound plan.
+            // Allocation failure or unsupported dynamic state keeps the oracle.
+            if(native_vertex_enabled_&&unique.size()>=32&&unique.size()*vs->ops.size()>=1024){
+                try{native=prepare_native_vertex(*vs,uniforms,simd);}catch(const std::bad_alloc&){}
+                if(!native)++native_vertex_fallbacks_;
+            }
             // Each native worker captures only its own fetches. Join
             // before constructing the immutable exact witness. Bound the
             // potential event count before allocating any optional scratch.
@@ -470,6 +477,7 @@ bool XenosDrawBridge::draw_programmable(const GpuRing& ring,const GpuRing::DrawP
             native_parallel_ranges_indexed(unique.size(),threshold,[&](unsigned lane,size_t first,size_t last){
                 run_vertices(first,last,trace?&witnesses[lane]:nullptr);
             });
+            if(native){++native_vertex_draws_;native_vertex_count_+=unique.size();}
             auto witness=std::move(witnesses[0]);
             if(trace){witness.merge(std::move(witnesses[1]));witness.merge(std::move(witnesses[2]));}
             // Do not elide observable host FP-environment changes.

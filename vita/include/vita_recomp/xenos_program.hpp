@@ -86,6 +86,12 @@ struct ShaderBindings {
 };
 ShaderResult execute_program(const ShaderProgram&,const ShaderBindings&,uint32_t vertex_index=0,
                             const ShaderVaryings* interpolators=nullptr,bool vertex_simd=false);
+// Native vertex issue plans specialize the control-flow and constant bank
+// once per immutable draw. No executable memory, guest addresses or mutable
+// uniform pointers are retained. Unsupported dynamic state returns null.
+struct NativeVertexPlan;
+std::shared_ptr<const NativeVertexPlan> prepare_native_vertex(const ShaderProgram&,const ShaderUniforms&,bool vertex_simd=false);
+ShaderResult execute_native_vertex(const NativeVertexPlan&,const ShaderBindings&,uint32_t vertex_index);
 // Per-draw compiled scalar expression graph. Only values contributing to
 // a color export (plus executed texture reads) are evaluated. Uniforms,
 // source swizzles, constant/boolean control flow and overwritten ALU

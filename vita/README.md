@@ -6,6 +6,15 @@ contains no game binary, generated game code, game-derived shaders or assets.
 M15 additionally supports an explicit local link with an existing, user-supplied
 ARMv7 AOT object set; that build is for private owner testing, not CI or distribution.
 
+## M77 native replacement milestone
+
+See [the M77 architecture and handoff](../new%20chat/M77_NATIVE_VERTEX_AND_CINEMATIC_HANDOFF.md) for
+the current runtime, latest trace and limitations. The normal Square launch stays unchanged.
+R+Square explicitly chooses native opening playback (verified local AVC cache or original SFD), followed
+by one ordinary guest Start attempt during the opening-file session. This is experimental; if the title
+does not honor Start, its original playback continues. Native MPEG slice/NEON codec tier is optional
+(`VITA_NATIVE_MOVIE_ACCEL=1`) and not represented as device-certified hardware MPEG playback.
+
 ## Status (M1–M16)
 
 - Sparse 32-bit guest address space with a 4 KiB-page two-level table; handles

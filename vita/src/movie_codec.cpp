@@ -22,7 +22,7 @@ struct Movie {
         for(auto& c:codec)avcodec_free_context(&c);
         avformat_close_input(&format);
     }
-    bool open(const char* path){
+    bool open(const char* path,unsigned workers){
         if(!path||!*path)return false;
         auto* demux=av_find_input_format("mpeg");
         if(!demux)return false;
@@ -45,7 +45,12 @@ struct Movie {
             auto* ctx=codec[slot];
             if(avcodec_parameters_to_context(ctx,par)<0)return false;
             ctx->max_pixels=1920*1088;
-            ctx->thread_count=1; // external worker, no hidden codec threads
+            // MPEG slices are independent. A native movie build with
+            // FFmpeg pthread support can use two cores; keep frame-level
+            // threading off (latency/memory) and ADX single-threaded.
+            // FFmpeg compiled without threading retains the scalar path.
+            ctx->thread_count=slot==0&&(type->capabilities&AV_CODEC_CAP_SLICE_THREADS)?int(workers):1;
+            ctx->thread_type=FF_THREAD_SLICE;
             if(avcodec_open2(ctx,type,nullptr)<0)return false;
             index[slot]=int(n);
         }
@@ -120,9 +125,14 @@ struct Movie {
     }
 };
 }
-extern "C" void* vita_movie_open(const char* path){
+extern "C" void* vita_movie_open_workers(const char* path,unsigned workers){
+    if(workers!=1&&workers!=2)return nullptr;
     auto* m=new(std::nothrow) Movie;
-    if(!m||!m->open(path)){delete m;return nullptr;}return m;
+    if(!m||!m->open(path,workers)){delete m;return nullptr;}return m;
+}
+extern "C" void* vita_movie_open(const char* path){
+    auto* m=vita_movie_open_workers(path,2);
+    return m?m:vita_movie_open_workers(path,1);
 }
 extern "C" void vita_movie_close(void* p){delete static_cast<Movie*>(p);}
 extern "C" int vita_movie_next(void* p,VitaMovieFrame* frame){

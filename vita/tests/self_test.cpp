@@ -5,6 +5,7 @@
 #include "vita_recomp/kernel_memory.hpp"
 #include "vita_recomp/kernel_abi.hpp"
 #include "vita_recomp/host_services.hpp"
+#include "vita_recomp/native_opening.hpp"
 
 #include <array>
 #include <cstdarg>
@@ -1012,6 +1013,14 @@ int run_vita_self_tests(FILE* out, ProbeReport* report) {
             t.expect("XAM packet stable when unchanged",xam(0x191,{0,1,input})&&km->load<uint32_t>(input)==packet);
             gp.buttons=0x2000;
             t.expect("XAM packet changes on input",xam(0x191,{0,1,input})&&km->load<uint32_t>(input)==packet+1);
+            NativeOpeningHandoff intro(true);
+            t.expect("native opening accepts only verified session",intro.open("game:/us/opening.sfd",9,1000000)&&intro.read(9,4,524288,524288));
+            kernel.platform().input_filter(+[](void* p,GamepadState& g){static_cast<NativeOpeningHandoff*>(p)->filter(g.buttons);},&intro);
+            gp.buttons=0;
+            t.expect("native opening capability/null state do not consume input",xam(0x190,{0,1,input})&&xam(0x191,{0,1,0})&&intro.phase()==NativeOpeningHandoff::Phase::ready);
+            t.expect("native opening pulse through actual XInput ABI",xam(0x191,{0,1,input})&&km->load<uint16_t>(input+4)==0x10);
+            t.expect("native opening returns physical state",xam(0x191,{0,1,input})&&km->load<uint16_t>(input+4)==0&&intro.phase()==NativeOpeningHandoff::Phase::finished);
+            kernel.platform().input_filter(nullptr);
             km->store<uint32_t>(scratch+0x990,0xaabbccdd);
             t.expect("Winsock offline startup negotiates BE 2.0 and preserves vendor field",
                 kernel.invoke_xam(1,{1,2,scratch+0x800},xr)&&xr.value==0&&km->load<uint16_t>(scratch+0x800)==2&&

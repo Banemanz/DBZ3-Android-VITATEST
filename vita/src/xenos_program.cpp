@@ -540,6 +540,456 @@ ShaderResult execute_program(const ShaderProgram& p,const ShaderBindings& bindin
     }
     return result;
 }
+// Native vertex subsystem: prebound draw constants and typed issue kernels.
+// Keep the independent interpreter above as the reference/fallback. Plans
+// preserve instruction/fetch order, paired writes, and scalar previous.
+struct NativeVertexPlan {
+    struct Source {
+        ShaderVec constant{};
+        uint8_t reg=64,swizzle=0,uniform=0;
+        bool absolute=false,negative=false,relative=false,constant_safe=false;
+
+        ShaderVec read(const std::array<ShaderVec,64>& r,const ShaderUniforms* u,int address) const {
+            if(reg==64&&!relative)return constant;
+            ShaderVec out,zero{};
+            const int idx=int(uniform)+address;
+            const auto& v=relative?(idx>=0&&idx<512?u->values[unsigned(idx)]:zero):r[reg];
+            for(unsigned j=0;j<4;++j){
+                float x=v[comp(swizzle,j)];
+                if(absolute)x=std::abs(x);
+                out[j]=negative?-flush(x):flush(x);
+            }
+            return out;
+        }
+#ifdef VERTEX_NEON
+        // Prebound constants already contain the exact sign/flush/swizzle
+        // transform. Identity temporary operands use the original
+        // bounded-normal SIMD certificate, without scalar gathers.
+        bool read_native_vector(const std::array<ShaderVec,64>& r,
+                decltype(VERTEX_INTRIN(vdupq_n_f32)(0.f))& out)const{
+            if(relative||swizzle)return false;
+            if(reg==64){
+                if(!constant_safe)return false;
+                out=VERTEX_INTRIN(vld1q_f32)(constant.data());return true;
+            }
+            auto v=VERTEX_INTRIN(vld1q_f32)(r[reg].data());
+            auto magnitude=VERTEX_INTRIN(vandq_u32)(VERTEX_INTRIN(vreinterpretq_u32_f32)(v),VERTEX_INTRIN(vdupq_n_u32)(0x7fffffffu));
+            auto exp=VERTEX_INTRIN(vandq_u32)(magnitude,VERTEX_INTRIN(vdupq_n_u32)(0x7f800000u));
+            auto range=VERTEX_INTRIN(vandq_u32)(VERTEX_INTRIN(vcgeq_u32)(exp,VERTEX_INTRIN(vdupq_n_u32)(80u<<23)),VERTEX_INTRIN(vcleq_u32)(exp,VERTEX_INTRIN(vdupq_n_u32)(185u<<23)));
+            auto ok=VERTEX_INTRIN(vorrq_u32)(range,VERTEX_INTRIN(vceqq_u32)(magnitude,VERTEX_INTRIN(vdupq_n_u32)(0)));
+            auto pair=VERTEX_INTRIN(vand_u32)(VERTEX_INTRIN(vget_low_u32)(ok),VERTEX_INTRIN(vget_high_u32)(ok));
+            if((VERTEX_INTRIN(vget_lane_u32)(pair,0)&VERTEX_INTRIN(vget_lane_u32)(pair,1))!=UINT32_MAX)return false;
+            if(absolute)v=VERTEX_INTRIN(vabsq_f32)(v);
+            if(negative)v=VERTEX_INTRIN(vnegq_f32)(v);
+            out=v;return true;
+        }
+#endif
+    };
+    using VectorKernel=ShaderVec(*)(const ShaderVec&,const ShaderVec&,const ShaderVec&,unsigned);
+    using ScalarKernel=float(*)(float,float,float);
+    struct Step {
+        using PureKernel=void(*)(const Step&,std::array<ShaderVec,64>&,ShaderResult&,const ShaderUniforms*,int);
+        PureKernel pure=nullptr;
+        VectorKernel vector=nullptr;
+        ScalarKernel scalar=nullptr;
+        std::array<Source,3> source{};
+        ShaderProgram::DecodedFetch fetch{};
+        uint8_t reads=0,vdest=0,sdest=0,vm=0,sm=0,one=0,zero=0;
+        bool is_fetch=false,export_value=false,clampv=false,clamps=false,pair=false,simd=false;
+        uint8_t pair_lane=0,pair_reg=0;
+        bool pair_absolute=false,pair_negative=false,pair_relative=false;
+        uint8_t pair_uniform=0,pair_const_lane=0,address_mode=0;
+        bool vector_address=false,predicated=false,condition=false;
+        uint8_t vector_pred=0,scalar_pred=0;
+        float pair_constant=0;
+    };
+    struct Clause {uint16_t first,count;bool conditional,condition,end;};
+    std::vector<Step> steps;
+    std::vector<Clause> clauses;
+    std::unique_ptr<ShaderUniforms> palette;
+    uint64_t initial=0;
+};
+namespace {
+template<unsigned Op>
+ShaderVec native_vertex_vector(const ShaderVec& a,const ShaderVec& b,const ShaderVec& c,unsigned mask){
+    ShaderVec v{};
+    if constexpr(Op<=14){
+        for(unsigned j=0;j<4;++j)if(mask&(1u<<j)){
+            const float x=a[j],y=b[j],z=c[j];
+            if constexpr(Op==0)v[j]=x+y;
+            else if constexpr(Op==1)v[j]=mul(x,y);
+            else if constexpr(Op==2)v[j]=maxf(x,y);
+            else if constexpr(Op==3)v[j]=minf(x,y);
+            else if constexpr(Op==4)v[j]=float(x==y);
+            else if constexpr(Op==5)v[j]=float(x>y);
+            else if constexpr(Op==6)v[j]=float(x>=y);
+            else if constexpr(Op==7)v[j]=float(x!=y);
+            else if constexpr(Op==8)v[j]=x-std::floor(x);
+            else if constexpr(Op==9)v[j]=std::trunc(x);
+            else if constexpr(Op==10)v[j]=std::floor(x);
+            else if constexpr(Op==11)v[j]=mul(x,y)+z;
+            else if constexpr(Op==12)v[j]=x==0?y:z;
+            else if constexpr(Op==13)v[j]=x>=0?y:z;
+            else if constexpr(Op==14)v[j]=x>0?y:z;
+        }
+    }else if constexpr(Op<=17){
+        float d=0;
+        constexpr unsigned n=Op==15?4:Op==16?3:2;
+        for(unsigned j=0;j<n;++j)d+=mul(a[j],b[j]);
+        if constexpr(Op==17)d+=c[0];
+        v.fill(d);
+    }else if constexpr(Op==18){
+        float x=a[2],y=a[3],z=a[0],ax=std::abs(x),ay=std::abs(y),az=std::abs(z);
+        if(az>=ax&&az>=ay)v={-y,z<0?-x:x,2*z,z<0?5.f:4.f};
+        else if(ay>=ax)v={y<0?-z:z,x,2*y,y<0?3.f:2.f};
+        else v={-y,x<0?z:-z,2*x,x<0?1.f:0.f};
+    }else if constexpr(Op==19){
+        v.fill(a[0]>=a[1]&&a[0]>=a[2]&&a[0]>=a[3]?a[0]:
+               a[1]>=a[2]&&a[1]>=a[3]?a[1]:a[2]>=a[3]?a[2]:a[3]);
+    }else if constexpr(Op>=20&&Op<=23){
+        auto cmp=[](float x){if constexpr(Op==20)return x==0;else if constexpr(Op==21)return x!=0;
+                            else if constexpr(Op==22)return x>0;else return x>=0;};
+        v.fill(a[0]==0&&cmp(b[0])?0.f:a[0]+1);
+    }else if constexpr(Op==28)v={1,mul(a[1],b[1]),a[2],b[3]};
+    else if constexpr(Op==29)for(unsigned j=0;j<4;++j)v[j]=maxf(a[j],b[j]);
+    return v;
+}
+// Common vector-only instructions compile to a whole native issue,
+// including source gather and destination write. No generic scalar/ALU
+// dispatcher, PS bookkeeping or result-vector roundtrip on this path.
+template<unsigned Op,bool Export>
+void native_vertex_pure(const NativeVertexPlan::Step& step,std::array<ShaderVec,64>& r,ShaderResult& result,
+                        const ShaderUniforms* palette,int address){
+    ShaderVec v{};
+    bool evaluated=false;
+#ifdef VERTEX_NEON
+    if constexpr(Op==0||Op==1||Op==11||Op==15||Op==16||Op==17){
+        auto a=VERTEX_INTRIN(vdupq_n_f32)(0.f),b=a,c=a;
+        if(step.simd&&step.source[0].read_native_vector(r,a)&&step.source[1].read_native_vector(r,b)&&
+           ((Op!=11&&Op!=17)||step.source[2].read_native_vector(r,c))){
+            auto z=VERTEX_INTRIN(vdupq_n_f32)(0.f);
+            if constexpr(Op==0)VERTEX_INTRIN(vst1q_f32)(v.data(),VERTEX_INTRIN(vaddq_f32)(a,b));
+            else{
+                auto product=VERTEX_INTRIN(vmulq_f32)(a,b);
+                auto zero=VERTEX_INTRIN(vorrq_u32)(VERTEX_INTRIN(vceqq_f32)(a,z),VERTEX_INTRIN(vceqq_f32)(b,z));
+                product=VERTEX_INTRIN(vbslq_f32)(zero,z,product);
+                if constexpr(Op==11)product=VERTEX_INTRIN(vaddq_f32)(product,c);
+                VERTEX_INTRIN(vst1q_f32)(v.data(),product);
+                if constexpr(Op>=15){
+                    float total=0;
+                    for(unsigned j=0;j<(Op==15?4u:Op==16?3u:2u);++j)total+=v[j];
+                    if constexpr(Op==17)total+=VERTEX_INTRIN(vgetq_lane_f32)(c,0);
+                    v.fill(total);
+                }
+            }
+            evaluated=true;
+        }
+    }
+#endif
+    if(!evaluated){
+        ShaderVec a{},b{},c{};
+        if(step.reads&1)a=step.source[0].read(r,palette,address);
+        if(step.reads&2)b=step.source[1].read(r,palette,address);
+        if(step.reads&4)c=step.source[2].read(r,palette,address);
+        v=native_vertex_vector<Op>(a,b,c,step.vm);
+    }
+    if(step.clampv)for(auto& x:v)x=saturate(x);
+    if constexpr(Export){
+        auto& out=step.vdest==62?result.vertex.position:result.vertex.varying[step.vdest];
+        if(step.vm==15)out=v;
+        else for(unsigned j=0;j<4;++j){const unsigned bit=1u<<j;
+            if(step.vm&bit)out[j]=v[j];
+            else if(step.one&bit)out[j]=1;
+            else if(step.zero&bit)out[j]=0;
+        }
+        if(step.vdest==62)result.position_mask|=step.vm|step.one|step.zero;
+    }else{
+        if(step.vm==15)r[step.vdest]=v;
+        else for(unsigned j=0;j<4;++j)if(step.vm&(1u<<j))r[step.vdest][j]=v[j];
+    }
+}
+template<bool Export>
+constexpr NativeVertexPlan::Step::PureKernel pure_kernels[]={
+    native_vertex_pure<0,Export>,native_vertex_pure<1,Export>,native_vertex_pure<2,Export>,native_vertex_pure<3,Export>,
+    native_vertex_pure<4,Export>,native_vertex_pure<5,Export>,native_vertex_pure<6,Export>,native_vertex_pure<7,Export>,
+    native_vertex_pure<8,Export>,native_vertex_pure<9,Export>,native_vertex_pure<10,Export>,native_vertex_pure<11,Export>,
+    native_vertex_pure<12,Export>,native_vertex_pure<13,Export>,native_vertex_pure<14,Export>,native_vertex_pure<15,Export>,
+    native_vertex_pure<16,Export>,native_vertex_pure<17,Export>,native_vertex_pure<18,Export>,native_vertex_pure<19,Export>,
+    nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,native_vertex_pure<28,Export>,nullptr
+};
+template<unsigned Op>
+float native_vertex_scalar(float x,float y,float previous){
+    if constexpr(Op==0||Op==44||Op==45)return x+y;
+    else if constexpr(Op==1)return x+previous;
+    else if constexpr(Op==2||Op==42||Op==43)return mul(x,y);
+    else if constexpr(Op==3)return mul(x,previous);
+    else if constexpr(Op==4)return previous==-FLT_MAX||!std::isfinite(previous)||!std::isfinite(y)||y<=0?-FLT_MAX:mul(x,previous);
+    else if constexpr(Op==5||Op==23||Op==24)return maxf(x,y);
+    else if constexpr(Op==6)return minf(x,y);
+    else if constexpr(Op==7)return float(x==0);
+    else if constexpr(Op==8)return float(x>0);
+    else if constexpr(Op==9)return float(x>=0);
+    else if constexpr(Op==10)return float(x!=0);
+    else if constexpr(Op==11)return x-std::floor(x);
+    else if constexpr(Op==12)return std::trunc(x);
+    else if constexpr(Op==13)return std::floor(x);
+    else if constexpr(Op==14)return std::exp2(x);
+    else if constexpr(Op==15){float s=std::log2(x);return s==-INFINITY?-FLT_MAX:s;}
+    else if constexpr(Op==16)return std::log2(x);
+    else if constexpr(Op>=17&&Op<=22){
+        float s=1.f/(Op>=20?std::sqrt(x):x);
+        if(std::isinf(s)){
+            if constexpr(Op==17||Op==20)s=std::copysign(FLT_MAX,s);
+            else if constexpr(Op==18||Op==21)s=std::copysign(0.f,s);
+        }
+        return s;
+    }else if constexpr(Op==25||Op==46||Op==47)return x-y;
+    else if constexpr(Op==26)return x-previous;
+    else if constexpr(Op==27)return float(x!=0);
+    else if constexpr(Op==28)return float(x==0);
+    else if constexpr(Op==29)return float(!(x>0));
+    else if constexpr(Op==30)return float(!(x>=0));
+    else if constexpr(Op==31)return x==1?0.f:x==0?1.f:x;
+    else if constexpr(Op==32){float s=x-1;return s<=0?0.f:s;}
+    else if constexpr(Op==33)return FLT_MAX;
+    else if constexpr(Op==34)return x==0?0.f:x;
+    else if constexpr(Op==40)return std::sqrt(x);
+    else if constexpr(Op==48)return std::sin(x);
+    else if constexpr(Op==49)return std::cos(x);
+    else return previous;
+}
+using NV=NativeVertexPlan;
+constexpr NV::VectorKernel native_vectors[]={
+    native_vertex_vector<0>,native_vertex_vector<1>,native_vertex_vector<2>,native_vertex_vector<3>,
+    native_vertex_vector<4>,native_vertex_vector<5>,native_vertex_vector<6>,native_vertex_vector<7>,
+    native_vertex_vector<8>,native_vertex_vector<9>,native_vertex_vector<10>,native_vertex_vector<11>,
+    native_vertex_vector<12>,native_vertex_vector<13>,native_vertex_vector<14>,native_vertex_vector<15>,
+    native_vertex_vector<16>,native_vertex_vector<17>,native_vertex_vector<18>,native_vertex_vector<19>,
+    native_vertex_vector<20>,native_vertex_vector<21>,native_vertex_vector<22>,native_vertex_vector<23>,nullptr,nullptr,nullptr,nullptr,native_vertex_vector<28>,native_vertex_vector<29>
+};
+constexpr NV::ScalarKernel native_scalars[]={
+    native_vertex_scalar<0>,native_vertex_scalar<1>,native_vertex_scalar<2>,native_vertex_scalar<3>,
+    native_vertex_scalar<4>,native_vertex_scalar<5>,native_vertex_scalar<6>,native_vertex_scalar<7>,
+    native_vertex_scalar<8>,native_vertex_scalar<9>,native_vertex_scalar<10>,native_vertex_scalar<11>,
+    native_vertex_scalar<12>,native_vertex_scalar<13>,native_vertex_scalar<14>,native_vertex_scalar<15>,
+    native_vertex_scalar<16>,native_vertex_scalar<17>,native_vertex_scalar<18>,native_vertex_scalar<19>,
+    native_vertex_scalar<20>,native_vertex_scalar<21>,native_vertex_scalar<22>,
+    native_vertex_scalar<23>,native_vertex_scalar<24>,native_vertex_scalar<25>,native_vertex_scalar<26>,
+    native_vertex_scalar<27>,native_vertex_scalar<28>,native_vertex_scalar<29>,native_vertex_scalar<30>,
+    native_vertex_scalar<31>,native_vertex_scalar<32>,native_vertex_scalar<33>,native_vertex_scalar<34>,
+    nullptr,nullptr,nullptr,nullptr,nullptr,
+    native_vertex_scalar<40>,nullptr,native_vertex_scalar<42>,native_vertex_scalar<43>,
+    native_vertex_scalar<44>,native_vertex_scalar<45>,native_vertex_scalar<46>,native_vertex_scalar<47>,
+    native_vertex_scalar<48>,native_vertex_scalar<49>,native_vertex_scalar<50>
+};
+static_assert(sizeof(native_scalars)/sizeof(*native_scalars)==51);
+}
+std::shared_ptr<const NativeVertexPlan> prepare_native_vertex(const ShaderProgram& p,const ShaderUniforms& uniforms,bool vertex_simd){
+    if(!p.vertex||p.requires_vertex_patch||p.ops.empty()||p.ops.size()>512||
+       p.decoded_issues.size()!=p.ops.size()||p.decoded_fetches.size()!=p.ops.size())return {};
+    auto plan=std::make_shared<NativeVertexPlan>();
+    plan->initial=p.initial_register_mask;
+    plan->steps.reserve(p.ops.size());
+    // Dynamic palette addressing is common in skinned meshes. Keep a
+    // single immutable palette snapshot only if a0 can be modified.
+    bool dynamic_predicate=false;
+    for(size_t k=0;k<p.ops.size();++k)if(!p.ops[k].fetch){
+        const auto& i=p.decoded_issues[k];
+        if(!plan->palette&&(i.vop==29||i.sop==23||i.sop==24))
+            plan->palette=std::make_unique<ShaderUniforms>(uniforms);
+        if((i.vop>=20&&i.vop<=23)||(i.sop>=27&&i.sop<=34))dynamic_predicate=true;
+    }
+    bool have_full=false,ended=false;
+    for(const auto& clause:p.clauses){
+        if(size_t(clause.first)+clause.count>p.ops.size())return {};
+        const auto kind=clause.kind&3;
+        const bool expect=bool(clause.kind&4);
+        // Booleans are bound once. A dynamic predicate retains its
+        // conditional clause and issue guard, including conditional end.
+        if(kind==1&&bool((uniforms.booleans[clause.condition>>5]>>(clause.condition&31))&1)!=expect)continue;
+        if(kind==2&&!dynamic_predicate&&expect)continue;
+        if(kind==3)return {};
+        const bool conditional=kind==2&&dynamic_predicate;
+        const auto first=plan->steps.size();
+        for(unsigned n=0;n<clause.count;++n){
+            auto k=clause.first+n;
+            const auto& op=p.ops[k];
+            NativeVertexPlan::Step step;
+            if(op.fetch){
+                const auto& f=p.decoded_fetches[k];
+                if(!dynamic_predicate&&f.predicated&&f.condition)continue;
+                if(!f.vertex||(!have_full&&f.mini))return {};
+                have_full=true;
+                step.is_fetch=true;step.fetch=f;step.predicated=dynamic_predicate&&f.predicated;step.condition=f.condition;
+                plan->steps.push_back(step);continue;
+            }
+            if(!dynamic_predicate&&(op.b&(1u<<28))&&(op.b&(1u<<27)))continue;
+            step.predicated=dynamic_predicate&&bool(op.b&(1u<<28));step.condition=bool(op.b&(1u<<27));
+            const auto& i=p.decoded_issues[k];
+            if(i.vop>=30||i.sop>=51||!native_vectors[i.vop]||
+               (i.scalar_live&&!native_scalars[i.sop]))return {};
+            step.vector_pred=(i.vop>=20&&i.vop<=23)?i.vop:0;
+            step.scalar_pred=(i.sop>=27&&i.sop<=34)?i.sop:0;
+            if(i.maskv||i.vop==29||step.vector_pred)step.vector=native_vectors[i.vop];
+            step.vector_address=i.vop==29;
+            step.address_mode=i.sop==23?1:i.sop==24?2:0;
+            if(i.scalar_live)step.scalar=native_scalars[i.sop];
+            step.reads=i.source_read_mask;
+            step.vm=i.maskv;step.sm=i.masks;
+            step.vdest=op.a&63;step.sdest=(op.a>>8)&63;
+            step.export_value=i.export_value;
+            step.clampv=bool(op.a&(1u<<24));step.clamps=bool(op.a&(1u<<25));step.simd=vertex_simd;
+            if(i.export_value){
+                if(step.vdest!=62&&step.vdest>=16)return {};
+                step.zero=(op.a&0x4000)?15u&~(i.vm|i.sm):0;
+                step.one=i.vm&i.sm;
+            }
+            for(unsigned j=0;j<3;++j)if(step.reads&(1u<<j)){
+                const auto& a=i.sources[j];
+                auto& v=step.source[j];
+                if(a.temporary){
+                    v.reg=a.raw&63;v.swizzle=a.swizzle;v.absolute=a.absolute;v.negative=a.negative;
+                }else if(a.relative&&plan->palette){
+                    v.relative=true;v.uniform=a.raw;v.swizzle=a.swizzle;v.absolute=a.absolute;v.negative=a.negative;
+                }else{
+                    // a0 is statically zero or the operand is absolute. Modifiers and denormal flush
+                    // are sign/bit operations, not draw-time arithmetic.
+                    for(unsigned c=0;c<4;++c){
+                        float x=uniforms.values[a.raw][comp(a.swizzle,c)];
+                        if(a.absolute)x=std::abs(x);
+                        v.constant[c]=a.negative?-flush(x):flush(x);
+                    }
+                    v.constant_safe=true;
+                    for(float x:v.constant){
+                        uint32_t bits;std::memcpy(&bits,&x,4);bits&=0x7fffffffu;
+                        const unsigned exp=bits>>23;
+                        v.constant_safe&=!bits||(exp>=80&&exp<=185);
+                    }
+                }
+            }
+            if(i.scalar_live&&i.sop>=42&&i.sop<=47){
+                step.pair=true;step.pair_lane=comp(i.sources[2].swizzle,0);
+                step.pair_reg=(i.sop&1)|((op.c>>28)&2)|(i.sources[2].swizzle&0x3c);
+                step.pair_absolute=bool(op.a&128);step.pair_negative=i.sources[2].negative;
+                // Pair instructions read the encoded constant even if the
+                // ordinary source-3 temporary flag is set.
+                const auto& src=i.sources[2];
+                unsigned preceding=unsigned(!i.sources[0].temporary)+unsigned(!i.sources[1].temporary);
+                step.pair_relative=bool(plan->palette)&&(op.b&(1u<<29))&&((op.b>>(preceding?30:31))&1);
+                step.pair_uniform=src.raw;step.pair_const_lane=comp(src.swizzle,3);
+                float x=uniforms.values[src.raw][step.pair_const_lane];
+                if(step.pair_absolute)x=std::abs(x);
+                step.pair_constant=flush(step.pair_negative?-x:x);
+            }
+            if(step.vector&&!step.scalar&&!step.vector_address&&!step.vector_pred&&!step.sm)
+                step.pure=step.export_value?pure_kernels<true>[i.vop]:pure_kernels<false>[i.vop];
+            if(step.vector||step.scalar||step.one||step.zero)plan->steps.push_back(step);
+        }
+        plan->clauses.push_back({uint16_t(first),uint16_t(plan->steps.size()-first),conditional,expect,clause.end});
+        if(clause.end&&!conditional){ended=true;break;}
+    }
+    if(!ended)return {};
+    return plan;
+}
+ShaderResult execute_native_vertex(const NativeVertexPlan& plan,const ShaderBindings& bindings,uint32_t vertex_index){
+    std::array<ShaderVec,64> r;
+    if(plan.initial==UINT64_MAX)r={};
+    else{
+        uint32_t low=uint32_t(plan.initial),high=uint32_t(plan.initial>>32);
+        while(low){const auto bit=unsigned(__builtin_ctz(low));r[bit]={};low&=low-1;}
+        while(high){const auto bit=unsigned(__builtin_ctz(high));r[bit+32]={};high&=high-1;}
+    }
+    r[0][0]=float(vertex_index);
+    ShaderResult result;
+    float previous=0;
+    int address=0;
+    bool predicate=false,have_full=false;
+    const auto* palette=plan.palette.get();
+    uint32_t last_index=0,last_slot=0,last_stride=0;
+    for(const auto& clause:plan.clauses){
+      if(clause.conditional&&predicate!=clause.condition)continue;
+      for(unsigned k=0;k<clause.count;++k){
+        const auto& step=plan.steps[clause.first+k];
+        if(step.predicated&&predicate!=step.condition)continue;
+        if(step.is_fetch){
+            const auto& f=step.fetch;
+            if(!f.mini){
+                float idx=std::floor(r[f.source][f.index_lane]+(f.rounded?.5f:0.f));
+                if(!std::isfinite(idx)||idx<0||idx>16777215)throw std::invalid_argument("vertex fetch index");
+                last_index=uint32_t(idx);last_slot=f.slot;last_stride=f.stride;have_full=true;
+            }
+            if(!have_full||!bindings.vertex_fetch)throw std::invalid_argument("missing vertex fetch resource");
+            const auto value=bindings.vertex_fetch(bindings.context,last_slot,last_index,last_stride,f.offset,f.format,f.conversion,f.exponent);
+            write_fetch(r[f.dest],value,f.swizzle);continue;
+        }
+        if(step.pure){step.pure(step,r,result,palette,address);continue;}
+        ShaderVec a{},b{},c{},v{};
+        if(step.reads&1)a=step.source[0].read(r,palette,address);
+        if(step.reads&2)b=step.source[1].read(r,palette,address);
+        if(step.reads&4)c=step.source[2].read(r,palette,address);
+        if(step.vector)v=step.vector(a,b,c,step.vm);
+        int next_address=address;
+        bool next_predicate=predicate;
+        if(step.vector_pred){
+            const float y=b[3];
+            next_predicate=a[3]==0&&(step.vector_pred==20?y==0:step.vector_pred==21?y!=0:step.vector_pred==22?y>0:y>=0);
+        }
+        if(step.vector_address)next_address=int(std::floor(std::clamp(std::isnan(a[3])?0.f:a[3],-256.f,255.f)+.5f));
+        float s=previous;
+        if(step.scalar){
+            if(step.pair){
+                float y=r[step.pair_reg][step.pair_lane];
+                if(step.pair_absolute)y=std::abs(y);
+                if(step.pair_negative)y=-y;
+                float x=step.pair_constant;
+                if(step.pair_relative){
+                    const int idx=int(step.pair_uniform)+address;
+                    x=idx>=0&&idx<512?palette->values[unsigned(idx)][step.pair_const_lane]:0.f;
+                    if(step.pair_absolute)x=std::abs(x);
+                    x=flush(step.pair_negative?-x:x);
+                }
+                s=step.scalar(x,flush(y),previous);
+            }else{
+                s=step.scalar(c[3],c[0],previous);
+                if(step.scalar_pred){
+                    const float x=c[3];
+                    switch(step.scalar_pred){
+                    case 27:next_predicate=x==0;break;
+                    case 28:next_predicate=x!=0;break;
+                    case 29:next_predicate=x>0;break;
+                    case 30:next_predicate=x>=0;break;
+                    case 31:next_predicate=x==1;break;
+                    case 32:next_predicate=x-1<=0;break;
+                    case 33:next_predicate=false;break;
+                    case 34:next_predicate=x==0;break;
+                    }
+                }
+                if(step.address_mode)next_address=int(std::floor(std::clamp(std::isnan(c[3])?0.f:c[3],-256.f,255.f)+(step.address_mode==1?.5f:0.f)));
+            }
+        }
+        address=next_address;previous=s;predicate=next_predicate;
+        if(step.clampv)for(auto& x:v)x=saturate(x);
+        if(step.clamps)s=saturate(s);
+        if(step.export_value){
+            auto& out=step.vdest==62?result.vertex.position:result.vertex.varying[step.vdest];
+            for(unsigned j=0;j<4;++j){const unsigned bit=1u<<j;
+                if(step.vm&bit)out[j]=v[j];
+                else if(step.sm&bit)out[j]=s;
+                else if(step.one&bit)out[j]=1;
+                else if(step.zero&bit)out[j]=0;
+            }
+            if(step.vdest==62)result.position_mask|=step.vm|step.sm|step.one|step.zero;
+        }else{
+            if(step.vm==15)r[step.vdest]=v;
+            else for(unsigned j=0;j<4;++j)if(step.vm&(1u<<j))r[step.vdest][j]=v[j];
+            if(step.sm==15)r[step.sdest].fill(s);
+            else for(unsigned j=0;j<4;++j)if(step.sm&(1u<<j))r[step.sdest][j]=s;
+        }
+      }
+      if(clause.end)break;
+    }
+    return result;
+}
 namespace {
 using FOp=FragmentPlan::Op;
 float eval_scalar(FOp op,float a,float b,float c){

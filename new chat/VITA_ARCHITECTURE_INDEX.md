@@ -1,6 +1,10 @@
-# Vita native architecture: source-of-truth index (M76)
+# Vita native architecture: source-of-truth index (M77)
 
 Read this before rediscovering the stack.
+
+**Owner priority (M77):** aggressive native subsystem replacement; Vita3K title is intolerably slow and the last reported crash was at a player character model (e.g. Goku). Do not request another 45-minute reproduction for generic validation. Latest M76 trace reaches only 589 frames/first changing opening SFD, no crash evidence. Ordinary exact launch and Preview4 remain accessible. Native actual guest decoder replacement, major GXM producer/consumer waits, model/animation/geometry lowering and model crash are still open.
+
+**M77:** [M77_NATIVE_VERTEX_AND_CINEMATIC_HANDOFF.md](M77_NATIVE_VERTEX_AND_CINEMATIC_HANDOFF.md) — typed native programmable vertex plan with relative palettes, predicates and dynamic control; optional native SFD/AVC opening pre-roll and one explicit guest-controlled Start attempt; NEON/pthread experimental movie tier. No claim of proven in-game skip, device timing or crash fix.
 
 **M76:** [M76_PARALLEL_VERTEX_PLANE_REUSE_AND_DRAW_RUNS.md](M76_PARALLEL_VERTEX_PLANE_REUSE_AND_DRAW_RUNS.md) — exact linear plane identity, sparse shader live-in initialization, bounded per-worker vertex witnesses and GXM device-gated ordered draw runs.
 

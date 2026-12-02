@@ -14,6 +14,7 @@ rm -f "$OUT/source/config.h"
 cd "$OUT/build"
 FLAGS=()
 ASM_FLAGS=(--disable-asm)
+THREAD_FLAGS=(--disable-pthreads)
 CFLAGS="-Wno-error=incompatible-pointer-types"
 if [[ "${1:-vita}" == vita ]]; then
     : "${VITASDK:?Path to VitaSDK}"
@@ -29,11 +30,18 @@ MOVIE_FLAGS=(--disable-avformat)
 if [[ "${VITA_NATIVE_MOVIE:-0}" == 1 ]]; then
     MOVIE_FLAGS=(--enable-avformat --enable-demuxer=mpegps,mpegvideo --enable-protocol=file
       --enable-decoder=mpeg1video,mpeg2video,adpcm_adx --enable-parser=mpegvideo,adx)
+    # Optional native movie codec profile: actual MPEG slice work on two
+    # host cores and ARM NEON DSP/IDCT, not PPC translation. Keep the
+    # original portable build selectable for parity and SDK recovery.
+    if [[ "${VITA_NATIVE_MOVIE_ACCEL:-0}" == 1 ]]; then
+        THREAD_FLAGS=(--enable-pthreads)
+        if [[ "${1:-vita}" == vita ]]; then ASM_FLAGS=(--enable-asm --enable-neon); fi
+    fi
 fi
 "$OUT/source/configure" "${FLAGS[@]}" --disable-everything --disable-programs --disable-doc \
     --disable-network --disable-autodetect "${MOVIE_FLAGS[@]}" --disable-avdevice \
     --disable-swscale --disable-swresample --disable-avfilter --enable-decoder=xmaframes \
-    "${ASM_FLAGS[@]}" --disable-pthreads --disable-iconv --disable-zlib --disable-debug \
+    "${ASM_FLAGS[@]}" "${THREAD_FLAGS[@]}" --disable-iconv --disable-zlib --disable-debug \
     --extra-cflags="$CFLAGS"
 make -j"${VITA_BUILD_JOBS:-4}"
 printf 'VITA_XMA_FFMPEG=%s\n' "$OUT/build"

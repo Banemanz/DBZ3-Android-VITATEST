@@ -56,6 +56,7 @@ bool run_native_sfd(const char* path,void* framebuffer,FILE* log){
         MovieBufferQueue<16> aq;
         std::atomic<bool> stop{false};
         std::atomic<int> status{0};
+        std::atomic<bool> eof{false};
         std::atomic<unsigned> audio_written{0},audio_errors{0};
         std::thread producer,sink;
         struct Join {
@@ -79,7 +80,7 @@ bool run_native_sfd(const char* path,void* framebuffer,FILE* log){
                 while(!stop.load(std::memory_order_acquire)){
                     VitaMovieFrame f{};auto t=sceKernelGetSystemTimeWide();
                     int r=vita_movie_next(decoder.get(),&f);decode_us+=sceKernelGetSystemTimeWide()-t;
-                    if(r<=0){status=r;break;}
+                    if(r<=0){status=r;eof=(r==0);break;}
                     if(f.kind==2){
                         if(!native_movie_audio_rate(f.rate)||(rate&&rate!=f.rate)){++audio_errors;status=-1;break;}
                         rate=f.rate;
@@ -154,7 +155,7 @@ bool run_native_sfd(const char* path,void* framebuffer,FILE* log){
         if(log)std::fprintf(log,"SFD NATIVE frames=%u decoded=%u nv12=%u rgba=%u pcm=%u errors=%u decode_us=%llu pack_us=%llu status=%d cancel=%u\n",
             shown,decoded,nv12,rgba,audio_written.load(),audio_errors.load(),
             (unsigned long long)decode_us,(unsigned long long)pack_us,status.load(),unsigned(cancelled));
-        return cancelled||(shown>0&&status>=0);
+        return cancelled||(shown>0&&eof.load()&&status==0&&audio_errors.load()==0&&vq.drained()&&aq.drained());
     }catch(const std::exception& e){if(log)std::fprintf(log,"SFD NATIVE failed %s\n",e.what());return false;}
 }
 }

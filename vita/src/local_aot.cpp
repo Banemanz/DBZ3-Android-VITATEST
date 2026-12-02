@@ -1,3 +1,4 @@
+#include "vita_recomp/native_opening.hpp"
 #include <rex/ppc/context.h>
 #include <rex/ppc/func.h>
 #include <rex/image_info.h>
@@ -142,7 +143,7 @@ public:
     ~AotWatchdog(){stopping_.store(true,std::memory_order_relaxed);if(thread_.joinable())thread_.join();}
 };
 }
-void run_local_aot(const std::string& root,const std::string& destination,render::TargetRenderer& backend,FILE* log){
+void run_local_aot(const std::string& root,const std::string& destination,render::TargetRenderer& backend,FILE* log,bool native_opening_played){
     // Never execute on mere extracted-file presence; retain importer receipt
     // validation and the exact executable hash in load_verified_owned_image.
     std::string detail;
@@ -182,8 +183,18 @@ void run_local_aot(const std::string& root,const std::string& destination,render
     if(!terminated||!exec->install(mappings.data(),mappings.size())||!exec->lookup(layout.image.entry))
         throw std::runtime_error("AOT ENTRY OR MAPPING INVALID");
     render::EdramBridge bridge(backend,true,log);
+    struct OpeningControl {NativeOpeningHandoff handoff;FILE* log;};
+    OpeningControl opening{NativeOpeningHandoff(native_opening_played),log};
     KernelAbi kernel(exec->memory);
     kernel.platform().input_provider(vita_gamepad);
+    if(native_opening_played){
+        if(log)std::fprintf(log,"NATIVE OPENING HANDOFF user_selected=1 preplayed=1 (one guest Start attempt; title owns skip)\n");
+        kernel.platform().input_filter(+[](void* data,GamepadState& state){
+            auto& control=*static_cast<OpeningControl*>(data);
+            if(control.handoff.filter(state.buttons)&&control.log)
+                std::fprintf(control.log,"NATIVE OPENING HANDOFF pulse=1 (guest acceptance not assumed)\n");
+        },&opening);
+    }
     auto thread=kernel.bootstrap(layout);
     kernel.load_module(layout,"yae3_xenon.xex");
     kernel.attach(*exec);kernel.gpu().set_draw_sink(&bridge);
@@ -212,13 +223,19 @@ void run_local_aot(const std::string& root,const std::string& destination,render
         for(unsigned i=0;i<w.count;++i)std::fprintf(log,"%s%08x",i?",":"",w.addresses[i]);
         std::fprintf(log,"\n");
     };
-    if(log)kernel.objects().movie_observer([&](const std::string& path,uint32_t h,uint64_t bytes){
+    if(log||native_opening_played)kernel.objects().movie_observer([&](const std::string& path,uint32_t h,uint64_t bytes){
+        const bool accepted=opening.handoff.open(path,h,bytes);
+        if(!log)return;
+        if(accepted)std::fprintf(log,"NATIVE OPENING HANDOFF handle=%08x waiting_read=1\n",h);
         auto progress=kernel.progress_snapshot();
         std::fprintf(log,"MOVIE GUEST OPEN path=%s handle=%08x bytes=%llu pc=%08x lr=%08x thread=%08x\n",
             path.c_str(),h,(unsigned long long)bytes,progress.site,progress.lr,progress.thread);
         log_movie_stack();
     });
-    if(log)kernel.objects().movie_io_observer([&](uint32_t h,uint64_t reads,uint64_t bytes,uint64_t pos,ReadOnlyDisc::ReadStats io,bool close){
+    if(log||native_opening_played)kernel.objects().movie_io_observer([&](uint32_t h,uint64_t reads,uint64_t bytes,uint64_t pos,ReadOnlyDisc::ReadStats io,bool close){
+        bool changed=close?opening.handoff.close(h):opening.handoff.read(h,reads,bytes,pos);
+        if(!log)return;
+        if(changed)std::fprintf(log,"NATIVE OPENING HANDOFF %s handle=%08x\n",close?"guest_closed":"ready",h);
         auto p=kernel.progress_snapshot();
         std::fprintf(log,"MOVIE GUEST %s handle=%08x reads=%llu bytes=%llu position=%llu cache=%llu/%llu physical_reads=%llu lr=%08x thread=%08x\n",
             close?"CLOSE":"READ",h,(unsigned long long)reads,(unsigned long long)bytes,(unsigned long long)pos,

@@ -114,6 +114,14 @@ fi
 "$CXX" "${FLAGS[@]}" vita/tests/test_native_vertex_cache.cpp -o "$OUT/test-native-vertex-cache"
 "$OUT/test-native-vertex-cache"
 "$OUT/test-shader-issues"
+"$CXX" "${FLAGS[@]}" "${OBJECTS[@]}" vita/tests/test_native_vertex_plan.cpp "${CODEC_LIBS[@]}" -o "$OUT/test-native-vertex-plan"
+"$OUT/test-native-vertex-plan"
+if [[ -n "${VITA_REXSDK:-}" ]]; then
+    "$CXX" "${FLAGS[@]}" "${SHADER_NEON_OBJECTS[@]}" vita/tests/test_native_vertex_plan.cpp "${CODEC_LIBS[@]}" -o "$OUT/test-native-vertex-plan-neon"
+    "$OUT/test-native-vertex-plan-neon"
+fi
+"$CXX" "${FLAGS[@]}" vita/tests/test_native_opening.cpp -o "$OUT/test-native-opening"
+"$OUT/test-native-opening"
 # Stress the exact texture-cache working set in the bridge, plus the
 # independent scalar oracle. Exercise the Cortex-A9 NEON row implementation
 # via SIMDe even when the test host has no ARM hardware.

@@ -25,6 +25,7 @@ public:
     void begin(uint32_t clear=0xff16101a,uint32_t w=width,uint32_t h=height,bool seed=true);
     bool draw(const GpuRing&,const GpuRing::DrawPacket&) override;
     void enable_programmable(bool enabled=true){programmable_=enabled;}
+    void enable_native_vertex(bool enabled=true){native_vertex_enabled_=enabled;}
     Frame finish();
     bool needs_retire()const noexcept{return needs_retire_;}
     bool can_replace_target() const noexcept{return fully_overwrites_planes(frame_);}
@@ -42,6 +43,9 @@ public:
     bool complete()const noexcept override{return !in_flight_&&frame_.draws.empty();}
     const char* failure_detail()const noexcept override{return error_.c_str();}
     const NativeVertexCache& vertex_cache_stats()const noexcept{return vertex_cache_;}
+    size_t native_vertex_draws()const noexcept{return native_vertex_draws_;}
+    size_t native_vertex_count()const noexcept{return native_vertex_count_;}
+    size_t native_vertex_fallbacks()const noexcept{return native_vertex_fallbacks_;}
     size_t shader_translations()const noexcept{return translations_;}
     size_t texture_decodes()const noexcept{return decodes_;}
     size_t resolved_texture_hits()const noexcept{return resolve_hits_;}
@@ -61,9 +65,10 @@ private:
     struct ProgramCache {GpuRing::Shader code;bool vertex;std::shared_ptr<const ShaderProgram> program;std::string error;};
     std::vector<ProgramCache> programs_;
     NativeVertexCache vertex_cache_;
+    size_t native_vertex_draws_=0,native_vertex_count_=0,native_vertex_fallbacks_=0;
     std::shared_ptr<const ShaderProgram> cached_program(const GpuRing::Shader&,bool vertex);
     bool draw_programmable(const GpuRing&,const GpuRing::DrawPacket&);
-    bool programmable_=false;
+    bool programmable_=false,native_vertex_enabled_=true;
     size_t program_bytes_=0;
     Frame frame_;
     std::string error_;

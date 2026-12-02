@@ -3380,6 +3380,55 @@ int main(int argc,char** argv){
             auto result=lines.finish();lines.retire();
             check(result.indices.size()==(primitive==2?12u:24u),"M58 line list/loop segment count");
         }
+        // Original synthetic mesh: execute native palette/address work
+        // through the real PM4/Xenos draw bridge, never a title model.
+        auto mesh=shader({
+            1u|(6u<<12)|(5u<<16),0x2000u,0,
+            (1u<<12)|(1u<<19),0xa88u|(57u<<16),4,
+            (2u<<12)|(1u<<19),0x688u|(6u<<16)|(1u<<30),3u<<8,
+            retain,64u<<16,(29u<<24)|(1u<<31), // a0 from vertex index
+            1u|mask|retain,0xa0000000u,(1u<<24)|(1u<<31)|(1u<<16), // relative palette
+            62u|write_export|mask|retain,0,(1u<<16)|(1u<<8)|maxv|(3u<<30),
+            write_export|mask|retain,0,(2u<<16)|(2u<<8)|maxv|(3u<<30)});
+        upload(0,mesh);ring.submit(at%1024);
+        check(ring.pump().state==GpuRing::State::idle,"M77 palette mesh shader upload");
+        for(unsigned n=0;n<256;++n){
+            const float scale=.9f+float(n%8)/80.f;
+            set(0x4000+4*n,bits(scale));set(0x4001+4*n,bits(scale));
+            set(0x4002+4*n,bits(1.f));set(0x4003+4*n,bits(1.f));
+        }
+        for(unsigned n=0;n<384;++n){
+            const unsigned tri=n/3,corner=n%3;
+            float x=float(2+(tri%16)*7+(corner==1?5:0)),y=float(2+(tri/16)*11+(corner==2?8:0));
+            const uint32_t addr=v+0x2000+16*n;
+            mem->store<uint32_t>(addr,bits(x));mem->store<uint32_t>(addr+4,bits(y));mem->store<uint32_t>(addr+8,bits(.3f));
+            mem->store<uint32_t>(addr+12,uint32_t(0xff000000u|((tri*19u&255u)<<16)|((tri*11u&255u)<<8)|(tri*7u&255u)));
+        }
+        set(0x4801,384u*16|2);set(0x200f,128|(96u<<16));set(0x2082,128|(96u<<16));
+        XenosDrawBridge native_mesh,oracle_mesh;
+        native_mesh.enable_programmable();oracle_mesh.enable_programmable();oracle_mesh.enable_native_vertex(false);
+        native_mesh.begin(0xff101010,128,96,false);oracle_mesh.begin(0xff101010,128,96,false);
+        GpuRing::DrawPacket model{};model.primitive=4;model.source=2;model.count=384;model.index_bytes=2;
+        const bool native_ok=native_mesh.draw(ring,model),oracle_ok=oracle_mesh.draw(ring,model);
+        const bool mesh_ok=native_ok&&oracle_ok;
+        if(!mesh_ok)std::cerr<<"M77 mesh native "<<native_ok<<" "<<native_mesh.failure_detail()<<" oracle "<<oracle_ok<<" "<<oracle_mesh.failure_detail()<<"\n";
+        else if(native_mesh.native_vertex_draws()!=1)std::cerr<<"M77 mesh no native plan: "<<native_mesh.native_vertex_fallbacks()<<" fallback\n";
+        check(mesh_ok&&native_mesh.native_vertex_draws()==1&&native_mesh.native_vertex_count()==384,"M77 actual PM4 mesh uses native vertex plan");
+        if(mesh_ok){
+            auto native_frame=native_mesh.finish(),oracle_frame=oracle_mesh.finish();
+            native_mesh.retire();oracle_mesh.retire();
+            const auto& a=native_frame.draws[0].programmable->vertices;
+            const auto& b=oracle_frame.draws[0].programmable->vertices;
+            check(a.size()==b.size()&&!std::memcmp(a.data(),b.data(),a.size()*sizeof(ShaderVertex)),"M77 native palette vertex exports bitwise exact");
+            auto actual=reference_draw(native_frame,128,96),expected=reference_draw(oracle_frame,128,96);
+            check(actual==expected&&std::count_if(actual.begin(),actual.end(),[](uint32_t x){return (x&0xffffffu)!=0;})>100,"M77 native and original mesh reference pixels equal");
+            if(argc==2){
+                std::ofstream ppm(std::string(argv[1])+".m77-native-mesh.ppm",std::ios::binary);
+                ppm<<"P6\n128 96\n255\n";
+                for(auto c:actual){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}
+                check(bool(ppm),"M77 synthetic mesh reference image");
+            }
+        }
         // Real register field layout, independently authored texture
         // headers: all two-dimensional clamp modes and level-zero filters.
         set(0x4801,0x1fb90086u);set(0x4802,639|(479u<<13));

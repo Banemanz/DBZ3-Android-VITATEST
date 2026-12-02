@@ -16,6 +16,8 @@ struct VitaMovieFrame {
     uint32_t full_range;
 };
 void* vita_movie_open(const char* path);
+// Explicit native MPEG slice worker count (1 or 2), for codec parity tests.
+void* vita_movie_open_workers(const char* path,unsigned workers);
 void vita_movie_close(void* decoder);
 int vita_movie_next(void* decoder,VitaMovieFrame* frame); // 1 frame, 0 EOF, -1 invalid
 }

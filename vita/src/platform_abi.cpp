@@ -144,13 +144,16 @@ bool PlatformAbi::invoke(uint16_t id,const KernelArgs& a,KernelObjects::Result& 
         // Only controls actually present on a handheld Vita. No force feedback.
         write_gamepad(a[2]+4,{0xf33f,0,0,32767,32767,32767,32767});
     }else if(id==0x191){
+        // An optional launcher handoff is consumed only by an actual,
+        // valid guest input-state output, never a capability/rumble poll.
+        if(a[2]){memory_.check_write(a[2],16,4);if(filter_)filter_(filter_user_,current);}
         const auto same=[](const GamepadState& x,const GamepadState& y){
             return x.buttons==y.buttons&&x.left_trigger==y.left_trigger&&x.right_trigger==y.right_trigger&&
                    x.lx==y.lx&&x.ly==y.ly&&x.rx==y.rx&&x.ry==y.ry;
         };
         if(!connected_||!same(current,previous_)){++packet_;previous_=current;}
         connected_=true;
-        if(a[2]){memory_.check_write(a[2],16,4);memory_.store<uint32_t>(a[2],packet_);write_gamepad(a[2]+4,current);}
+        if(a[2]){memory_.store<uint32_t>(a[2],packet_);write_gamepad(a[2]+4,current);}
     }else{
         if(!a[2])r.value=bad_args;
         else if(memory_.load<uint32_t>(a[2]))r.value=not_supported; // no rumble motors

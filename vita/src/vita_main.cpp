@@ -100,7 +100,9 @@ int main() {
         else if(ready) {
 #ifdef VITA_RECOMP_LOCAL_AOT
             screen.message("ORIGINAL MEDIA VERIFIED",summary,"LOCAL AOT CORE LINKED. EXPERIMENTAL BOOT.",
-                #ifdef VITA_RECOMP_NATIVE_MOVIE
+                #if defined(VITA_RECOMP_HARDWARE_MOVIE)
+                "SQUARE: GAME   R+SQUARE: NATIVE INTRO");
+#elif defined(VITA_RECOMP_NATIVE_MOVIE)
                 "SQUARE: LAUNCH   L: MOVIE TEST   START: EXIT");
 #else
                 "SQUARE: LAUNCH   TRIANGLE: GXM   START: EXIT");
@@ -184,11 +186,31 @@ int main() {
         }
 #endif
         if(!failed&&ready&&(pressed&SCE_CTRL_SQUARE)){
+            bool native_intro=false;
+#ifdef VITA_RECOMP_HARDWARE_MOVIE
+            if(pad.buttons&SCE_CTRL_RTRIGGER){
+                // Explicit alternative launch: native playback before
+                // any guest/GXM/audio ownership, then one ordinary guest
+                // Start request during the observed opening file session.
+                // The title must actually honor its own skip control.
+                screen.message("NATIVE INTRO + GAME","PLAYS MOVIE BEFORE GUEST BOOT","THEN ATTEMPTS ONE GUEST START PRESS","CIRCLE OR START SKIPS NATIVE MOVIE");
+                present_status();
+                const auto movie=installed_movie(destination,"opening",true);
+                if(movie.state==MovieInstallState::cache_verified)
+                    native_intro=run_hardware_movie(movie.prepared.c_str(),address,log);
+                if(!native_intro&&movie.state!=MovieInstallState::missing)
+                    native_intro=run_native_sfd(movie.original.c_str(),address,log);
+                if(log)std::fprintf(log,"NATIVE INTRO preplayed=%u (failure retains normal guest playback)\n",unsigned(native_intro));
+                // Drop the launch chord; never let a held menu button
+                // become a guest Start or action press.
+                do {sceCtrlPeekBufferPositive(0,&pad,1);sceDisplayWaitVblankStart();}while(pad.buttons&(SCE_CTRL_SQUARE|SCE_CTRL_RTRIGGER|SCE_CTRL_START|SCE_CTRL_CIRCLE));
+            }
+#endif
             screen.message("LAUNCHING LOCAL AOT","ORIGINAL DISC INSTALL VERIFIED","EXPERIMENTAL BOOT. UNIMPLEMENTED IMPORTS STOP.","PLEASE WAIT");
             present_status();
             try{
                 render::GxmBackend graphics(address,true,log);
-                run_local_aot(root,destination,graphics,log);
+                run_local_aot(root,destination,graphics,log,native_intro);
                 screen.message("AOT ENTRY RETURNED","SEE PROBE.LOG","SQUARE: RETRY","START: EXIT");
             }catch(const std::exception& e){
                 if(log){std::fprintf(log,"AOT STOPPED %s\n",e.what());std::fflush(log);}

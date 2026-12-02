@@ -117,6 +117,8 @@ fi
 "$OUT/test-pm4-ingest"
 # Bounded independent fixed-flight allocation and admission policy.
 "$CXX" "${FLAGS[@]}" vita/tests/test_fixed_flight.cpp -o "$OUT/test-fixed-flight"
+"$CXX" "${FLAGS[@]}" "${OBJECTS[@]}" vita/tests/test_fixed_preserve.cpp "${CODEC_LIBS[@]}" -o "$OUT/test-fixed-preserve"
+"$OUT/test-fixed-preserve"
 "$OUT/test-fixed-flight"
 python3 -m unittest discover -s vita/tests -p 'test_*.py' -v
 

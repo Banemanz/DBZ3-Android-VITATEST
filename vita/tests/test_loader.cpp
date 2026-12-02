@@ -8,6 +8,7 @@
 #include "vita_recomp/graphics_device.hpp"
 #include "vita_recomp/xenos_draw.hpp"
 #include "vita_recomp/edram.hpp"
+#include "vita_recomp/d3d_native_submit.hpp"
 #include "vita_recomp/native_lower.hpp"
 #include "vita_recomp/native_graph.hpp"
 #include "gxp/gxp_reader.hpp"
@@ -3409,7 +3410,29 @@ int main(int argc,char** argv){
         native_mesh.enable_programmable();oracle_mesh.enable_programmable();oracle_mesh.enable_native_vertex(false);
         native_mesh.begin(0xff101010,128,96,false);oracle_mesh.begin(0xff101010,128,96,false);
         GpuRing::DrawPacket model{};model.primitive=4;model.source=2;model.count=384;model.index_bytes=2;
-        const bool native_ok=native_mesh.draw(ring,model),oracle_ok=oracle_mesh.draw(ring,model);
+        // M78: the native SDK encoder emits a real indexed command into
+        // the live ring. Compare against the independent auto-index oracle
+        // over the same synthetic palette/skinning inputs.
+        constexpr uint32_t sdk_device=0x28000000u,sdk_index=sdk_device+0x4000;
+        check(mem->commit(sdk_device,0x5000),"M78 native SDK device");
+        auto sdk_put=[&](unsigned offset,uint32_t value){mem->store<uint32_t>(sdk_device+offset,value);};
+        sdk_put(48,v+4*(at%1024)-4);sdk_put(52,v+4096);sdk_put(56,v+4096-128);
+        sdk_put(12812,sdk_index);
+        mem->store<uint32_t>(sdk_index,0);mem->store<uint32_t>(sdk_index+24,v+0x4000);
+        std::array<uint8_t,768> dma_indices{};
+        for(unsigned i=0;i<384;++i){dma_indices[i*2]=uint8_t(i);dma_indices[i*2+1]=uint8_t(i>>8);}
+        mem->write(v+0x4000,dma_indices.data(),dma_indices.size());
+        const auto generated=native_d3d_indexed(*mem,sdk_device,4,0,0,384);
+        check(generated&&generated->words==7,"M78 native SDK generates indexed PM4");
+        ring.set_draw_sink(&native_mesh);
+        bool native_ok=false;
+        if(generated){
+            at+=generated->words;ring.submit(at%1024);
+            const auto progress=ring.pump();native_ok=progress.state==GpuRing::State::idle;
+            if(!native_ok)std::cerr<<ring.pending_packet()<<"\n";
+        }
+        ring.set_draw_sink(&bridge);
+        const bool oracle_ok=oracle_mesh.draw(ring,model);
         const bool mesh_ok=native_ok&&oracle_ok;
         if(!mesh_ok)std::cerr<<"M77 mesh native "<<native_ok<<" "<<native_mesh.failure_detail()<<" oracle "<<oracle_ok<<" "<<oracle_mesh.failure_detail()<<"\n";
         else if(native_mesh.native_vertex_draws()!=1)std::cerr<<"M77 mesh no native plan: "<<native_mesh.native_vertex_fallbacks()<<" fallback\n";
@@ -3423,10 +3446,10 @@ int main(int argc,char** argv){
             auto actual=reference_draw(native_frame,128,96),expected=reference_draw(oracle_frame,128,96);
             check(actual==expected&&std::count_if(actual.begin(),actual.end(),[](uint32_t x){return (x&0xffffffu)!=0;})>100,"M77 native and original mesh reference pixels equal");
             if(argc==2){
-                std::ofstream ppm(std::string(argv[1])+".m77-native-mesh.ppm",std::ios::binary);
+                std::ofstream ppm(std::string(argv[1])+".m78-native-indexed-mesh.ppm",std::ios::binary);
                 ppm<<"P6\n128 96\n255\n";
                 for(auto c:actual){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}
-                check(bool(ppm),"M77 synthetic mesh reference image");
+                check(bool(ppm),"M78 native SDK indexed mesh reference image");
             }
         }
         // Real register field layout, independently authored texture

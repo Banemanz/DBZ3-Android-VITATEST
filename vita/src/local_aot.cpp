@@ -10,6 +10,7 @@
 #include "vita_recomp/d3d_fence.hpp"
 #include "vita_recomp/d3d_ring.hpp"
 #include "vita_recomp/d3d_kickoff.hpp"
+#include "vita_recomp/d3d_native_submit.hpp"
 #include "vita_recomp/stack_witness.hpp"
 #include "vita_recomp/d3d_blocker.hpp"
 #include "vita_recomp/host_services.hpp"
@@ -31,8 +32,9 @@ using HookExec=Execution<PPCContext>;
 // Only installed for the SHA-256 verified US owner image, after imports
 // and layout are bound. No interception in the synthetic runtime.
 std::atomic<HookExec*> hook_owner{nullptr};
-std::array<std::atomic<uint32_t>,12> d3d_calls{};
-std::array<std::atomic<uint32_t>,12> d3d_fast{};
+std::array<std::atomic<uint32_t>,16> d3d_calls{};
+std::array<std::atomic<uint32_t>,16> d3d_fast{};
+std::atomic<uint32_t> d3d_native_words{0};
 std::atomic<uint32_t> blocker_fast{0},blocker_waits{0},blocker_wakes{0},blocker_fallback{0};
 std::array<std::atomic<uint32_t>,7> blocker_sites{};
 constexpr std::array<uint32_t,6> blocker_lrs{0x82230B60,0x82230C04,0x822311A8,0x82239A8C,0x82243774,0x822430B8};
@@ -81,7 +83,7 @@ struct HookScope {
     explicit HookScope(HookExec& e){
         for(auto& v:d3d_calls)v.store(0);
         for(auto& v:d3d_fast)v.store(0);
-        blocker_fast=blocker_waits=blocker_wakes=blocker_fallback=0;
+        blocker_fast=blocker_waits=blocker_wakes=blocker_fallback=0;d3d_native_words=0;
         for(auto& v:blocker_sites)v.store(0);
         hook_owner.store(&e,std::memory_order_release);
     }
@@ -128,6 +130,10 @@ public:
                     d3d_fast[0].load(),d3d_calls[0].load(),d3d_fast[1].load(),d3d_calls[1].load(),
                     d3d_calls[2].load(),d3d_calls[3].load(),d3d_calls[4].load(),d3d_fast[5].load(),d3d_calls[5].load(),
                     d3d_calls[6].load(),d3d_calls[7].load(),d3d_fast[8].load(),d3d_calls[8].load(),d3d_fast[9].load(),d3d_calls[9].load(),d3d_calls[10].load(),d3d_calls[11].load());
+                std::fprintf(log_,"D3D NATIVE SUBMIT begin=%u/%u indexed=%u/%u regs=%u/%u constants=%u/%u fetch=%u/%u special=%u/%u words=%u\n",
+                    d3d_fast[7].load(),d3d_calls[7].load(),d3d_fast[2].load(),d3d_calls[2].load(),
+                    d3d_fast[12].load(),d3d_calls[12].load(),d3d_fast[13].load(),d3d_calls[13].load(),
+                    d3d_fast[14].load(),d3d_calls[14].load(),d3d_fast[15].load(),d3d_calls[15].load(),d3d_native_words.load());
                 std::fprintf(log_,"D3D BLOCKER native=%u waits=%u wakes=%u fallback=%u sites=%u,%u,%u,%u,%u,%u,other:%u\n",
                     blocker_fast.load(),blocker_waits.load(),blocker_wakes.load(),blocker_fallback.load(),
                     blocker_sites[0].load(),blocker_sites[1].load(),blocker_sites[2].load(),blocker_sites[3].load(),
@@ -257,6 +263,18 @@ bool vita_d3d_entry(unsigned role,PPCContext& ctx,uint8_t* base){
     auto& exec=HookExec::from(base);
     if(role>=d3d_calls.size()||hook_owner.load(std::memory_order_acquire)!=&exec)return false;
     d3d_calls[role].fetch_add(1,std::memory_order_relaxed);
+    if(role==2||role==7||role>=12){
+        try{
+            std::optional<D3dNativeSubmission> r;
+            if(role==2)r=native_d3d_indexed(exec.memory,ctx.r3.u32,ctx.r4.u32,ctx.r5.u32,ctx.r6.u32,ctx.r7.u32);
+            else if(role==7)r=native_d3d_begin(exec.memory,ctx.r3.u32,ctx.r4.u32,ctx.r5.u32,ctx.r6.u32);
+            else r=native_d3d_upload(exec.memory,ctx.r3.u32,D3dUpload(role-12),ctx.r4.u64,ctx.r5.u32,ctx.r6.u32);
+            if(!r)return false;
+            if(role==7)ctx.r3.u64=r->result;
+            d3d_native_words.fetch_add(r->words,std::memory_order_relaxed);
+            d3d_fast[role].fetch_add(1,std::memory_order_relaxed);return true;
+        }catch(const Fault&){return false;}
+    }
     if(role>1&&role!=5&&role!=8&&role!=9&&role!=10)return false;
     if(role==5){
         std::optional<uint32_t> result;

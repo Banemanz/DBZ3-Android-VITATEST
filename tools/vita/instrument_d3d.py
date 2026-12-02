@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Optional owner-local D3D entry hooks for the verified B3 US AOT build.
 
-Addresses are the published Renut hook roles in docs/renut/HOOKMAP_BUDOKAI.md.
+Addresses include the published Renut hook roles and owner-verified SDK packet emitter helpers.
 Only emits changed TUs; use their original include directory to compile.
 Function bodies are never published. Inject after the scheduler checkpoint
 so direct AND indirect calls reach hooks without changing dispatch ABI.
@@ -18,6 +18,8 @@ ROLES = {
     "82238EC0":6, "8223BA00":7, # SyncPresent, BeginVertices
     "82230EE0":8, "82231328":9, # RingAllocate, AllocateInlineData
     "82235918":10, "8223AD40":11, # CBlocker::Check, ClearF
+    "8223E7C8":12, "8223EB60":13, # masked register / float constant uploads
+    "8223EA08":14, "8223E888":15, # fetch / special register uploads
 }
 PATTERN = re.compile(r"(?m)^DEFINE_REX_FUNC\(sub_([0-9A-Fa-f]{8})\)\s*\{\s*VITA_REX_EXEC\(base\)\.checkpoint\(0x([0-9A-Fa-f]{8})u\);")
 DECL = 'extern bool vita_d3d_entry(unsigned, PPCContext&, uint8_t*);\n'
@@ -29,12 +31,16 @@ def instrument(source):
         if m[2].upper()!=address: raise ValueError("checkpoint mismatch: "+address)
         if address in seen: raise ValueError("duplicate hook: "+address)
         seen.add(address)
+        existing=re.match(r"\s*if \(vita_d3d_entry\((\d+)u, ctx, base\)\) return;",source[m.end():])
+        if existing:
+            if int(existing[1])!=ROLES[address]:raise ValueError("hook role mismatch: "+address)
+            continue
         edits.append((m.end(),f"\n\tif (vita_d3d_entry({ROLES[address]}u, ctx, base)) return;"))
     if not edits:return source,seen
     # The generated first include declares PPCContext.
     match=re.search(r"(?m)^#include [^\n]+\n",source)
     if not match:raise ValueError("missing generated include")
-    edits.append((match.end(),DECL))
+    if DECL not in source:edits.append((match.end(),DECL))
     for i,insert in sorted(edits,reverse=True):source=source[:i]+insert+source[i:]
     return source,seen
 
@@ -47,12 +53,13 @@ def main():
         raise ValueError("output must be new and outside owner-local input")
     result={}; all_seen=set()
     for file in sorted(a.source.glob("*_recomp.*.cpp")):
-        out,seen=instrument(file.read_text())
+        original=file.read_text()
+        out,seen=instrument(original)
         if all_seen&seen:raise ValueError("duplicate hook across TUs")
         all_seen|=seen
-        if seen:result[file.name]=out
+        if out!=original:result[file.name]=out
     if all_seen!=set(ROLES):raise ValueError("missing hook roles: "+str(set(ROLES)-all_seen))
     a.output.mkdir(parents=True)
     for name,out in result.items():(a.output/name).write_text(out)
-    print(f"Verified {len(all_seen)} D3D hook bodies across {len(result)} TUs")
+    print(f"Verified {len(all_seen)} D3D hook bodies; {len(result)} changed TUs")
 if __name__=="__main__":main()

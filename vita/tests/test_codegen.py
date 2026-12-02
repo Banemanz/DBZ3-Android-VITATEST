@@ -151,6 +151,12 @@ class D3DHookTests(unittest.TestCase):
         self.assertIn("if (vita_d3d_entry(0u, ctx, base)) return;",result)
         self.assertLess(result.index("checkpoint"),result.index("if (vita_d3d_entry"))
         self.assertEqual(instrument(fixture.replace("82231110","82231114"))[1],set())
+        self.assertEqual(instrument(result),(result,{"82231110"}))
+        with self.assertRaises(ValueError): instrument(result.replace("0u, ctx, base","1u, ctx, base"))
+        for address,role in [("8223E7C8",12),("8223EB60",13),("8223EA08",14),("8223E888",15)]:
+            out,seen=instrument(fixture.replace("82231110",address))
+            self.assertEqual(seen,{address})
+            self.assertIn(f"vita_d3d_entry({role}u, ctx, base)",out)
 
 if __name__=="__main__":
     unittest.main()

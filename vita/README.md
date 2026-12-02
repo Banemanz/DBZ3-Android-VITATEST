@@ -6,6 +6,14 @@ contains no game binary, generated game code, game-derived shaders or assets.
 M15 additionally supports an explicit local link with an existing, user-supplied
 ARMv7 AOT object set; that build is for private owner testing, not CI or distribution.
 
+## M78 native D3D submission
+
+See [M78 handoff](../new%20chat/M78_NATIVE_D3D_SUBMISSION.md). Native packet batches
+replace ordinary BeginVertices/DrawIndexedVertices and four dirty-state upload helpers,
+retaining the original SDK for ring rollover, recording, complex linkage and invalid
+resource states. Source-only synthetic fixtures and optional owner-local differential
+oracle validate exact PM4 and device state. No title-speed or device-certification claim.
+
 ## M77 native replacement milestone
 
 See [the M77 architecture and handoff](../new%20chat/M77_NATIVE_VERTEX_AND_CINEMATIC_HANDOFF.md) for

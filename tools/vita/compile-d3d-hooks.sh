@@ -24,14 +24,22 @@ for f in "${FILES[@]}"; do
     test -f "$OLD/$name.o"
     if [[ ! -e "$TMP/overlay/$name" ]]; then cp -p "$OLD/$name.o" "$TMP/objects/$name.o"; fi
 done
+OPT="${VITA_AOT_OPT:-s}"
+[[ "$OPT" == 2 || "$OPT" == 3 || "$OPT" == s ]] || { echo "Invalid AOT optimization tier" >&2; exit 1; }
+export VITA_D3D_OPT="$OPT" VITA_D3D_AUDIT="$PWD/tools/vita/audit-armv7-symbols.py" VITA_D3D_NM="$VITASDK/bin/arm-vita-eabi-nm" OLD
 export VITA_D3D_CXX="$VITASDK/bin/arm-vita-eabi-g++" GEN TMP
 export VITA_D3D_INC="$PWD/vita/include" VITA_D3D_SIMDE="$VITA_REXSDK/thirdparty/simde"
-printf '%s\0' "$TMP"/overlay/*.cpp | xargs -0 -P "${VITA_AUDIT_JOBS:-2}" -n 1 bash -c '
+overlay_files=("$TMP"/overlay/*.cpp)
+if (( ${#overlay_files[@]} )); then
+printf '%s\0' "${overlay_files[@]}" | xargs -0 -P "${VITA_AUDIT_JOBS:-2}" -n 1 bash -c '
+    set -euo pipefail
     file="$1"; name=$(basename "$file")
     "$VITA_D3D_CXX" -std=c++23 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
-      -Os -ffunction-sections -fdata-sections -ffp-contract=off -fno-strict-aliasing -Wno-psabi \
+      -O"$VITA_D3D_OPT" -ffunction-sections -fdata-sections -ffp-contract=off -fno-strict-aliasing -Wno-psabi \
       -I "$GEN" -I "$VITA_D3D_INC" -isystem "$TMP/headers" -isystem "$VITA_D3D_SIMDE" \
       -c "$file" -o "$TMP/objects/$name.o"
+    python3 "$VITA_D3D_AUDIT" "$VITA_D3D_NM" "$GEN/$name" "$TMP/objects/$name.o" --baseline "$OLD/$name.o"
     echo "PASS $name"
 ' _
+fi
 mv "$TMP/objects" "$OUT"

@@ -1,8 +1,10 @@
-# Vita native architecture: source-of-truth index (M77)
+# Vita native architecture: source-of-truth index (M78)
 
 Read this before rediscovering the stack.
 
-**Owner priority (M77):** aggressive native subsystem replacement; Vita3K title is intolerably slow and the last reported crash was at a player character model (e.g. Goku). Do not request another 45-minute reproduction for generic validation. Latest M76 trace reaches only 589 frames/first changing opening SFD, no crash evidence. Ordinary exact launch and Preview4 remain accessible. Native actual guest decoder replacement, major GXM producer/consumer waits, model/animation/geometry lowering and model crash are still open.
+**Owner priority (M78):** aggressive native subsystem replacement; Vita3K title is intolerably slow and the last reported crash was at a player character model (e.g. Goku). Do not request another 45-minute reproduction for generic validation. Latest M76 trace reaches only 589 frames/first changing opening SFD, no crash evidence. Ordinary exact launch and Preview4 remain accessible. Native actual guest decoder replacement, major GXM producer/consumer waits, model/animation/geometry lowering and model crash are still open.
+
+**M78:** [M78_NATIVE_D3D_SUBMISSION.md](M78_NATIVE_D3D_SUBMISSION.md) — native ordinary Begin/Indexed and four register/constant/fetch state upload entry paths; exact private SDK differential and live indexed palette-renderer test. Native hook build extends 16 roles with four changed AOT partitions.
 
 **M77:** [M77_NATIVE_VERTEX_AND_CINEMATIC_HANDOFF.md](M77_NATIVE_VERTEX_AND_CINEMATIC_HANDOFF.md) — typed native programmable vertex plan with relative palettes, predicates and dynamic control; optional native SFD/AVC opening pre-roll and one explicit guest-controlled Start attempt; NEON/pthread experimental movie tier. No claim of proven in-game skip, device timing or crash fix.
 

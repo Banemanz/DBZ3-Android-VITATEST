@@ -111,6 +111,9 @@ fi
 # AOT checked single-page windows and the independent completion state machine.
 "$CXX" "${FLAGS[@]}" vita/tests/test_aot_windows.cpp vita/src/guest_memory.cpp -o "$OUT/test-aot-windows"
 "$OUT/test-aot-windows"
+# Bulk PM4 packet/mesh-index ingestion parity, with no title assets.
+"$CXX" "${FLAGS[@]}" vita/tests/test_pm4_ingest.cpp -o "$OUT/test-pm4-ingest"
+"$OUT/test-pm4-ingest"
 python3 -m unittest discover -s vita/tests -p 'test_*.py' -v
 
 "$CXX" "${FLAGS[@]}" -Droundevenf=vita_test_roundevenf -c vita/src/armv7_math.cpp -o "$OUT/armv7-math.o"

@@ -68,7 +68,51 @@ int main(){
         if(result){assert(*result==begin);++chunk_hits;}
     }
     assert(chunk_hits>0);
+    // Actual SDK Begin path sends mode 2 and requested bytes 0; the
+    // original allocator interprets this as 56 words, NOT zero bytes.
+    m.store<uint32_t>(device+48,0x30ff0000);
+    m.store<uint32_t>(device+15316,128);m.store<uint32_t>(device+15328,0x30ff0000);
+    set(0,0,0,0);m.store<uint32_t>(size,0);
+    auto initial=fast_d3d_ring_allocate(m,device,2,size,32);
+    assert(initial&&*initial==0x30ff0020&&m.load<uint32_t>(size)==224&&m.load<uint32_t>(device+15320)==0);
+    set(0x30ff0001,0,0,0);m.store<uint32_t>(size,0);
+    m.store<uint32_t>(device+15316,1024);
+    m.store<uint32_t>(device+13600,0x30ff0120);m.store<uint32_t>(device+13604,0);
+    auto limited=fast_d3d_ring_allocate(m,device,2,size,32);
+    assert(limited&&*limited==0x30ff0020&&m.load<uint32_t>(size)==256);
+    m.store<uint32_t>(device+13604,UINT32_MAX);
+    m.store<uint32_t>(size,0);
+    assert(!fast_d3d_ring_allocate(m,device,2,size,32)&&m.load<uint32_t>(size)==0);
+    m.store<uint32_t>(device+13600,0);
+    // Randomized mode-two default/clamped/frontier cases against a separate
+    // word-count oracle: exact SDK no-wrap and already-completed branch.
+    unsigned mode2_hits=0;
+    for(unsigned i=0;i<20000;++i){
+        uint32_t cur=0x30ff0000u+(rand()&0xffffu),requested=(rand()%5)?4*(rand()%256):0;
+        uint32_t pref=4*(rand()%1024),epoch=rand()%4,consumed=(0x30ff0000u+(rand()&0xfffcu))|(rand()%4);
+        uint32_t frontier=(rand()&1)?0x30ff0000u+(rand()&0xfffcu):0,front_epoch=epoch+(rand()%3)-1;
+        uint32_t count=requested/4;if(!count)count=56;
+        const uint32_t begin=(cur+31)&~31u;
+        uint32_t end=std::min(0x31000000u,begin+4*std::max(count,pref/4));
+        bool expected=begin<=end&&((end-begin)/4)>=count;
+        if(frontier){
+            const auto d=front_epoch-epoch;
+            if(d==UINT32_MAX)expected=false;
+            else if(!d&&frontier<end)end=frontier;
+        }
+        expected=expected&&begin<=end&&((end-begin)/4)>=count;
+        auto distance=(epoch-consumed)&3u;
+        expected=expected&&(distance==0||(distance==1&&end<=(consumed&~3u)));
+        set(cur,epoch,consumed,0);m.store<uint32_t>(size,requested);
+        m.store<uint32_t>(device+15316,pref);m.store<uint32_t>(device+13600,frontier);
+        m.store<uint32_t>(device+13604,front_epoch);
+        auto result=fast_d3d_ring_allocate(m,device,2,size,32);
+        assert(bool(result)==expected);
+        assert(m.load<uint32_t>(device+15320)==cur&&m.load<uint32_t>(size)==(expected?end-begin:requested));
+        if(result){assert(*result==begin);++mode2_hits;}
+    }
+    m.store<uint32_t>(device+13600,0);assert(mode2_hits>0);
     assert(!fast_d3d_ring_allocate(m,device,1,size,3));
     set(0,0,0,0);assert(!fast_d3d_ring_allocate(m,device,1,size,4));
-    std::printf("M68 D3D ring: 60000 randomized transactions, %u inline and %u mode-zero reservations, boundary fallbacks PASS\n",successes,chunk_hits);
+    std::printf("M69 D3D ring: 80000 randomized transactions, %u inline, %u mode-zero and %u mode-two reservations, boundary fallbacks PASS\n",successes,chunk_hits,mode2_hits);
 }

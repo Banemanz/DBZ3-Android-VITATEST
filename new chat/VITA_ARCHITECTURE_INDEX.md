@@ -314,3 +314,5 @@ counter deltas; exact native device parity and FPS still unmeasured.
 `render_core.cpp`, `xenos_draw.cpp` (bounded larger LRU).
 
 - [M68 Native movie and ARMv7 batch](M68_NATIVE_MOVIE_AND_ARMV7_BATCH.md)
+
+- [M69 Exact graph replay and ring mode 2](M69_EXACT_GRAPH_REPLAY_AND_RING_MODE2.md)

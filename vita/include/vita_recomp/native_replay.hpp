@@ -2,6 +2,7 @@
 #include "native_graph.hpp"
 #include "native_lower.hpp"
 #include <cstring>
+#include <algorithm>
 #include <type_traits>
 namespace vita_recomp::render {
 // A pass key is an exact immutable input descriptor, not a raster
@@ -23,7 +24,34 @@ struct NativePassKey {
             bytes.insert(bytes.end(),p,p+v.size()*sizeof(T));
         }
     }
-    void texture(const std::shared_ptr<const Texture>& t){textures.emplace_back(t);}
+    // A view is an exact deterministic transform of an immutable source.
+    // Distinct wrappers may describe the same physical grid or channel map.
+    // Keep the root weak, and encode every mapping/dimension explicitly;
+    // never hash/sparsely inspect pixels or equate unrelated generations.
+    void texture(const std::shared_ptr<const Texture>& t,unsigned depth=0){
+        if(!t){append(uint8_t(0));textures.emplace_back(t);return;}
+        append(t->width);append(t->height);append(t->depth24);append(t->depth_swizzle);
+        if(depth<8&&!t->depth24&&t->deferred){
+            auto src=t->deferred->view_source();
+            const auto& view=t->deferred->physical_view();
+            const auto sw=t->deferred->view_swizzle();
+            bool valid=bool(src)&&!src->depth24&&src!=t;
+            if(valid&&view){
+                valid=view->source_x<=1&&view->source_y<=1&&view->dest_x<=1&&view->dest_y<=1&&
+                    (uint64_t(t->width)<<view->dest_x)<=(uint64_t(src->width)<<view->source_x)&&
+                    (uint64_t(t->height)<<view->dest_y)<=(uint64_t(src->height)<<view->source_y)&&sw==0x688;
+                if(valid){
+                    append(uint8_t(2));append(view->source_x);append(view->source_y);append(view->dest_x);
+                    append(view->dest_y);append(view->all_samples);texture(src,depth+1);return;
+                }
+            }
+            if(valid&&!view&&src->width==t->width&&src->height==t->height&&sw!=0x688){
+                for(unsigned i=0;i<4;++i)valid&=((sw>>(3*i))&7)<=5;
+                if(valid){append(uint8_t(3));append(sw);texture(src,depth+1);return;}
+            }
+        }
+        append(uint8_t(1));textures.emplace_back(t);
+    }
     bool operator==(const NativePassKey& b)const{
         if(bytes!=b.bytes||textures.size()!=b.textures.size())return false;
         for(size_t i=0;i<textures.size();++i){
@@ -32,6 +60,23 @@ struct NativePassKey {
         }
         return true;
     }
+};
+// Admission remembers descriptors without pinning color storage. A single
+// transient movie input must not trigger copy-on-write of the next frame.
+// Bound the history to four exact live candidates (including alternating).
+class NativePassHistory {
+    std::vector<NativePassKey> recent_;
+public:
+    bool observe(const NativePassKey& key){
+        auto i=std::find(recent_.begin(),recent_.end(),key);
+        if(i!=recent_.end()){
+            if(i+1!=recent_.end())std::rotate(i,i+1,recent_.end());
+            return true;
+        }
+        if(recent_.size()==4)recent_.erase(recent_.begin());
+        recent_.push_back(key);return false;
+    }
+    void clear()noexcept{recent_.clear();}
 };
 inline NativePassKey graph_replay_key(const NativeGraphPacket& p){
     NativePassKey key;
@@ -42,7 +87,7 @@ inline NativePassKey graph_replay_key(const NativeGraphPacket& p){
     key.append(p.viewport.xs);key.append(p.viewport.xo);key.append(p.viewport.ys);
     key.append(p.viewport.yo);key.append(p.viewport.zs);key.append(p.viewport.zo);
     key.append(p.reads.size());
-    for(const auto& r:p.reads){key.texture(r.texture);key.append(r.filter);key.append(r.u);key.append(r.v);}
+    for(const auto& r:p.reads){key.texture(r.binding());key.append(r.shader_swizzle);key.append(r.filter);key.append(r.u);key.append(r.v);}
     return key;
 }
 // Fixed material pass may depend on a known uniform seed, but never on an

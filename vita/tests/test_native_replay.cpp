@@ -47,6 +47,65 @@ void replay(const char* path){
     changed([](auto& q){q.reads[0].filter=Filter::point;});changed([](auto& q){q.reads[0].v=Address::repeat;});
     changed([](auto& q){q.reads[0].texture=std::make_shared<const Texture>(*q.reads[0].texture);});
     changed([](auto& q){q.width++;});changed([](auto& q){q.perspective=true;});
+    // Identity is based on immutable source and exact transform rather
+    // than the transient wrapper address. Never observe deferred pixels.
+    {
+        auto a=channel_texture_view(t,0x60a),b=channel_texture_view(t,0x60a);
+        auto q=p,r=p;q.reads[0].texture=a;r.reads[0].texture=b;
+        check(a!=b&&graph_replay_key(q)==graph_replay_key(r)&&!a->cpu_resident()&&!b->cpu_resident(),"canonical channel view");
+        r.reads[0].texture=channel_texture_view(t,0xa88);
+        check(!(graph_replay_key(q)==graph_replay_key(r)),"channel mapping changes key");
+        q.reads[0].source=t;r=q;r.reads[0].texture=b;
+        q.reads[0].shader_swizzle=r.reads[0].shader_swizzle=0x60a;
+        check(graph_replay_key(q)==graph_replay_key(r),"actual native binding and shader swizzle");
+        r.reads[0].shader_swizzle=0xa88;
+        check(!(graph_replay_key(q)==graph_replay_key(r)),"actual native swizzle changes key");
+        auto grid=[&](PhysicalColorView map){
+            auto image=std::make_shared<Texture>();image->width=image->height=1;
+            image->deferred=std::make_shared<DeferredTexturePixels>(1,[t]{return RenderPixels{t->pixels()[0]};},t,0x688,map);
+            return std::shared_ptr<const Texture>(image);
+        };
+        q.reads[0].source.reset();r.reads[0].source.reset();
+        q.reads[0].shader_swizzle=r.reads[0].shader_swizzle=0x688;
+        q.reads[0].texture=grid({0,0,1,1,false});r.reads[0].texture=grid({0,0,1,1,false});
+        check(graph_replay_key(q)==graph_replay_key(r)&&!q.reads[0].texture->cpu_resident(),"canonical grid view");
+        r.reads[0].texture=grid({0,0,0,1,false});
+        check(!(graph_replay_key(q)==graph_replay_key(r)),"grid mapping changes key");
+        NativePassHistory history;
+        check(!history.observe(graph_replay_key(q)),"first encounter not pinned");
+        check(!history.observe(graph_replay_key(r)),"distinct encounter not pinned");
+        check(history.observe(graph_replay_key(q))&&history.observe(graph_replay_key(r)),"alternating exact pass admission");
+        for(unsigned i=0;i<5;++i){auto changed=q;changed.width+=i+1;check(!history.observe(graph_replay_key(changed)),"bounded candidate history");}
+        check(!history.observe(graph_replay_key(q)),"old candidate evicted");
+        history.clear();check(!history.observe(graph_replay_key(r)),"pressure clears admission history");
+    }
+    // Recreate the problematic trace's 480-frame phase at the cache
+    // boundary. Distinct wrappers over the same generation must settle
+    // after two real submissions; distinct generations must never hit.
+    {
+        NativePassHistory history;std::optional<NativePassKey> resident;
+        unsigned static_submits=0,static_hits=0,dynamic_submits=0,dynamic_admits=0;
+        auto q=p;
+        for(unsigned i=0;i<480;++i){
+            q.reads[0].texture=channel_texture_view(t,0x60a);
+            auto k=graph_replay_key(q);
+            if(resident&&*resident==k)++static_hits;
+            else{++static_submits;if(history.observe(k))resident=std::move(k);}
+            check(!q.reads[0].texture->cpu_resident(),"no readback in static admission");
+        }
+        check(static_submits==2&&static_hits==478,"steady title-like exact replay");
+        history.clear();resident.reset();
+        for(unsigned i=0;i<480;++i){
+            auto generation=std::make_shared<const Texture>(2,2,RenderPixels{0xff000000u|i,0xff203040,0xff506070,0xff8090a0});
+            q.reads[0].texture=channel_texture_view(generation,0x60a);
+            auto k=graph_replay_key(q);
+            check(!resident||!(*resident==k),"novel generation cannot replay");
+            ++dynamic_submits;
+            if(history.observe(k)){++dynamic_admits;resident=std::move(k);}
+        }
+        check(dynamic_submits==480&&dynamic_admits==0,"dynamic movie no speculative pins");
+        std::cout<<"M69 pass replay model: 480 stable wrappers, "<<static_submits<<" submits, "<<static_hits<<" hits; "<<dynamic_submits<<" changing generations, "<<dynamic_admits<<" admissions\n";
+    }
     auto f=texture_frame(t);f.draws[0].depth_write=false;f.draws[0].depth=Depth::always;
     auto a=fixed_replay_key(f,128,128,{});
     check(bool(a),"opaque full overwrite");

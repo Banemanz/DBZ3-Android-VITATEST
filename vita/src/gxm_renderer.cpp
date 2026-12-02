@@ -199,6 +199,8 @@ class Renderer {
     uint8_t fixed_graph_queue_mask=0;
     size_t fixed_graph_queued=0;
     bool fixed_queue_enabled=false,fixed_queue_preserve_enabled=false,detached_depth_certified=false;
+    bool cross_target_replay_certified=false,graph_detach_certified=false,graph_detach_trial=false;
+    size_t cross_target_replays=0,graph_detached=0,graph_admission_bypass=0,graph_key_hits=0;
     size_t fixed_queued=0,fixed_queue_oversize=0,fixed_queue_alloc_fail=0;
     // Two optional extra streams; slot zero reuses the existing serial
     // stream. Cap each extra slot at 1 MiB (rounded vertex/index storage).
@@ -305,9 +307,13 @@ class Renderer {
         std::shared_ptr<Block> storage;
         std::shared_ptr<const Texture> captured;
         uint64_t last=0;
+        uint32_t width=0,height=0,pitch=0;
+        SceGxmColorSurface color{};SceGxmTexture image{};
+        bool direct=false;
     };
     using PassCache=std::vector<PassReplay>;
     PassCache graph_replay,fixed_replay;
+    NativePassHistory graph_history;
     uint64_t pass_clock=0;
     size_t graph_replays=0,fixed_replays=0,pass_captures=0;
     size_t graph_validation_draws=0,graph_flat_validations=0,graph_challenges=0,graph_challenge_passes=0;
@@ -322,12 +328,22 @@ class Renderer {
         if(i==cache.end())return nullptr;
         i->last=++pass_clock;return &*i;
     }
-    bool replay_color(NativeTarget& t,const PassReplay* pass){
+    bool replay_color(NativeTarget& t,const PassReplay* pass,bool trial=false){
         if(!pass)return false;
         for(unsigned i=0;i<t.storage.size();++i)if(t.storage[i]==pass->storage&&t.gpu_written[i]&&t.readback_primed[i]){
             t.current=i;t.valid=true;return true;
         }
-        return false;
+        // Retired immutable color storage can be adopted by a different
+        // logical render target. Do not transplant native sync ownership
+        // or mutate an active scene; future draws remain copy-on-write.
+        if(!(cross_target_replay_certified||trial)||!pass->direct||
+           pass->width!=t.spec.width||pass->height!=t.spec.height||pass->pitch!=t.pitch||
+           producing(pass->storage->data)||target_in_flight(t.rt))return false;
+        const auto i=target_color_slot(t,false);
+        if(!t.color_sync[i]&&sceGxmSyncObjectCreate(&t.color_sync[i])<0)return false;
+        t.storage[i]=pass->storage;t.color[i]=pass->color;t.image[i]=pass->image;
+        t.gpu_written[i]=t.readback_primed[i]=true;t.readback_transfer[i]=false;
+        t.current=i;t.valid=true;++cross_target_replays;return true;
     }
     void store_pass(PassCache& cache,NativePassKey key,NativeTarget& t){
         auto storage=t.storage[t.current];
@@ -347,10 +363,10 @@ class Renderer {
             if(oldest->empty())break;
             oldest->erase(lru(*oldest));
         }
-        try{cache.push_back({std::move(key),std::move(storage),{},++pass_clock});}
+        try{cache.push_back({std::move(key),std::move(storage),{},++pass_clock,t.spec.width,t.spec.height,t.pitch,t.color[t.current],t.image[t.current],t.readback_primed[t.current]&&!t.readback_transfer[t.current]});}
         catch(const std::bad_alloc&){} // optional
     }
-    void clear_passes()noexcept{graph_replay.clear();fixed_replay.clear();}
+    void clear_passes()noexcept{graph_replay.clear();fixed_replay.clear();graph_history.clear();}
     size_t alias_bytes=0,alias_samples=0;
     size_t exported_generations=0,exported_bytes=0;
     struct GenerationCopyStats {size_t copies=0,bytes=0;};
@@ -948,6 +964,17 @@ public:
         certify_fixed_queue();
         certify_fixed_preserve_queue();
         certify_detached_depth();
+        certify_cross_target_replay();
+        if(detached_depth_certified){
+            graph_detach_trial=true;
+            const bool independent=probe_graph_abi(false,Filter::point,false,32,32,nullptr,false,true);
+            const bool dependent=probe_graph_abi(true,Filter::linear,true,64,64,nullptr,false,true);
+            graph_detach_trial=false;graph_detach_certified=independent&&dependent;
+            if(log)std::fprintf(log,"GPU GRAPH DETACHED PROBE pass=%u independent=%u dependent=%u\n",unsigned(graph_detach_certified),unsigned(independent),unsigned(dependent));
+            finish_pending();clear_passes();
+            for(auto& p:graph_cache)release_graph(*p);
+            graph_cache.clear();
+        }
         if(log){std::fprintf(log,"GPU POOLED TEXTURE PROBE pass=%u\n",unsigned(pool_direct_enabled));std::fflush(log);}
         if(log){std::fprintf(log,"GPU NATIVE PROFILES clip_uv=%u alpha_cut=%u clip_alpha_cut=%u float_color=%u affine=%u clip_affine=%u dual_mask=%u affine_wide=%u clip_affine_wide=%u dual_flat_mask=%u combine_point=%u combine_point_flat=%u\n",
             unsigned(caps.clip_uv),unsigned(caps.alpha_cut),unsigned(caps.clip_alpha_cut),unsigned(caps.float_color),unsigned(caps.affine_texture),unsigned(caps.clip_affine_texture),unsigned(caps.texture_combine_mask),unsigned(caps.affine_wide),unsigned(caps.clip_affine_wide),unsigned(caps.texture_combine_flat_mask),unsigned(caps.texture_combine_point_mask),unsigned(caps.texture_combine_point_flat_mask));std::fflush(log);}
@@ -1578,6 +1605,7 @@ public:
     uint64_t scanout_blit_us=0;unsigned scanout_direct=0,scanout_repeat=0;
     std::array<std::unique_ptr<Block>,2> direct_buffers{};
     std::weak_ptr<const Texture> last_presented;
+    std::optional<NativePassKey> last_scanout_key;
     std::unique_ptr<Block> readback_buffer;
     bool explicit_readback=true,prime_readback=false,readback_certified=false;
     uint64_t readback_us=0;unsigned transfer_reads=0,transfer_recoveries=0,primed_slots=0,slot_failures=0,slot_transfer_fallbacks=0;
@@ -1899,6 +1927,39 @@ public:
         detached_depth_certified=pass&&checked==4&&!mismatch;
         if(probe_log)std::fprintf(probe_log,"GPU DETACHED DEPTH PROBE pass=%u checked=%u mismatch=%u\n",unsigned(detached_depth_certified),checked,mismatch);
     }
+    void certify_cross_target_replay(){
+        if(!readback_certified||explicit_readback)return;
+        unsigned checked=0;bool pass=true;
+        for(auto [w,h]:{std::pair{64u,64u},std::pair{320u,240u}}){
+            TargetSpec a{0,0,w,w,h,0};const auto n=target_tiles(a);a.depth_base=n;
+            TargetSpec b{2*n,3*n,w,w,h,0};
+            try{
+                auto input=std::make_shared<Texture>(w,h,RenderPixels(size_t(w)*h));
+                for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x)
+                    input->rgba[size_t(y)*w+x]=0xff000000u|((x*7+y*3)&255)|(((x*3+y*5)&255)<<8)|(((x+11*y)&255)<<16);
+                auto f=texture_frame(input);f.draws[0].depth_write=false;f.draws[0].depth=Depth::always;
+                submit(a,f,false,{},false);auto baseline=snapshot(a);
+                NativePassKey key;key.append(w);key.append(h);key.texture(input);
+                store_pass(fixed_replay,key,*find(a));
+                auto& target=ensure(b,false);
+                auto* record=find_pass(fixed_replay,key);
+                const bool adopted=record&&replay_color(target,record,true);
+                if(!adopted)pass=false;
+                else{
+                    const auto actual=snapshot(b);
+                    pass&=actual.rgba==baseline.rgba&&baseline.rgba==input->rgba;
+                    auto changed=clear_frame(0xff312879u);changed.draws[0].depth_write=false;
+                    submit(b,changed,false,{},false);
+                    auto second=snapshot(b);
+                    pass&=std::all_of(second.rgba.begin(),second.rgba.end(),[](auto p){return p==0xff312879u;});
+                    pass&=snapshot(a).rgba==baseline.rgba;++checked;
+                }
+            }catch(const std::exception& e){if(in_scene)throw;pass=false;if(probe_log)std::fprintf(probe_log,"GPU PASS ADOPTION REJECT %s\n",e.what());}
+            finish_pending();clear_passes();if(find(a))discard(a);if(find(b))discard(b);
+        }
+        cross_target_replay_certified=pass&&checked==2;
+        if(probe_log)std::fprintf(probe_log,"GPU PASS ADOPTION PROBE pass=%u checked=%u\n",unsigned(cross_target_replay_certified),checked);
+    }
     unsigned direct_front=0;bool direct_active=false;
     void flip(){
         ++scanout_count;
@@ -1930,7 +1991,9 @@ public:
         // drain. Deferred pixel callbacks still enforce their producer
         // fence, and direct native aliases are checked immediately below.
         if(pending_scene)++scanout_scoped;
-        if(direct_active&&last_presented.lock()==image){
+        std::optional<NativePassKey> key;
+        try{key.emplace();key->texture(image);}catch(const std::bad_alloc&){key.reset();}
+        if(direct_active&&(last_presented.lock()==image||(key&&last_scanout_key&&*key==*last_scanout_key))){
             PerfTimer timer{scanout_wait_us};check(sceDisplayWaitVblankStart(),"repeat scanout");
             ++scanout_repeat;++scanout_timed;++scanout_count;
         }else{
@@ -1987,7 +2050,7 @@ public:
                     }
                 }
                 {PerfTimer timer{scanout_wait_us};present_display(direct_buffers[next]->data);}
-                direct_front=next;direct_active=true;last_presented=image;++scanout_direct;++scanout_count;++scanout_timed;
+                direct_front=next;direct_active=true;last_presented=image;last_scanout_key=std::move(key);++scanout_direct;++scanout_count;++scanout_timed;
             }catch(const std::exception& e){
                 if(probe_log){std::fprintf(probe_log,"GPU DIRECT SCANOUT FALLBACK %s\n",e.what());std::fflush(probe_log);}
                 return false;
@@ -2146,6 +2209,9 @@ public:
             catch(const std::bad_alloc&){}
         }
         auto* match=find_pass(graph_replay,key);
+        graph_key_hits+=bool(match);
+        bool retain=false;
+        if(key)try{retain=graph_history.observe(*key);}catch(const std::bad_alloc&){}
         const bool had_target=find(spec)!=nullptr;
         // Existing successful exact-input result is eligible even when
         // the graph oracle was flat. New inputs still need parity; every
@@ -2196,7 +2262,9 @@ public:
         auto*& graph_vertices=graph_streams[flight_count];
         if(!graph_vertices)graph_vertices=&block(sizeof(packet.vertices));
         std::memcpy(graph_vertices->data,packet.vertices.data(),sizeof(packet.vertices));
-        sceGxmDepthStencilSurfaceSetForceLoadMode(&t.depth,depth_valid?SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED:SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
+        const bool detached=graph_detach_certified||graph_detach_trial;
+        if(!detached)sceGxmDepthStencilSurfaceSetForceLoadMode(&t.depth,depth_valid?SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED:SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
+        graph_detached+=detached;
         constexpr uint32_t sentinel=0x7f19e3a5,gpu_sentinel=0xb16a29c4;
         // Never CPU-write into a previously GPU-authored candidate solely
         // for diagnostics: on mapped-memory emulators this sets dirty and
@@ -2205,7 +2273,7 @@ public:
             auto* pixels=static_cast<uint32_t*>(t.storage[next]->data);
             for(const auto& sample:oracle)pixels[size_t(sample.y)*t.pitch+sample.x]=sentinel;
         }
-        check(sceGxmBeginScene(ctx,0,t.rt,nullptr,nullptr,t.color_sync[next],&t.color[next],&t.depth),"graph begin scene");in_scene=true;
+        check(sceGxmBeginScene(ctx,0,t.rt,nullptr,nullptr,t.color_sync[next],&t.color[next],detached?nullptr:&t.depth),"graph begin scene");in_scene=true;
         set_stencil({},{});sceGxmSetCullMode(ctx,SCE_GXM_CULL_NONE);
         sceGxmSetFrontDepthFunc(ctx,SCE_GXM_DEPTH_FUNC_ALWAYS);sceGxmSetBackDepthFunc(ctx,SCE_GXM_DEPTH_FUNC_ALWAYS);
         sceGxmSetFrontDepthWriteEnable(ctx,SCE_GXM_DEPTH_WRITE_DISABLED);sceGxmSetBackDepthWriteEnable(ctx,SCE_GXM_DEPTH_WRITE_DISABLED);
@@ -2280,7 +2348,7 @@ public:
             if(probe_log){std::fprintf(probe_log,"GPU GRAPH PARITY reads=%u uniform=%u samples=%u error=%u diverse=%u gpu_diverse=%u mismatches=%u rgba_error=%u,%u,%u,%u cpu_sentinel=%u gpu_sentinel=%u rgb_tol=%u retry=%u\n",
                 unsigned(packet.reads.size()),packet.uniform_reads,unsigned(oracle.size()),max_error,unsigned(diverse),unsigned(gpu_diverse),mismatches,lane_error[0],lane_error[1],lane_error[2],lane_error[3],sentinels,gpu_sentinels,rgb_tolerance,p.failures);std::fflush(probe_log);}
             if(mismatches||sentinels||gpu_sentinels||(diverse&&!gpu_diverse)){
-                graph_replay.clear();p.verified=false;++p.failures;
+                graph_replay.clear();graph_history.clear();p.verified=false;++p.failures;
                 // Back off but continue testing later immutable resource
                 // generations. Flat output never certifies a pipeline.
                 p.retry_at=p.uses+std::min(30u,1u<<std::min(5u,p.failures-1));
@@ -2315,7 +2383,8 @@ public:
                 if(probe_log)std::fprintf(probe_log,"GPU GRAPH CHALLENGE unavailable: %s\n",e.what());
             }
         }
-        if(key)store_pass(graph_replay,std::move(*key),t);
+        if(key&&retain&&p.verified)store_pass(graph_replay,std::move(*key),t);
+        else if(key)++graph_admission_bypass;
         return true;
     }
     // Actual GXM device/emulator ABI probes, independent of title data.
@@ -2585,7 +2654,7 @@ public:
         }
         if(probe_log)report_texture_cache(probe_log);
     }
-    void probe_graph_abi(bool dependent,Filter filter,bool stress=false,unsigned w=32,unsigned h=32,FILE* bench=nullptr,bool queue_probe=false){
+    bool probe_graph_abi(bool dependent,Filter filter,bool stress=false,unsigned w=32,unsigned h=32,FILE* bench=nullptr,bool queue_probe=false,bool detached_only=false){
         TargetSpec spec{0,0,w,w,h,0};spec.depth_base=target_tiles(spec);bool passed=false;
         std::string why;
         try{
@@ -2664,10 +2733,21 @@ public:
                     auto legacy=compile_native_graph_plan(frame,d,g,w,h,&why,true,false);
                     if(legacy&&submit_graph(spec,*legacy,false,frame,d,&oracle)){packet=std::move(legacy);passed=true;}
                 }
-                if(!passed)why="patch/parity";
-                else{
+                if(passed&&detached_only){
+                    // Full image parity between detached and attached
+                    // shader execution, not just the sampled graph oracle.
+                    auto detached_image=snapshot(spec);
+                    graph_detach_trial=false;
+                    try{
+                        passed=submit_graph(spec,*packet,false,frame,d,&oracle)&&snapshot(spec).rgba==detached_image.rgba;
+                    }catch(...){graph_detach_trial=true;throw;}
+                    graph_detach_trial=true;
+                    if(!passed)why="full detached/attached image parity";
+                }
+                if(!passed&&why.empty())why="patch/parity";
+                if(passed){
                     if(queue_probe||bench)benchmark_graph_packet(spec,*packet,frame,d,bench,queue_probe);
-                    if(!stress&&!bench){
+                    if(!detached_only&&!stress&&!bench){
                         probe_independent_fixed_graph(spec,*packet,frame,d);
                         probe_feedback_queue(spec,*packet,frame,d);
                     }
@@ -2677,6 +2757,7 @@ public:
         finish_pending();if(find(spec))discard(spec);
         if(bench&&!passed)std::fprintf(bench,"graph_%u,%u,%u,0,0,0,0,0,0,0,FAIL\n",stress?9u:dependent?2u:1u,w,h);
         if(probe_log){std::fprintf(probe_log,"GPU GRAPH ABI PROBE tier=%s filter=%u pass=%u reason=%s stress=%u\n",dependent?"dependent":"independent",unsigned(filter),unsigned(passed),passed?"ok":why.c_str(),unsigned(stress));std::fflush(probe_log);}
+        return passed;
     }
     bool try_graph(const TargetSpec& spec,const NativeGraphPacket& packet,bool depth_valid,const Frame& source,const Draw& draw){
         bool had_target=find(spec)!=nullptr;
@@ -2838,6 +2919,7 @@ public:
         std::fprintf(log,"GPU PASS REPLAY graph=%u fixed=%u captures=%u pinned=%u\n",
             unsigned(graph_replays),unsigned(fixed_replays),unsigned(pass_captures),
             unsigned(pass_bytes()));
+        std::fprintf(log,"GPU REPLAY ADMISSION graph_keys=%u transient_bypass=%u adopted=%u graph_detached=%u gates=%u/%u\n",unsigned(graph_key_hits),unsigned(graph_admission_bypass),unsigned(cross_target_replays),unsigned(graph_detached),unsigned(cross_target_replay_certified),unsigned(graph_detach_certified));
         std::fprintf(log,"GPU COMPACT INGEST mask=%05x binds=%u misses=%u bytes=%llu rgba_avoided=%llu\n",compact_bind_mask,unsigned(compact_bindings),unsigned(compact_misses),(unsigned long long)compact_uploaded_bytes,(unsigned long long)compact_rgba_avoided);
         std::fprintf(log,"GPU POOL DIRECT bindings=%u saved_upload_bytes=%llu\n",unsigned(pool_direct_bindings),(unsigned long long)pool_saved_bytes);
         std::fprintf(log,"GPU READBACK transfer_mode=%u transfers=%u recovered=%u time_us=%llu certified=%u primed_slots=%u slot_failures=%u slot_transfer=%u\n",unsigned(explicit_readback),transfer_reads,transfer_recoveries,(unsigned long long)readback_us,unsigned(readback_certified),primed_slots,slot_failures,slot_transfer_fallbacks);

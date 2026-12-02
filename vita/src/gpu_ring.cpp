@@ -20,11 +20,15 @@ bool compare(uint32_t op,uint32_t value,uint32_t ref){
         case 3:return value==ref;case 4:return value!=ref;case 5:return value>=ref;
         case 6:return value>ref;default:return true;}
 }
+// Validate the physical allocation identity separately from the guest span.
+uint32_t physical_alias(const PhysicalArena& physical,uint32_t p,uint32_t bytes,uint32_t alignment){
+    if(!bytes||(p&(alignment-1))||uint64_t(p)+bytes>0x20000000||physical.physical_address(0xa0000000+p)!=p)
+        throw std::invalid_argument("GPU physical range");
+    return 0xa0000000+p;
+}
 }
 uint32_t GpuRing::mapped(uint32_t p,uint32_t bytes,bool writable,uint32_t alignment)const{
-    if(!bytes||(p&(alignment-1))||uint64_t(p)+bytes>0x20000000||physical_.physical_address(0xa0000000+p)!=p)
-        throw std::invalid_argument("GPU physical range");
-    uint32_t address=0xa0000000+p;
+    const auto address=physical_alias(physical_,p,bytes,alignment);
     if(writable)(void)memory_.raw_write(address,bytes,alignment);
     else (void)memory_.raw_read(address,bytes,alignment);
     return address;
@@ -215,12 +219,13 @@ uint32_t GpuRing::word(uint32_t i)const{
     const auto& s=indirect_.back();return memory_.load<uint32_t>(s.address+(s.cursor+i)*4);
 }
 const uint8_t* GpuRing::physical_read(uint32_t p,uint32_t bytes)const{
-    return static_cast<const uint8_t*>(memory_.raw_read(mapped(p,bytes,false),bytes,4));
+    return memory_.raw_read(physical_alias(physical_,p,bytes,4),bytes,4);
 }
 uint8_t* GpuRing::physical_write(uint32_t p,uint32_t bytes)const{
-    auto a=mapped(p,bytes,true);
+    const auto a=physical_alias(physical_,p,bytes,4);
+    auto* raw=memory_.raw_write(a,bytes,4);
     if(!safe_write(a,bytes))throw std::invalid_argument("GPU write overlaps command memory");
-    return memory_.raw_write(a,bytes,4);
+    return raw;
 }
 bool GpuRing::can_defer_physical_write(uint32_t p,uint32_t bytes)const{
     if(!bytes||p>=0x20000000u||uint64_t(p)+bytes>0x20000000u||
@@ -271,7 +276,7 @@ std::vector<uint32_t> GpuRing::indices(const DrawPacket& d)const{
         // Cross-word modes round up even for odd U16 index counts; byte
         // exchange can read the adjacent halfword of the final dword.
         const uint32_t alignment=cross_word?4u:d.index_bytes;
-        p=memory_.raw_read(mapped(d.address,size,false,alignment),size,alignment);
+        p=memory_.raw_read(physical_alias(physical_,d.address,size,alignment),size,alignment);
     }else if(d.source!=2)throw std::invalid_argument("GPU unsupported index source");
     // Xenos index offset wraps at 24 bits, then clamps to hardware bounds.
     uint32_t offset=0,lo=0,hi=0xffffff;
@@ -399,7 +404,15 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
             if(uint64_t(offset)+n>total)throw std::logic_error("GPU packet copy bounds");
             if(!n)return;
             auto copy=[&](uint32_t base,uint32_t index,uint32_t count,uint32_t* out){
-                const auto* raw=memory_.raw_read(base+index*4,count*4,4);
+                const uint32_t at=base+index*4;
+                // A prior callback may have changed the backing layout.
+                // If no longer contiguous, preserve ordered scalar reads.
+                const uint8_t* raw=nullptr;
+                try{raw=memory_.raw_read(at,count*4,4);}
+                catch(const Fault&){
+                    for(uint32_t i=0;i<count;++i)out[i]=memory_.load<uint32_t>(at+i*4);
+                    return;
+                }
                 pm4_ingest::be_words(raw,out,count);
             };
             if(!indirect_.empty()){
@@ -528,8 +541,7 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
                 if((op==0x27&&count!=2)||(op==0x2b&&count!=size+2))return unsupported();
                 auto code=std::make_shared<std::vector<uint32_t>>(size);
                 if(op==0x27){
-                    auto p=mapped(word(1)&~3u,size*4,false);
-                    pm4_ingest::be_words(memory_.raw_read(p,size*4,4),code->data(),size);
+                    pm4_ingest::be_words(physical_read(word(1)&~3u,size*4),code->data(),size);
                 }else copy_words(3,size,code->data());
                 if(!shaders_[type]||*shaders_[type]!=*code){
                     auto& cache=shader_cache_[type];

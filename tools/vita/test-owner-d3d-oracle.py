@@ -9,6 +9,7 @@ point, original shaders, assets, executable or full generated unit is run.
 import argparse
 import pathlib
 import re
+from instrument_d3d import TAILS, instrument_tail
 
 FUNCTION = re.compile(r"(?m)^DEFINE_REX_FUNC\(([^)]+)\) \{")
 CALL = re.compile(r"\b((?:sub_|__savegprlr_|__restgprlr_)\w+)\(ctx, base\)")
@@ -38,7 +39,7 @@ def main():
                 raise ValueError("duplicate function " + name)
             # Remove only the known native entry hook for the original oracle.
             body = text[match.start():matches[i+1].start() if i+1<len(matches) else len(text)]
-            found[name] = re.sub(r"(?m)^\s*if \(vita_d3d_entry\([^\n]+\n", "\n", body)
+            found[name] = re.sub(r"(?m)^\s*if \(vita_d3d_(?:entry|tail)\([^\n]+\n", "\n", body)
     names = set(ROOTS)
     while True:
         missing = names - found.keys()
@@ -57,7 +58,13 @@ def main():
     declarations = "\n".join(f"DECLARE_REX_FUNC({n});" for n in sorted(names | unknown))
     stubs = "\n".join(f'REX_FUNC({n}) {{ (void)ctx; (void)base; throw std::runtime_error("unexpected fallback {n}"); }}'
                        for n in sorted(unknown))
-    args.output.write_text(header + declarations + "\n" + bodies + "\n" + stubs + "\n")
+    tails = []
+    for address in TAILS:
+        name = "sub_" + address
+        body = instrument_tail(found[name], address, "vita_d3d_test_tail")
+        tails.append(body.replace(f"DEFINE_REX_FUNC({name})", f"DEFINE_REX_FUNC({name}_tail)", 1))
+    header += "extern bool vita_d3d_test_tail(unsigned, PPCContext&, uint8_t*);\n"
+    args.output.write_text(header + declarations + "\n" + bodies + "\n" + stubs + "\n" + "\n".join(tails))
     print(f"Owner-local oracle: {len(names)} functions, {len(unknown)} forbidden fallback calls")
 
 if __name__ == "__main__":

@@ -528,6 +528,57 @@ std::shared_ptr<const Texture> native_full_color_copy(const Frame& f,uint32_t w,
        l!=0||r!=float(w)||top!=0||bottom!=float(h)||ul!=0||ur!=1||vt!=0||vb!=1)return {};
     return point_scaled_texture(t,w,h);
 }
+std::optional<Frame> fixed_color_preview(const Frame& source,uint32_t w,uint32_t h,
+        unsigned factor,uint32_t& rw,uint32_t& rh){
+    // A complete small fixed scene (not individual triangles in a mesh).
+    // Keep thin, alpha-cut, stencil, depth and perspective geometry on the
+    // original route. Only full-size video / multisample color blends are
+    // worth reducing; avoid destabilizing normal UI and gameplay geometry.
+    if((factor!=2&&factor!=4)||w<320||h<240||w%factor||h%factor||
+       source.draws.empty()||source.draws.size()>4||!source.texture.rgba.empty())return {};
+    bool video=false;
+    for(const auto& d:source.draws){
+        if(d.programmable||native_needs_depth(d)||d.alpha_test||d.cull!=Cull::none||
+           d.depth_clamp||d.color_mask!=15||d.count!=6||d.material!=Material::texture||
+           uint64_t(d.first)+d.count>source.indices.size()||d.transform!=identity)return {};
+        video|=d.texture_combine==TextureCombine::triple_poly;
+        auto vp=d.viewport.value_or(default_viewport(w,h));
+        if(!(vp.xs>0&&vp.ys<0)||!std::isfinite(vp.xo)||!std::isfinite(vp.yo)||
+           !std::isfinite(vp.xs)||!std::isfinite(vp.ys))return {};
+        float xs[6],ys[6],l=INFINITY,r=-INFINITY,t=INFINITY,b=-INFINITY,common=0;
+        for(unsigned i=0;i<6;++i){
+            auto index=source.indices[d.first+i];if(index>=source.vertices.size())return {};
+            const auto& v=source.vertices[index];const float q=d.clip_position?v.w:1.f;
+            if(!std::isfinite(q)||q<1e-5f||(i&&q!=common)||(!d.clip_position&&v.w!=1.f)||
+               !std::isfinite(v.z)||v.z<0||v.z>q)return {};
+            common=q;xs[i]=v.x/q*vp.xs+vp.xo;ys[i]=v.y/q*vp.ys+vp.yo;
+            if(!std::isfinite(xs[i])||!std::isfinite(ys[i])||std::abs(xs[i])>4096||std::abs(ys[i])>4096)return {};
+            l=std::min(l,xs[i]);r=std::max(r,xs[i]);t=std::min(t,ys[i]);b=std::max(b,ys[i]);
+        }
+        if(r-l<factor*16||b-t<factor*16)return {};
+        unsigned masks[2]{};
+        for(unsigned i=0;i<6;++i){
+            if((xs[i]!=l&&xs[i]!=r)||(ys[i]!=t&&ys[i]!=b))return {};
+            unsigned bit=1u<<((xs[i]==r?1:0)|(ys[i]==b?2:0));
+            if(masks[i/3]&bit)return {};
+            masks[i/3]|=bit;
+        }
+        auto shared=masks[0]&masks[1];
+        if((masks[0]|masks[1])!=15||(shared!=6&&shared!=9))return {};
+        if(d.scissor&&(d.scissor->left%factor||d.scissor->right%factor||
+                      d.scissor->top%factor||d.scissor->bottom%factor||
+                      d.scissor->left>d.scissor->right||d.scissor->top>d.scissor->bottom||
+                      d.scissor->right>w||d.scissor->bottom>h))return {};
+    }
+    if(!video)return {}; // only movie-like three-plane producer, not generic UI
+    Frame out=source;
+    for(auto& d:out.draws){
+        if(d.viewport){auto& vp=*d.viewport;vp.xs/=factor;vp.xo/=factor;vp.ys/=factor;vp.yo/=factor;}
+        if(d.scissor){auto& sc=*d.scissor;sc.left/=factor;sc.right/=factor;sc.top/=factor;sc.bottom/=factor;}
+    }
+    rw=w/factor;rh=h/factor;
+    return out;
+}
 std::optional<Frame> postprocess_preview(const Frame& source,const Draw& d,uint32_t w,uint32_t h,
                                          unsigned factor,uint32_t& rw,uint32_t& rh){
     if((factor!=2&&factor!=4&&factor!=8)||!d.programmable||!d.programmable->pixel||

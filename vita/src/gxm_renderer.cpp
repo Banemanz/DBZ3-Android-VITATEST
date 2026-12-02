@@ -151,19 +151,28 @@ struct NativeTarget {
     void init(){
         validate_target(spec);
         pitch=texture_pitch(spec.width);
-        for(unsigned i=0;i<2;++i)allocate_color(i);
-        uint32_t dw=(spec.width+SCE_GXM_TILE_SIZEX-1)&~(SCE_GXM_TILE_SIZEX-1);
-        uint32_t dh=(spec.height+SCE_GXM_TILE_SIZEY-1)&~(SCE_GXM_TILE_SIZEY-1);
-        d=std::make_unique<Block>(dw*dh*4,SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::data,SCE_GXM_MEMORY_ATTRIB_RW,true);
-        s=std::make_unique<Block>(dw*dh*4,SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::data,SCE_GXM_MEMORY_ATTRIB_RW,true);
-        check(sceGxmDepthStencilSurfaceInit(&depth,SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24,
-            SCE_GXM_DEPTH_STENCIL_SURFACE_TILED,dw,d->data,s->data),"offscreen depth");
-        sceGxmDepthStencilSurfaceSetBackgroundDepth(&depth,1.f);
-        sceGxmDepthStencilSurfaceSetBackgroundStencil(&depth,0);
-        sceGxmDepthStencilSurfaceSetForceStoreMode(&depth,SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
+        allocate_color(0);
         SceGxmRenderTargetParams p{};p.width=spec.width;p.height=spec.height;p.scenesPerFrame=4;
         p.multisampleMode=SCE_GXM_MULTISAMPLE_NONE;p.driverMemBlock=-1;
         check(sceGxmCreateRenderTarget(&p,&rt),"offscreen render target");
+    }
+    // Color-only graphs and video producers never allocate dense depth/
+    // stencil until a true depth observer arrives. Publish the descriptor
+    // only once both memblocks and initialization succeed.
+    size_t ensure_depth(){
+        if(d&&s)return 0;
+        uint32_t dw=(spec.width+SCE_GXM_TILE_SIZEX-1)&~(SCE_GXM_TILE_SIZEX-1);
+        uint32_t dh=(spec.height+SCE_GXM_TILE_SIZEY-1)&~(SCE_GXM_TILE_SIZEY-1);
+        auto next_d=std::make_unique<Block>(dw*dh*4,SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::data,SCE_GXM_MEMORY_ATTRIB_RW,true);
+        auto next_s=std::make_unique<Block>(dw*dh*4,SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::data,SCE_GXM_MEMORY_ATTRIB_RW,true);
+        SceGxmDepthStencilSurface ds{};
+        check(sceGxmDepthStencilSurfaceInit(&ds,SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24,
+            SCE_GXM_DEPTH_STENCIL_SURFACE_TILED,dw,next_d->data,next_s->data),"offscreen depth");
+        sceGxmDepthStencilSurfaceSetBackgroundDepth(&ds,1.f);
+        sceGxmDepthStencilSurfaceSetBackgroundStencil(&ds,0);
+        sceGxmDepthStencilSurfaceSetForceStoreMode(&ds,SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
+        d=std::move(next_d);s=std::move(next_s);depth=ds;
+        return d->bytes+s->bytes;
     }
 };
 class Renderer {
@@ -1536,8 +1545,8 @@ public:
             if(x<3&&y<3&&(physical_grid_mask&(1u<<(x+3*y)))){
                 auto source=restore->deferred->view_source();
                 if(source&&find_alias(source)){
-                    auto u=physical_grid_uv(w,source->width,grid.dest_x,grid.source_x);
-                    auto v=physical_grid_uv(h,source->height,grid.dest_y,grid.source_y);
+                    auto u=physical_grid_uv(restore->width,source->width,grid.dest_x,grid.source_x);
+                    auto v=physical_grid_uv(restore->height,source->height,grid.dest_y,grid.source_y);
                     restore_uv=std::array<float,4>{u[0],v[0],u[1],v[1]};
                     restore_binding=std::move(source);++grid_restore_bindings;grid_restore_bytes+=restore->pixel_count()*4;
                 }
@@ -2346,7 +2355,7 @@ public:
         return next;
     }
     void submit(const TargetSpec& spec,const Frame& f,bool preserve,
-                std::optional<std::pair<float,uint8_t>> reset_depth={},bool defer=false,std::optional<uint32_t> uniform_seed={},std::shared_ptr<const Texture> cpu_seed={},const NativeDepthSeed* depth_seed=nullptr,bool color_only=false,bool repeated_only=false){
+                std::optional<std::pair<float,uint8_t>> reset_depth={},bool defer=false,std::optional<uint32_t> uniform_seed={},std::shared_ptr<const Texture> cpu_seed={},const NativeDepthSeed* depth_seed=nullptr,bool color_only=false,bool repeated_only=false,bool compact_seed=false){
         if(color_only&&(!detach_unconditional_depth(f)||depth_seed||reset_depth||
                          std::any_of(f.draws.begin(),f.draws.end(),native_writes_depth)))
             throw std::invalid_argument("detached depth contract");
@@ -2355,7 +2364,7 @@ public:
         // Reset of a real, valid depth plane is never elided. Cold
         // depth-free draws leave depth logically invalid as before.
         std::optional<NativePassKey> key;
-        if(defer&&!depth_seed&&(!reset_depth||!preserve)&&spec.width>=64&&spec.height>=64){
+        if(defer&&!compact_seed&&!depth_seed&&(!reset_depth||!preserve)&&spec.width>=64&&spec.height>=64){
             try{key=fixed_replay_key(f,spec.width,spec.height,uniform_seed?uniform_seed:
                 (!preserve&&!cpu_seed?std::optional<uint32_t>(0xff000000u):std::nullopt),cpu_seed,&cpu_pass_inputs);
                 seeded_keys+=bool(cpu_seed&&key);}
@@ -2379,15 +2388,16 @@ public:
         // reload or ping-pong is necessary. Depth preservation is independent.
         bool seed=!native_color_independent(f,spec.width,spec.height);
         const bool restore=seed&&(preserve||cpu_seed)&&!uniform_seed;
-        if(cpu_seed&&(cpu_seed->width!=spec.width||cpu_seed->height!=spec.height||cpu_seed->depth24))
+        if(cpu_seed&&((!compact_seed&&(cpu_seed->width!=spec.width||cpu_seed->height!=spec.height))||cpu_seed->depth24))
             throw std::invalid_argument("native restore dimensions");
         unsigned next=target_color_slot(t,restore&&!cpu_seed);
         if(!t.storage[next]||t.storage[next].use_count()!=1)t.allocate_color(next);
         prime_color_slot(t,next);
-        if(!color_only&&(reset_depth||!preserve)){const auto seed=reset_depth.value_or(std::make_pair(1.f,uint8_t(0)));
+        const bool fresh_depth=!color_only&&t.ensure_depth()!=0;
+        if(!color_only&&(reset_depth||!preserve||fresh_depth)){const auto seed=reset_depth.value_or(std::make_pair(1.f,uint8_t(0)));
             sceGxmDepthStencilSurfaceSetBackgroundDepth(&t.depth,seed.first);
             sceGxmDepthStencilSurfaceSetBackgroundStencil(&t.depth,seed.second);}
-        if(!color_only)sceGxmDepthStencilSurfaceSetForceLoadMode(&t.depth,preserve&&!reset_depth?SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED:SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
+        if(!color_only)sceGxmDepthStencilSurfaceSetForceLoadMode(&t.depth,preserve&&!reset_depth&&!fresh_depth?SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED:SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
         std::optional<Frame> combined;
         if(depth_seed){
             combined=f;
@@ -2471,7 +2481,8 @@ public:
         if(!graph_vertices)graph_vertices=&block(sizeof(packet.vertices));
         std::memcpy(graph_vertices->data,packet.vertices.data(),sizeof(packet.vertices));
         const bool detached=graph_detach_certified||graph_detach_trial;
-        if(!detached)sceGxmDepthStencilSurfaceSetForceLoadMode(&t.depth,depth_valid?SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED:SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
+        const bool fresh_depth=!detached&&t.ensure_depth()!=0;
+        if(!detached)sceGxmDepthStencilSurfaceSetForceLoadMode(&t.depth,depth_valid&&!fresh_depth?SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED:SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
         graph_detached+=detached;
         constexpr uint32_t sentinel=0x7f19e3a5,gpu_sentinel=0xb16a29c4;
         // Never CPU-write into a previously GPU-authored candidate solely
@@ -3085,27 +3096,64 @@ public:
     // A reduced pipeline has a distinct width/height certification key.
     // Scratch is a private, nonoverlapping native target, never a guest
     // EDRAM owner. Return its immutable sampled lease, not a CPU copy.
-    std::shared_ptr<const Texture> try_preview_graph(const TargetSpec& output,
-            const NativeGraphPacket& packet,const Frame& reduced){
+    std::optional<TargetSpec> preview_scratch(const TargetSpec& output,uint32_t w,uint32_t h){
         if(targets.size()>=max_targets)return {};
-        TargetSpec scratch{0,0,packet.width,packet.width,packet.height,0};
+        TargetSpec scratch{0,0,w,w,h,0};
         const auto tiles=target_tiles(scratch);
         if(!tiles||tiles>1024)return {};
-        bool free=false;
         for(int base=int(2048-2*tiles);base>=0;--base){
             scratch.color_base=uint32_t(base);scratch.depth_base=uint32_t(base)+tiles;
             if(targets_overlap(scratch,output))continue;
-            if(std::none_of(targets.begin(),targets.end(),[&](const auto& t){return targets_overlap(scratch,t->spec);})){
-                free=true;break;
-            }
+            if(std::none_of(targets.begin(),targets.end(),[&](const auto& t){return targets_overlap(scratch,t->spec);}))
+                return scratch;
         }
-        if(!free)return {};
-        if(!try_graph(scratch,packet,false,reduced,reduced.draws.front()))return {};
+        return {};
+    }
+    bool direct_preview_seed(const std::shared_ptr<const Texture>& image){
+        if(!image)return false;
+        if(find_alias(image))return true;
+        auto scale=point_scale_binding(image,Filter::point,Address::clamp,Address::clamp);
+        if(scale.root&&scale.swizzle==0x688&&(preview_virtual_mask&scale.factor)&&find_alias(scale.root))return true;
+        if(image->deferred&&image->deferred->physical_view()){
+            const auto grid=*image->deferred->physical_view();
+            const unsigned x=unsigned(int(grid.dest_x)-int(grid.source_x)+1);
+            const unsigned y=unsigned(int(grid.dest_y)-int(grid.source_y)+1);
+            auto root=image->deferred->view_source();
+            return root&&x<3&&y<3&&(physical_grid_mask&(1u<<(x+3*y)))&&find_alias(root);
+        }
+        return false;
+    }
+    std::shared_ptr<const Texture> try_preview_fixed(const TargetSpec& output,const Frame& reduced,
+            unsigned factor,std::optional<uint32_t> uniform,const std::shared_ptr<const Texture>& seed){
+        if(!detached_depth_certified||!readback_certified||explicit_readback||
+           !(preview_virtual_mask&factor)||output.width%factor||output.height%factor||
+           (seed&&!direct_preview_seed(seed))||
+           (virtual_leases>=12&&virtual_misses*2>=virtual_leases))return {};
+        auto scratch=preview_scratch(output,output.width/factor,output.height/factor);
+        if(!scratch)return {};
         try{
-            auto image=capture(scratch,true);
-            discard(scratch);
+            // Restore the old logical color directly from its certified
+            // GPU view onto the small surface. No full-plane expansion.
+            submit(*scratch,reduced,false,{},true,uniform,seed,nullptr,true,false,true);
+            auto image=capture(*scratch,true);
+            discard(*scratch);
+            if(can_virtual_preview(output,image))return image;
+        }catch(const std::exception& e){
+            if(in_scene)throw;
+            if(find(*scratch))discard(*scratch);
+            if(probe_log)std::fprintf(probe_log,"GPU COMPACT FIXED REJECT %s\n",e.what());
+        }
+        return {};
+    }
+    std::shared_ptr<const Texture> try_preview_graph(const TargetSpec& output,
+            const NativeGraphPacket& packet,const Frame& reduced){
+        auto scratch=preview_scratch(output,packet.width,packet.height);
+        if(!scratch||!try_graph(*scratch,packet,false,reduced,reduced.draws.front()))return {};
+        try{
+            auto image=capture(*scratch,true);
+            discard(*scratch);
             return image;
-        }catch(...){if(find(scratch)&&!in_scene)discard(scratch);throw;}
+        }catch(...){if(find(*scratch)&&!in_scene)discard(*scratch);throw;}
     }
     void clear_depth(const TargetSpec& spec,float depth_value,uint8_t stencil){
         finish_pending();prune_aliases();
@@ -3114,6 +3162,7 @@ public:
         auto next=target_color_slot(t,true);
         if(!t.storage[next]||t.storage[next].use_count()!=1)t.allocate_color(next);
         prime_color_slot(t,next);
+        t.ensure_depth();
         sceGxmDepthStencilSurfaceSetBackgroundDepth(&t.depth,depth_value);
         sceGxmDepthStencilSurfaceSetBackgroundStencil(&t.depth,stencil);
         sceGxmDepthStencilSurfaceSetForceLoadMode(&t.depth,SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
@@ -3242,6 +3291,16 @@ public:
         std::fprintf(log,"GPU POOL DIRECT bindings=%u saved_upload_bytes=%llu\n",unsigned(pool_direct_bindings),(unsigned long long)pool_saved_bytes);
         std::fprintf(log,"GPU READBACK transfer_mode=%u transfers=%u recovered=%u time_us=%llu certified=%u primed_slots=%u slot_failures=%u slot_transfer=%u\n",unsigned(explicit_readback),transfer_reads,transfer_recoveries,(unsigned long long)readback_us,unsigned(readback_certified),primed_slots,slot_failures,slot_transfer_fallbacks);
         std::fprintf(log,"GPU TARGET RESIDENCY alloc=%u reuse=%u idle=%u bytes=%u\n",unsigned(target_allocations),unsigned(target_reuses),unsigned(idle_targets.size()),unsigned(idle_bytes()));
+        size_t live_depth=0,live_color=0,depthless=0;
+        auto account=[&](const NativeTarget& t){
+            const auto z=(t.d?t.d->bytes:0)+(t.s?t.s->bytes:0);
+            live_depth+=z;live_color+=t.bytes()-z;depthless+=!z;
+        };
+        for(const auto& t:targets)account(*t);
+        for(const auto& t:idle_targets)account(*t);
+        for(const auto& t:pending_discards)if(t)account(*t);
+        std::fprintf(log,"GPU TARGET PLANES color_bytes=%u depth_bytes=%u depthless=%u\n",
+            unsigned(live_color),unsigned(live_depth),unsigned(depthless));
         std::fprintf(log,"GPU NATIVE CACHE user=%u cdram=%u expired=%u logical=%u uploads=%u reused=%u\n",
             unsigned(user),unsigned(cdram),unsigned(expired),unsigned(cache_charge),unsigned(cache_uploads),unsigned(cache_reuses));
     }
@@ -3270,6 +3329,8 @@ struct GxmBackend::Impl {
     size_t forwarded_copies=0,forwarded_bytes=0;
     size_t preview_draws=0,preview_gpu_attempts=0,preview_gpu_draws=0,preview_expands=0,preview_early=0,preview_native_scales=0;
     size_t detached_batches=0,detached_draws=0,restore_elisions=0;
+    size_t compact_fixed_attempts=0,compact_fixed_draws=0,compact_fixed_seeds=0;
+    uint64_t compact_fixed_pixels=0;
     size_t depth_seed_passes=0,depth_seed_rectangles=0,depth_seed_rejects=0;
     size_t native_draws=0,cpu_draws=0,transfers=0,uniform_seeds=0,frames=0,dual_draws=0,triple_draws=0,cpu_lowered=0,fast_clears=0,clip_draws=0,alpha_draws=0,msaa_draws=0;
     NativeGraphCache material_cache;
@@ -3373,6 +3434,9 @@ struct GxmBackend::Impl {
                 unsigned(shadow.backing_color_restores()),unsigned(shadow.backing_depth_restores()));
             std::fprintf(log,"GPU DEPTH JOURNAL elided=%u\n",unsigned(depth_only_journaled));
             std::fprintf(log,"GPU DETACHED DEPTH batches=%u draws=%u prefix_restore_elisions=%u\n",unsigned(detached_batches),unsigned(detached_draws),unsigned(restore_elisions));
+            std::fprintf(log,"GPU COMPACT FIXED attempts=%u draws=%u seeds=%u pixels_avoided=%llu\n",
+                unsigned(compact_fixed_attempts),unsigned(compact_fixed_draws),unsigned(compact_fixed_seeds),
+                (unsigned long long)compact_fixed_pixels);
             renderer.report_texture_cache(log);std::fflush(log);
         }
     }
@@ -3385,7 +3449,7 @@ struct GxmBackend::Impl {
             unsigned v=0;if(std::fscanf(file,"%u",&v)==1&&(v==0||v==2||v==4||v==8))preview_factor=v;
             std::fclose(file);
         }
-        if(log&&preview_factor){std::fprintf(log,"GPU APPROXIMATE POSTFX PREVIEW factor=%u (testing only)\n",preview_factor);std::fflush(log);}
+        if(log&&preview_factor){std::fprintf(log,"GPU APPROXIMATE POSTFX PREVIEW factor=%u (testing only; compact cinematic producer at factor>=4)\n",preview_factor);std::fflush(log);}
         renderer.init(log,movie_only);
     }
     ~Impl(){if(restore){try{renderer.finish_display();present_display(restore);}catch(...){}}}
@@ -3751,6 +3815,39 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
             std::shared_ptr<const Texture> cpu_seed;
             if(needs_seed&&!clear){cpu_seed=b.shadow.capture(spec);++b.transfers;}
             if(clear)++b.uniform_seeds;
+            // Preview4 only: native cinematic/three-plane color producer
+            // at half width/height, with an immutable logical point lease.
+            // Never reduce multisample or depth-dependent mesh geometry.
+            if(b.preview_factor>=4&&detached&&!spec.samples_log2){
+                uint32_t rw=0,rh=0;
+                if(auto compact=fixed_color_preview(batch,spec.width,spec.height,2,rw,rh)){
+                    ++b.compact_fixed_attempts;
+                    auto restore=cpu_seed;
+                    if(!overwrite&&!needs_seed)restore=b.renderer.capture(spec,true);
+                    // A compact viewport may no longer satisfy the exact
+                    // full-cover proof. Keep the original initial color or
+                    // a real seed available before publishing the result.
+                    if(overwrite&&!native_color_independent(*compact,rw,rh))compact.reset();
+                    if(compact&&(overwrite||clear||restore)){
+                        auto image=b.renderer.try_preview_fixed(spec,*compact,2,clear,restore);
+                        if(image){
+                            b.shadow.adopt_full_color_lease(spec,point_scaled_texture(image,spec.width,spec.height));
+                            // Original full-resolution depth/stencil
+                            // operations remain authoritative, as in the
+                            // existing detached exact-color path.
+                            if(std::any_of(native.draws.begin(),native.draws.end(),native_writes_depth))
+                                b.shadow.defer_metadata(spec,native);
+                            b.cpu_written(spec,true,true);
+                            b.renderer.note_virtual_lease();
+                            ++b.compact_fixed_draws;b.compact_fixed_seeds+=bool(restore);
+                            b.compact_fixed_pixels+=uint64_t(spec.width)*spec.height-uint64_t(rw)*rh;
+                            b.native_draws+=batch.draws.size();b.detached_draws+=native.draws.size();++b.detached_batches;
+                            for(const auto& draw:batch.draws){b.clip_draws+=draw.clip_position;b.triple_draws+=draw.texture_combine==TextureCombine::triple_poly;}
+                            first=end;continue;
+                        }
+                    }
+                }
+            }
             // Restore CPU color through an ordinary immutable sampled
             // texture, never CPU-write a GXM color-surface allocation.
             // Native depth validity is independent of color ownership.

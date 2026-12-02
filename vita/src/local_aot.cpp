@@ -35,6 +35,7 @@ std::atomic<HookExec*> hook_owner{nullptr};
 std::array<std::atomic<uint32_t>,16> d3d_calls{};
 std::array<std::atomic<uint32_t>,16> d3d_fast{};
 std::atomic<uint32_t> d3d_native_words{0};
+std::array<std::atomic<uint32_t>,2> d3d_tail_calls{},d3d_tail_fast{};
 std::atomic<uint32_t> blocker_fast{0},blocker_waits{0},blocker_wakes{0},blocker_fallback{0};
 std::array<std::atomic<uint32_t>,7> blocker_sites{};
 constexpr std::array<uint32_t,6> blocker_lrs{0x82230B60,0x82230C04,0x822311A8,0x82239A8C,0x82243774,0x822430B8};
@@ -84,6 +85,8 @@ struct HookScope {
         for(auto& v:d3d_calls)v.store(0);
         for(auto& v:d3d_fast)v.store(0);
         blocker_fast=blocker_waits=blocker_wakes=blocker_fallback=0;d3d_native_words=0;
+        for(auto& v:d3d_tail_calls)v=0;
+        for(auto& v:d3d_tail_fast)v=0;
         for(auto& v:blocker_sites)v.store(0);
         hook_owner.store(&e,std::memory_order_release);
     }
@@ -134,6 +137,7 @@ public:
                     d3d_fast[7].load(),d3d_calls[7].load(),d3d_fast[2].load(),d3d_calls[2].load(),
                     d3d_fast[12].load(),d3d_calls[12].load(),d3d_fast[13].load(),d3d_calls[13].load(),
                     d3d_fast[14].load(),d3d_calls[14].load(),d3d_fast[15].load(),d3d_calls[15].load(),d3d_native_words.load());
+                std::fprintf(log_,"D3D NATIVE TAIL begin=%u/%u indexed=%u/%u\n",d3d_tail_fast[0].load(),d3d_tail_calls[0].load(),d3d_tail_fast[1].load(),d3d_tail_calls[1].load());
                 std::fprintf(log_,"D3D BLOCKER native=%u waits=%u wakes=%u fallback=%u sites=%u,%u,%u,%u,%u,%u,other:%u\n",
                     blocker_fast.load(),blocker_waits.load(),blocker_wakes.load(),blocker_fallback.load(),
                     blocker_sites[0].load(),blocker_sites[1].load(),blocker_sites[2].load(),blocker_sites[3].load(),
@@ -312,5 +316,29 @@ bool vita_d3d_entry(unsigned role,PPCContext& ctx,uint8_t* base){
             }else ctx.r3.u64=0;
         }
         d3d_fast[role].fetch_add(1,std::memory_order_relaxed);return true;
+    }catch(const Fault&){return false;}
+}
+
+// Enter only from verified continuation labels. The translated prologue,
+// linkage/allocator calls and SDK epilogue still own their original ABI.
+bool vita_d3d_tail(unsigned role,PPCContext& ctx,uint8_t* base){
+    using namespace vita_recomp;
+    auto& exec=HookExec::from(base);
+    if((role!=7&&role!=2)||hook_owner.load(std::memory_order_acquire)!=&exec)return false;
+    const unsigned i=role==7?0:1;
+    d3d_tail_calls[i].fetch_add(1,std::memory_order_relaxed);
+    try{
+        std::optional<D3dNativeSubmission> r;
+        if(role==7){
+            if(ctx.r26.u32)return false;
+            r=native_d3d_begin_tail(exec.memory,ctx.r31.u32,ctx.r30.u32,ctx.r28.u32,
+                ctx.r22.u32,ctx.r23.u32,ctx.r24.u32);
+            if(r)ctx.r3.u64=r->result;
+        }else r=native_d3d_indexed_tail(exec.memory,ctx.r31.u32,ctx.r3.u32,ctx.r24.u32,
+                ctx.r22.u32,ctx.r17.u32,ctx.r21.u32,ctx.r19.u32);
+        if(!r)return false;
+        d3d_native_words.fetch_add(r->words,std::memory_order_relaxed);
+        d3d_tail_fast[i].fetch_add(1,std::memory_order_relaxed);
+        return true;
     }catch(const Fault&){return false;}
 }

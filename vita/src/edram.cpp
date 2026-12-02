@@ -418,6 +418,24 @@ std::shared_ptr<const Texture> EdramBacking::prepare_color(const TargetSpec& t,b
         if(!all&&!all_samples)continue;
         auto source=p.image;
         PhysicalColorView grid{uint8_t(src.x_log),uint8_t(src.y_log),uint8_t(dest.x_log),uint8_t(dest.y_log),all};
+        // Compose an integer point expansion with an equal-pitch physical
+        // grid change BEFORE constructing a second lazy pixel program.
+        // floor(floor(x*2^dest/2^source)/k) is floor(x/(k*2^source/2^dest))
+        // when the final scale is integral. Only full uncropped extents
+        // can become a normalized root binding; channel/partial views
+        // retain their ordinary address-exact materializer.
+        if(source->deferred&&source->deferred->point_scale()&&!source->cpu_resident()){
+            auto root=source->deferred->view_source();
+            if(root&&integer_point_scale(*source,*root)&&
+               (uint64_t(t.width)<<dest.x_log)==(uint64_t(source->width)<<src.x_log)&&
+               (uint64_t(t.height)<<dest.y_log)==(uint64_t(source->height)<<src.y_log)&&
+               t.width>=root->width&&t.height>=root->height&&
+               t.width%root->width==0&&t.height%root->height==0){
+                auto view=point_scaled_texture(std::move(root),t.width,t.height);
+                if(all_samples)*all_samples=all;
+                ++projection_hits_;++projection_grid_hits_;return view;
+            }
+        }
         auto image=std::make_shared<Texture>();image->width=t.width;image->height=t.height;
         auto w=t.width,h=t.height;
         image->deferred=std::make_shared<DeferredTexturePixels>(size_t(w)*h,[source,w,h,grid]{
@@ -570,7 +588,11 @@ ReferenceTargetRenderer::Entry& ReferenceTargetRenderer::open_target(const Targe
     Entry e{t,{},{},0,false,initial_color,{}};
     auto& s=e.surface;const size_t n=size_t(t.width)*t.height;
     if(backing_)e.color_seed=backing_->prepare_color(t,&e.color_seed_all_samples);
-    if(spare_surface_&&spare_surface_->color.rgba.size()==n)s=std::move(*spare_surface_);
+    // Keep allocation capacity across the title's alternating 320x240
+    // MSAA / 640x480 single-sample bindings. The vectors are resized and
+    // their authoritative lanes initialized below; stale bytes are never
+    // promoted merely because an old allocation had a different shape.
+    if(spare_surface_)s=std::move(*spare_surface_);
     spare_surface_.reset();
     s.color.width=t.width;s.color.height=t.height;s.color.depth24=false;s.color.depth_swizzle=0x688;
     s.color.rgba.resize(n);s.depth.resize(n);s.stencil.resize(n);

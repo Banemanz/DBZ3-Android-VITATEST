@@ -1216,6 +1216,30 @@ int main(int argc,char** argv){
               "M37 deferred depth still exact after CPU color-only overlay");
 
         {
+            // Cross-check exact composed point/grid views for every
+            // source/destination sample profile, independent of GXM.
+            unsigned compared=0;bool ok=true;
+            for(unsigned src=0;src<3;++src)for(unsigned dst=0;dst<3;++dst)for(unsigned k:{2u,4u,8u}){
+                auto make=[](unsigned log){return TargetSpec{0,1024,320u>>(log==2),320u>>(log==2),256u>>(log!=0),uint8_t(log)};};
+                auto a=make(src),b=make(dst);
+                auto root=std::make_shared<Texture>(a.width/k,a.height/k,RenderPixels(size_t(a.width/k)*(a.height/k)));
+                for(unsigned y=0;y<root->height;++y)for(unsigned x=0;x<root->width;++x)
+                    root->rgba[size_t(y)*root->width+x]=0xff000000u|((x*13+y*29)&255u)|(((x*35+y*17)&255u)<<8)|(((x*3+y*11)&255u)<<16);
+                auto logical=point_scaled_texture(root,a.width,a.height);
+                EdramBacking backing;bool all=false;
+                if(!backing.publish_color(a,logical)){ok=false;continue;}
+                auto view=backing.prepare_color(b,&all);
+                if(!view){ok=false;continue;}
+                ok&=!logical->cpu_resident()&&all==(dst<=src);
+                const auto& got=view->pixels();
+                for(unsigned y=0;y<b.height;y+=3)for(unsigned x=0;x<b.width;x+=3){
+                    const unsigned sx=(x<<(dst==2))>>(src==2),sy=(y<<(dst!=0))>>(src!=0);
+                    ok&=got[size_t(y)*b.width+x]==root->rgba[size_t(sy/k)*root->width+sx/k];++compared;
+                }
+            }
+            check(ok&&compared>100000,"M79 27 composed sample-grid/point-scale cases agree with independent physical indexing");
+        }
+        {
             EdramBacking backing;
             const auto tile=EdramBacking::tile_words;
             backing.fill_run(0,tile,0x11223344);
@@ -2871,6 +2895,55 @@ int main(int argc,char** argv){
                 auto quick=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
                 check(matches(oracle,fast),"M39 triple composite matches interpreter color/depth/stencil/writes");
                 std::printf("BENCH M39 three-texture oracle=%lld us lowered=%lld us\n",(long long)slow,(long long)quick);
+                // M79 compact movie producer: a flat fully covered native
+                // triple-plane scene, real color polynomial and all three
+                // independent samplers. Use the exact same fixture at both
+                // extents and preserve the independent logical depth.
+                Frame cinema=triple;cinema.draws={triple_draw};cinema.texture={};
+                auto& cd=cinema.draws.front();cd.depth=Depth::always;cd.depth_write=false;
+                cd.stencil_front={};cd.stencil_back={};cd.alpha_test.reset();cd.cull=Cull::none;
+                cd.transform=identity;cd.viewport=default_viewport(640,480);cd.scissor=Scissor{0,0,640,480};
+                cd.clip_position=true;
+                // Geometry is independently authored in NDC, not derived
+                // from the oracle's potentially perspective test vertices.
+                cinema.vertices={
+                    Vertex{-1,1,.5f,0xffffffff,0,0,1},Vertex{1,1,.5f,0xffffffff,1,0,1},
+                    Vertex{1,-1,.5f,0xffffffff,1,1,1},Vertex{-1,-1,.5f,0xffffffff,0,1,1}};
+                for(auto& v:cinema.vertices){v.float_rgba={v.u,v.v,v.u,v.v};v.aux_uv={v.u,v.v,0,0};}
+                cinema.indices={0,1,2,0,2,3};cd.first=0;cd.count=6;
+                uint32_t cw=0,ch=0;
+                auto compact=fixed_color_preview(cinema,640,480,2,cw,ch);
+                check(compact&&cw==320&&ch==240&&compact->draws.front().viewport==default_viewport(320,240),
+                      "M79 compact cinematic producer scales viewport without changing geometry/texture coordinates");
+                if(compact){
+                    auto full=reference_draw(cinema,640,480);
+                    auto half=reference_draw(*compact,cw,ch);
+                    auto small=std::make_shared<const Texture>(cw,ch,std::move(half));
+                    auto logical=point_scaled_texture(small,640,480);
+                    const TargetSpec large{0,1808,640,640,480,0},ms{0,1808,320,320,240,2};
+                    EdramBacking projection;bool all=false;
+                    check(projection.publish_color(large,logical)&&projection.prepare_color(ms,&all)==small&&
+                        !logical->cpu_resident()&&!all,"M79 compact 640x480 lease collapses exactly to native 320x240 sample-zero root");
+                    auto expanded=logical->pixels();size_t errors=0;
+                    for(unsigned y=0;y<480;++y)for(unsigned x=0;x<640;++x)
+                        errors+=expanded[y*640+x]!=small->pixels()[(y/2)*cw+x/2];
+                    check(!errors,"M79 compact publication exact nearest expansion of the approximate producer");
+                    // The genuine full-size path remains independently
+                    // rendered; visual comparisons quantify the tradeoff.
+                    if(argc>1){
+                        auto save=[&](const std::string& name,const RenderPixels& pixels){
+                            std::ofstream ppm(std::string(argv[1])+name,std::ios::binary);
+                            ppm<<"P6\n640 480\n255\n";for(auto c:pixels){char pix[]={char(c),char(c>>8),char(c>>16)};ppm.write(pix,3);}
+                        };
+                        save(".m79-cinema-exact.ppm",full);save(".m79-cinema-compact.ppm",expanded);
+                    }
+                }
+                cd.depth_write=true;check(!fixed_color_preview(cinema,640,480,2,cw,ch),"M79 never reduces depth-writing character/geometry draws");
+                cd.depth_write=false;cd.scissor=Scissor{1,0,640,480};
+                check(!fixed_color_preview(cinema,640,480,2,cw,ch),"M79 misaligned scissor stays full resolution");
+                cd.scissor.reset();cinema.vertices[1].w=2.f;
+                check(!fixed_color_preview(cinema,640,480,2,cw,ch),"M79 perspective mesh stays full resolution");
+
                 if(argc>1){
                     std::ofstream ppm(std::string(argv[1])+".m39-triple.ppm",std::ios::binary);
                     ppm<<"P6\n640 480\n255\n";for(auto c:fast.color.rgba){char rgb[]={char(c),char(c>>8),char(c>>16)};ppm.write(rgb,3);}

@@ -230,4 +230,53 @@ inline std::optional<D3dNativeSubmission> native_d3d_indexed(GuestMemory& m,uint
     std::memcpy(dst,b.data.data(),b.used);clear_dirty(dp,false);put32(dp+48,b.cursor());
     return D3dNativeSubmission{0,uint32_t(b.used/4)};
 }
+// Continuation after the *real* SDK has flushed dirty state, handled
+// linkage, and reserved the inline region (Begin) / rolled the ring
+// (Indexed). Do not reserve twice or clear any already-published state.
+// Local packet arrays avoid the full transaction's 16 KiB stack scratch.
+inline std::optional<D3dNativeSubmission> native_d3d_begin_tail(GuestMemory& m,uint32_t d,
+        uint32_t cursor,uint32_t ptr,uint32_t words,uint32_t primitive,uint32_t count){
+    using namespace d3d_submit_detail;
+    if(!valid_device(d)||!ptr||(ptr&15)||!words||words>0xffffffu||!count||count>65535||
+       (m.load<uint8_t>(d+11068)&1u))return {};
+    auto hard=m.load<uint32_t>(d+52),soft=m.load<uint32_t>(d+56);
+    if(!valid_cursor(cursor,hard,soft)||uint64_t(cursor)+64>=hard||
+       uint64_t(ptr)+uint64_t(words)*4>GuestMemory::address_limit)return {};
+    auto* dp=m.raw_write(d,device_bytes,4);
+    auto* dst=m.raw_write(cursor+4,64,4);
+    const auto* allocation=m.raw_read(ptr,size_t(words)*4,16);
+    if(overlaps(dst,64,dp,device_bytes)||overlaps(dst,64,allocation,size_t(words)*4)||
+       overlaps(dp,device_bytes,allocation,size_t(words)*4))return {};
+    const uint64_t dirty=m.load<uint64_t>(d+24);
+    const std::array<uint32_t,16> packet={0x2102u,0u,0x000548bau,m.load<uint32_t>(d+1896),
+        m.load<uint32_t>(d+1900),m.load<uint32_t>(d+1904),m.load<uint32_t>(d+1908),
+        physical(ptr)|3u,0x10000002u|((words<<2)&0x03fffffcu),0x00025000u,0u,0u,0u,
+        0xc0012201u,draw_control(m,d),(count<<16)|(primitive&63u)|128u};
+    for(size_t i=0;i<packet.size();++i)put32(dst+i*4,packet[i]);
+    put64(dp+24,dirty|1);put32(dp+13844,cursor+64);put32(dp+13848,ptr);put32(dp+13856,words);
+    return D3dNativeSubmission{ptr,16};
+}
+inline std::optional<D3dNativeSubmission> native_d3d_indexed_tail(GuestMemory& m,uint32_t d,
+        uint32_t cursor,uint32_t index,uint32_t primitive,uint32_t base_vertex,uint32_t first_index,uint32_t count){
+    using namespace d3d_submit_detail;
+    if(!valid_device(d)||!index||index>UINT32_MAX-28u||!count||count>65535||
+       (m.load<uint8_t>(d+11068)&1u))return {};
+    auto hard=m.load<uint32_t>(d+52),soft=m.load<uint32_t>(d+56);
+    if(!valid_cursor(cursor,hard,soft)||uint64_t(cursor)+28>=hard)return {};
+    auto* dp=m.raw_write(d,device_bytes,4);
+    auto* dst=m.raw_write(cursor+4,28,4);
+    const auto* src=m.raw_read(index,28,4);
+    if(overlaps(dst,28,dp,device_bytes)||overlaps(dst,28,src,28)||overlaps(src,28,dp,device_bytes))return {};
+    const auto flags=m.load<uint32_t>(index),base=m.load<uint32_t>(index+24);
+    const bool wide=(flags&0x80000000u)!=0;
+    const uint64_t address=uint64_t(base)+uint64_t(first_index)*(wide?4u:2u);
+    if(address>UINT32_MAX)return {};
+    const std::array<uint32_t,7> packet={0x2102u,base_vertex,0xc0032201u,draw_control(m,d),
+        (count<<16)|(primitive&63u)|(wide?2048u:0u),physical(uint32_t(address)),
+        ((count*(wide?2u:1u))&0xffffffu)|(std::rotl(flags,1)&0xc0000000u)};
+    for(size_t i=0;i<packet.size();++i)put32(dst+i*4,packet[i]);
+    put32(dp+48,cursor+28);
+    return D3dNativeSubmission{0,7};
+}
+
 }

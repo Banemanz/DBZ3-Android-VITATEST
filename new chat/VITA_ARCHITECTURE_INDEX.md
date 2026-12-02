@@ -1,8 +1,10 @@
-# Vita native architecture: source-of-truth index (M78)
+# Vita native architecture: source-of-truth index (M79)
 
 Read this before rediscovering the stack.
 
-**Owner priority (M78):** aggressive native subsystem replacement; Vita3K title is intolerably slow and the last reported crash was at a player character model (e.g. Goku). Do not request another 45-minute reproduction for generic validation. Latest M76 trace reaches only 589 frames/first changing opening SFD, no crash evidence. Ordinary exact launch and Preview4 remain accessible. Native actual guest decoder replacement, major GXM producer/consumer waits, model/animation/geometry lowering and model crash are still open.
+**Owner priority (M79):** aggressive native subsystem replacement; Vita3K title is intolerably slow and the last reported crash was at a player character model (e.g. Goku). Do not request another 45-minute reproduction for generic validation. Latest M78 trace reaches 630 frames/first changing opening SFD, no crash evidence. Ordinary exact launch and Preview4 remain accessible. Native actual guest decoder replacement, major GXM producer/consumer waits, model/animation/geometry lowering and model crash are still open.
+
+**M79:** [M79_NATIVE_CONTINUATIONS_AND_COLOR_PLANES.md](M79_NATIVE_CONTINUATIONS_AND_COLOR_PLANES.md) — late native Begin/Indexed continuation after exact SDK linkage/allocator, lazy GXM color/depth planes, exact point/grid view composition, opt-in compact three-plane video producer. Latest M78 trace 630 frames; zero whole-Begin hits despite all four native upload paths hitting 100%. No title-speed or model-crash fix claim.
 
 **M78:** [M78_NATIVE_D3D_SUBMISSION.md](M78_NATIVE_D3D_SUBMISSION.md) — native ordinary Begin/Indexed and four register/constant/fetch state upload entry paths; exact private SDK differential and live indexed palette-renderer test. Native hook build extends 16 roles with four changed AOT partitions.
 

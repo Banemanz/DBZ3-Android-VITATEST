@@ -12,6 +12,20 @@ DECLARE_REX_FUNC(sub_8223EA08);
 DECLARE_REX_FUNC(sub_8223E888);
 DECLARE_REX_FUNC(sub_8223BA00);
 DECLARE_REX_FUNC(sub_8223BF08);
+DECLARE_REX_FUNC(sub_8223BA00_tail);
+DECLARE_REX_FUNC(sub_8223BF08_tail);
+static unsigned tail_hits=0;
+bool vita_d3d_test_tail(unsigned role,PPCContext& ctx,uint8_t* base){
+    using namespace vita_recomp;
+    auto& m=Execution<PPCContext>::from(base).memory;
+    auto r=role==7?native_d3d_begin_tail(m,ctx.r31.u32,ctx.r30.u32,ctx.r28.u32,
+        ctx.r22.u32,ctx.r23.u32,ctx.r24.u32):
+        native_d3d_indexed_tail(m,ctx.r31.u32,ctx.r3.u32,ctx.r24.u32,
+        ctx.r22.u32,ctx.r17.u32,ctx.r21.u32,ctx.r19.u32);
+    if(!r)return false;
+    if(role==7)ctx.r3.u64=r->result;
+    ++tail_hits;return true;
+}
 #endif
 using namespace vita_recomp;
 namespace {
@@ -124,6 +138,35 @@ void private_oracle(){
         if(i==1023)std::printf("M78 private SDK oracle kind=%u: 1024 complete device + packet comparisons PASS\n",kind);
     }
     std::printf("M78 private oracle: %u executions, %llu packet words; original %.2f ms, native %.2f ms, %.2fx (host, excludes fixture setup/compare)\n",checked,(unsigned long long)nw,old_us/1000,new_us/1000,old_us/new_us);
+    // Run the *actual original allocator, upload and linkage prelude* on
+    // both sides; one branch is instrumented at the precise late label.
+    auto tail=std::make_unique<Execution<PPCContext>>(0x40000);maps(tail->memory);
+    unsigned whole_rejects=0;
+    for(unsigned kind=0;kind<2;++kind)for(unsigned i=0;i<1024;++i){
+        setup(m,i%4);dirty(m,i);
+        // The previous whole-Begin gate rejects stride changes with dirty
+        // registers. Actual linkage remains unchanged when no stream
+        // override object exists, so the SDK can reach the continuation.
+        if(!kind&&i%2)m.store<uint8_t>(dev+12904,4);
+        clone(exec->memory,m);clone(tail->memory,m);
+        std::array<uint8_t,512> clean_stack{};
+        exec->memory.write(stack-512,clean_stack.data(),clean_stack.size());
+        tail->memory.write(stack-512,clean_stack.data(),clean_stack.size());
+        const unsigned count=3+3*(i%64);
+        if(!kind&&i%2){assert(!native_d3d_begin(m,dev,4,count,32));++whole_rejects;}
+        PPCContext a{},b{};a.r1.u64=stack;a.r3.u64=dev;a.r4.u64=4;
+        a.lr=0x80000000;
+        if(!kind){a.r5.u64=count;a.r6.u64=32;}else{a.r5.u64=7;a.r6.u64=i;a.r7.u64=count;}
+        b=a;auto before=tail_hits;
+        if(!kind){sub_8223BA00(a,exec->token());sub_8223BA00_tail(b,tail->token());assert(a.r3.u64==b.r3.u64);}
+        else{sub_8223BF08(a,exec->token());sub_8223BF08_tail(b,tail->token());}
+        assert(tail_hits==before+1&&a.r1.u64==b.r1.u64&&a.lr==b.lr);
+        equal(tail->memory,exec->memory,6+kind,i);
+        // Compare the real nonvolatile guest stack and restored registers.
+        assert(std::memcmp(tail->memory.raw_read(stack-512,512),exec->memory.raw_read(stack-512,512),512)==0);
+    }
+    std::printf("M79 SDK continuation oracle: %u exact device/packet/stack comparisons, %u original whole-Begin gate rejections\n",tail_hits,whole_rejects);
+
 }
 #endif
 }
@@ -191,6 +234,33 @@ int main(){
         checks+=3;
     }
     std::printf("M78 native SDK packet transactions: %u synthetic comparisons PASS\n",checks);
+    for(unsigned i=0;i<1024;++i){
+        setup(m,i%4);
+        auto first=m.load<uint32_t>(dev+48),ptr=(m.load<uint32_t>(dev+15320)+15)&~15u;
+        // Preserve every bit of the already flushed SDK state and do not
+        // perform another ring allocation or update the delayed frontier.
+        const auto mask_before=rng()&~uint64_t{1};
+        m.store<uint64_t>(dev+24,mask_before);
+        auto r=native_d3d_begin_tail(m,dev,first,ptr,48,4,6);
+        assert(r&&r->words==16&&r->result==ptr);
+        assert(m.load<uint64_t>(dev+24)==(mask_before|1)&&m.load<uint32_t>(dev+48)==first&&
+               m.load<uint32_t>(dev+15336)==0&&m.load<uint32_t>(dev+13844)==first+64);
+        assert(m.load<uint32_t>(first+64)==0x60084u);
+        setup(m,i%4);first=m.load<uint32_t>(dev+48);m.store<uint64_t>(dev+16,mask_before);
+        r=native_d3d_indexed_tail(m,dev,first,index_object,4,7,i,6);
+        assert(r&&r->words==7&&m.load<uint32_t>(dev+48)==first+28&&m.load<uint64_t>(dev+16)==mask_before);
+        // Rejected tail must leave both existing device and command bytes
+        // untouched; no rollback of the original prefix is necessary.
+        auto old=first+28;
+        m.store<uint8_t>(dev+11068,1);
+        assert(!native_d3d_begin_tail(m,dev,old,ptr,48,4,6)&&
+               !native_d3d_indexed_tail(m,dev,old,index_object,4,7,i,6));
+        assert(m.load<uint32_t>(old+4)==0xababababu&&m.load<uint32_t>(dev+48)==old);
+        m.store<uint8_t>(dev+11068,0);m.store<uint32_t>(dev+52,old+16);m.store<uint32_t>(dev+56,old+12);
+        assert(!native_d3d_indexed_tail(m,dev,old,index_object,4,7,i,6)&&m.load<uint32_t>(old+4)==0xababababu);
+    }
+    std::puts("M79 SDK continuations: 5120 synthetic success/rejection comparisons PASS");
+
 #ifdef VITA_D3D_OWNER_ORACLE
     private_oracle();
 #endif

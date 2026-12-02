@@ -6,6 +6,16 @@ contains no game binary, generated game code, game-derived shaders or assets.
 M15 additionally supports an explicit local link with an existing, user-supplied
 ARMv7 AOT object set; that build is for private owner testing, not CI or distribution.
 
+## M79 native continuation / color planes
+
+See [M79 handoff](../new%20chat/M79_NATIVE_CONTINUATIONS_AND_COLOR_PLANES.md).
+Native draw packet continuations run after original linkage and allocation;
+color-only GXM targets allocate depth and alternate colors only on demand.
+Exact integer point/sample-grid composition avoids full expanded buffers.
+Experimental Preview4 also reduces eligible three-plane cinematic producers
+to half dimensions, keeping depth metadata and models on the original route.
+Normal exact launch and M77 native movie modes remain.
+
 ## M78 native D3D submission
 
 See [M78 handoff](../new%20chat/M78_NATIVE_D3D_SUBMISSION.md). Native packet batches

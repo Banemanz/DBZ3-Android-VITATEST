@@ -23,15 +23,53 @@ ROLES = {
 }
 PATTERN = re.compile(r"(?m)^DEFINE_REX_FUNC\(sub_([0-9A-Fa-f]{8})\)\s*\{\s*VITA_REX_EXEC\(base\)\.checkpoint\(0x([0-9A-Fa-f]{8})u\);")
 DECL = 'extern bool vita_d3d_entry(unsigned, PPCContext&, uint8_t*);\n'
+TAIL_DECL = 'extern bool vita_d3d_tail(unsigned, PPCContext&, uint8_t*);\n'
+# Real SDK continuation labels, only after the original dirty flush and
+# allocator/kickoff. Match the first live instruction and epilogue as well.
+TAILS = {
+    "8223BA00": ("8223BCE8", "8223BEB4", 7),
+    "8223BF08": ("8223C198", "8223C374", 2),
+}
+def instrument_tail(body, address, helper="vita_d3d_tail"):
+    if address not in TAILS:return body
+    start, end, role=TAILS[address]
+    marker=f"loc_{start}:\n"
+    exit_marker=f"loc_{end}:\n"
+    if body.count(marker)!=1 or body.count(exit_marker)!=1 or body.index(marker)>=body.index(exit_marker):
+        raise ValueError("missing/ambiguous continuation: "+address)
+    at=body.index(marker)+len(marker)
+    injection=f"\tif ({helper}({role}u, ctx, base)) goto loc_{end};\n"
+    after=body[at:]
+    if after.startswith(injection):return body
+    if not after.startswith("\t// li r11,8450\n\tctx.r11.s64 = 8450;"):
+        raise ValueError("continuation instruction mismatch: "+address)
+    stack=176 if role==7 else 208
+    if f"{exit_marker}\t// addi r1,r1,{stack}\n" not in body:
+        raise ValueError("continuation epilogue mismatch: "+address)
+    return body[:at]+injection+body[at:]
+
 def instrument(source):
     edits=[]; seen=set()
-    for m in PATTERN.finditer(mask_non_code(source)):
+    masked=mask_non_code(source)
+    for m in PATTERN.finditer(masked):
         address=m[1].upper()
         if address not in ROLES: continue
         if m[2].upper()!=address: raise ValueError("checkpoint mismatch: "+address)
         if address in seen: raise ValueError("duplicate hook: "+address)
         seen.add(address)
         existing=re.match(r"\s*if \(vita_d3d_entry\((\d+)u, ctx, base\)\) return;",source[m.end():])
+        if address in TAILS:
+            # Generated functions are top-level and the closing brace is
+            # unindented; no unrelated function may contain a hook label.
+            end=masked.find("\n}",m.end())
+            if end<0:raise ValueError("missing function end: "+address)
+            body=source[m.start():end]
+            new=instrument_tail(body,address)
+            if new!=body:
+                label=TAILS[address][0]
+                start=m.start()+body.index(f"loc_{label}:\n")+len(f"loc_{label}:\n")
+                insert=new[start-m.start():start-m.start()+len(new)-len(body)]
+                edits.append((start,insert))
         if existing:
             if int(existing[1])!=ROLES[address]:raise ValueError("hook role mismatch: "+address)
             continue
@@ -41,6 +79,7 @@ def instrument(source):
     match=re.search(r"(?m)^#include [^\n]+\n",source)
     if not match:raise ValueError("missing generated include")
     if DECL not in source:edits.append((match.end(),DECL))
+    if seen & TAILS.keys() and TAIL_DECL not in source:edits.append((match.end(),TAIL_DECL))
     for i,insert in sorted(edits,reverse=True):source=source[:i]+insert+source[i:]
     return source,seen
 

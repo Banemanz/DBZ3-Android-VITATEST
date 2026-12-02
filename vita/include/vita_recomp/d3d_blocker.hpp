@@ -26,23 +26,29 @@ inline D3dBlockerSnapshot read_d3d_blocker(const GuestMemory& m,uint32_t a){
 // the original timeout/recovery code, preserving guest-visible semantics.
 inline std::optional<uint32_t> fast_d3d_blocker(GuestMemory& m,uint32_t a,uint32_t pcr,uint32_t timeout){
     m.check_read(a,24,4);
-    auto device=m.load<uint32_t>(a);
+    const auto blocker=m.aot_window(a,24,Access::read);
+    auto device=m.window_load<uint32_t>(blocker,0);
     if(!device||uint64_t(device)+11152>GuestMemory::address_limit)throw Fault(FaultCode::range,device,11152);
-    if(m.load<uint8_t>(device+11069)&2)return 0;
-    auto completion=m.load<uint32_t>(device+11024);
+    const auto dev=m.aot_window(device+11016,136,Access::read);
+    if(m.window_load<uint8_t>(dev,53)&2)return 0;
+    auto completion=m.window_load<uint32_t>(dev,8);
     if(!completion||uint64_t(completion)+4>GuestMemory::address_limit)throw Fault(FaultCode::range,completion,4);
     if(!pcr||uint64_t(pcr)+260>GuestMemory::address_limit)throw Fault(FaultCode::range,pcr,260);
     auto thread=m.load<uint32_t>(pcr+256);
     if(!thread||uint64_t(thread)+336>GuestMemory::address_limit)throw Fault(FaultCode::range,thread,336);
-    auto tag=m.load<uint32_t>(completion),now=m.load<uint32_t>(thread+88);
-    const bool changed=m.load<uint32_t>(a+8)!=tag;
-    const bool owner=m.load<uint32_t>(device+11016)==m.load<uint32_t>(thread+332)&&m.load<uint32_t>(device+11148)!=0;
-    auto previous=(changed||owner)?now:m.load<uint32_t>(a+12);
+    const auto state=m.aot_window(thread+88,248,Access::read);
+    auto tag=m.load<uint32_t>(completion),now=m.window_load<uint32_t>(state,0);
+    const bool changed=m.window_load<uint32_t>(blocker,8)!=tag;
+    const bool owner=m.window_load<uint32_t>(dev,0)==m.window_load<uint32_t>(state,244)&&m.window_load<uint32_t>(dev,132)!=0;
+    auto previous=(changed||owner)?now:m.window_load<uint32_t>(blocker,12);
     if(uint32_t(now-previous)>=timeout)return {};
     // Validate before any mutation so a malformed input falls through.
     if(changed||owner)m.check_write(a+8,8,4);
-    if(changed)m.store<uint32_t>(a+8,tag);
-    if(changed||owner)m.store<uint32_t>(a+12,now);
+    if(changed||owner){
+        const auto writes=m.aot_window(a+8,8,Access::write);
+        if(changed)m.window_store<uint32_t>(writes,0,tag);
+        m.window_store<uint32_t>(writes,4,now);
+    }
     return 1;
 }
 }

@@ -21,6 +21,9 @@
 #include <string>
 
 using namespace vita_recomp;
+#ifdef VITA_RECOMP_HARDWARE_MOVIE
+namespace vita_recomp { bool run_hardware_movie(const char*,void*,FILE*); }
+#endif
 #ifdef VITA_RECOMP_NATIVE_MOVIE
 namespace vita_recomp { void run_movie_probe(const char*,const SceDisplayFrameBuf&,FILE*); }
 #endif
@@ -152,6 +155,15 @@ int main() {
             screen.message("NATIVE MOVIE BENCHMARK","UNPACED VIDEO / AUDIO DECODE ONLY","CIRCLE OR START RETURNS","SEE PROBE.LOG");
             present_status();
             const auto path=std::string(destination)+"/us/opening.sfd";
+#ifdef VITA_RECOMP_HARDWARE_MOVIE
+            const auto mp4=std::string(root)+"/opening-native.mp4";
+            SceIoStat st{};
+            if(sceIoGetstat(mp4.c_str(),&st)>=0){
+                screen.message("NATIVE AVC/AAC PLAYBACK","HARDWARE DECODER / NATIVE YUV GPU PRESENT","CIRCLE OR START RETURNS","SEE PROBE.LOG");
+                present_status();
+                run_hardware_movie(mp4.c_str(),address,log);
+            }else
+#endif
             run_movie_probe(path.c_str(),fb,log);
             refresh();
         }

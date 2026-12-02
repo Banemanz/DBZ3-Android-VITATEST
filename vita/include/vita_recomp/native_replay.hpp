@@ -45,6 +45,9 @@ struct NativePassKey {
                     append(view->dest_y);append(view->all_samples);texture(src,depth+1);return;
                 }
             }
+            if(valid&&t->deferred->point_scale()&&!view&&sw==0x688){
+                append(uint8_t(4));texture(src,depth+1);return;
+            }
             if(valid&&!view&&src->width==t->width&&src->height==t->height&&sw!=0x688){
                 for(unsigned i=0;i<4;++i)valid&=((sw>>(3*i))&7)<=5;
                 if(valid){append(uint8_t(3));append(sw);texture(src,depth+1);return;}

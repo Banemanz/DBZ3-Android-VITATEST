@@ -35,6 +35,24 @@ void blocker(){
     bool fault=false;try{fast_d3d_blocker(m,a,0xffffff00,50);}catch(const Fault&){fault=true;}
     check(fault,"wrapped PCR rejected");
 }
+void scaled_color(){
+    auto src=std::make_shared<const Texture>(3,2,RenderPixels{0xff010203,0x04050607,0x08090a0b,0x0c0d0e0f,0x10111213,0x14151617});
+    for(unsigned f:{2u,4u,8u}){
+        auto a=point_scaled_texture(src,3*f,2*f),b=point_scaled_texture(src,3*f,2*f);
+        NativePassKey ka,kb;ka.texture(a);kb.texture(b);
+        check(ka==kb&&!a->cpu_resident()&&!b->cpu_resident(),"lazy scaled exact replay key");
+        // Every final arbitrary extent matches a fused scanout from the root.
+        for(unsigned w=1;w<=31;++w)for(unsigned h=1;h<=23;++h){
+            RenderPixels left(w*h),right(w*h);
+            scanout_point(*a,left.data(),w,h,w);scanout_point(*src,right.data(),w,h,w);
+            check(left==right,"integer scale composition");
+        }
+        check(integer_point_scale(*a,*src),"integer scale admission");
+        auto c=point_scaled_texture(src,3*f+1,2*f);NativePassKey kc;kc.texture(c);
+        check(!integer_point_scale(*c,*src)&&!(ka==kc),"noninteger scale not fused or aliased");
+        check(a->pixels().size()==size_t(3*f)*2*f,"deferred extent");
+    }
+}
 void replay(const char* path){
     auto t=std::make_shared<const Texture>(2,2,RenderPixels{0xff2040b0,0xff10b060,0xffc0b040,0xffd04080});
     NativeGraphPacket p;p.width=128;p.height=128;p.vs={1,2};p.ps={3,4};p.constants={0.f,1.f};
@@ -180,4 +198,4 @@ void parallel_ranges(){
     }
     check(exact,"odd-sized parallel scanout and padding parity");
 }
-int main(int argc,char** argv){blocker();parallel_ranges();replay(argc>1?argv[1]:nullptr);std::cout<<count<<" native replay/blocker checks passed\n";}
+int main(int argc,char** argv){blocker();scaled_color();parallel_ranges();replay(argc>1?argv[1]:nullptr);std::cout<<count<<" native replay/blocker checks passed\n";}

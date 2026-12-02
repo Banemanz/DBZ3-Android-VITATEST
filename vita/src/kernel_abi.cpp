@@ -692,6 +692,10 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
     const auto& cur=thread();
     if(!cur.pcr)throw std::logic_error("kernel ABI requires initialized guest thread");
     r={};
+    // These extremely frequent leaf imports have no scheduling/object
+    // side effects. Keep the initialized-thread guard and live guest byte.
+    if(id==0x66){r.value=memory_.load<uint8_t>(cur.kthread+0x73);return true;}
+    if(id==0x83){r.value=50000000;return true;}
     const auto irql=cur.pcr+0x18;
     // Only imports that may switch/park require this guard. Previously
     // every import did a guest PCR read plus a Vita emulated TLS lookup,
@@ -1033,8 +1037,6 @@ bool KernelAbi::invoke(uint16_t id,const KernelArgs& a,Result& r,std::optional<u
             memory_.store<uint8_t>(p,1);memory_.store<uint8_t>(p+1,uint8_t(id==0x12f?std::min<uint64_t>((uint64_t(a[1])+255)/256,255):0));
             memory_.store<uint32_t>(p+8,p+8);memory_.store<uint32_t>(p+12,p+8);
             memory_.store<uint32_t>(p+16,UINT32_MAX);r.writes_r3=id==0x12f;break;}
-        case 0x66:r.value=memory_.load<uint8_t>(cur.kthread+0x73);break;
-        case 0x83:r.value=50000000;break;
         case 0x84:if(a[0])memory_.store<uint64_t>(a[0],filetime());r.writes_r3=false;break;
         case 0xcc:r.value=allocate(a[0],a[1],a[2],a[3],a[4]);break;
         case 0xdc:r.value=free(a[0],a[1],a[2],a[3]);break;

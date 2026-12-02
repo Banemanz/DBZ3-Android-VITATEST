@@ -316,7 +316,9 @@ class Renderer {
     };
     using PassCache=std::vector<PassReplay>;
     PassCache graph_replay,fixed_replay;
-    NativePassHistory graph_history;
+    NativePassHistory graph_history,preview_history;
+    unsigned preview_scale_mask=0;
+    size_t preview_scale_draws=0,preview_scale_replays=0,preview_scanout_fused=0;
     uint64_t pass_clock=0;
     size_t graph_replays=0,fixed_replays=0,pass_captures=0;
     size_t graph_validation_draws=0,graph_flat_validations=0,graph_challenges=0,graph_challenge_passes=0;
@@ -369,7 +371,7 @@ class Renderer {
         try{cache.push_back({std::move(key),std::move(storage),{},++pass_clock,t.spec.width,t.spec.height,t.pitch,t.color[t.current],t.image[t.current],t.readback_primed[t.current]&&!t.readback_transfer[t.current]});}
         catch(const std::bad_alloc&){} // optional
     }
-    void clear_passes()noexcept{graph_replay.clear();fixed_replay.clear();graph_history.clear();}
+    void clear_passes()noexcept{graph_replay.clear();fixed_replay.clear();graph_history.clear();preview_history.clear();}
     size_t alias_bytes=0,alias_samples=0;
     size_t exported_generations=0,exported_bytes=0;
     struct GenerationCopyStats {size_t copies=0,bytes=0;};
@@ -982,6 +984,7 @@ public:
         certify_fixed_preserve_queue();
         certify_detached_depth();
         certify_cross_target_replay();
+        certify_preview_scale();
         if(detached_depth_certified){
             graph_detach_trial=true;
             const bool independent=probe_graph_abi(false,Filter::point,false,32,32,nullptr,false,true);
@@ -2003,6 +2006,18 @@ public:
     // image. Do not upload it, render a fullscreen quad, synchronously
     // download it and then scan out. Keep separate display allocations
     // so Vulkan surface caches cannot mistake CPU writes for GXM output.
+    void present_nv12(const void* data,unsigned w,unsigned h){
+        if(!data||w!=640||h!=480)throw std::invalid_argument("unexpected native movie frame extent");
+        SceGxmTexture image{};
+        check(sceGxmTextureInitLinear(&image,data,SCE_GXM_TEXTURE_FORMAT_YUV420P2_CSC1,w,h,0),"NV12 movie texture");
+        check(sceGxmTextureSetMinFilter(&image,SCE_GXM_TEXTURE_FILTER_LINEAR),"movie min filter");
+        check(sceGxmTextureSetMagFilter(&image,SCE_GXM_TEXTURE_FILTER_LINEAR),"movie mag filter");
+        check(sceGxmTextureSetUAddrMode(&image,SCE_GXM_TEXTURE_ADDR_CLAMP),"movie U");
+        check(sceGxmTextureSetVAddrMode(&image,SCE_GXM_TEXTURE_ADDR_CLAMP),"movie V");
+        direct_active=false;last_presented.reset();
+        {PerfTimer timer{scanout_scene_us};scene(nullptr,target,&colors[back],&depth,sync[back],width,height,true,&image);}
+        flip();
+    }
     bool present_image(const std::shared_ptr<const Texture>& image){
         if(!image||image->depth24)return false;
         // CPU-resident and already-retired scanout sources need no global
@@ -2033,6 +2048,12 @@ public:
                         if(original&&original->width==image->width&&original->height==image->height){
                             source=std::move(original);swizzle=image->deferred->view_swizzle();
                             ++scanout_views;scanout_view_bytes+=image->pixel_count()*4;
+                        }
+                    }
+                    if(source->deferred&&source->deferred->point_scale()){
+                        auto root=source->deferred->view_source();
+                        if(root&&integer_point_scale(*source,*root)){
+                            source=std::move(root);++preview_scanout_fused;
                         }
                     }
                     auto* dst=static_cast<uint32_t*>(direct_buffers[next]->data);
@@ -2162,7 +2183,7 @@ public:
         return next;
     }
     void submit(const TargetSpec& spec,const Frame& f,bool preserve,
-                std::optional<std::pair<float,uint8_t>> reset_depth={},bool defer=false,std::optional<uint32_t> uniform_seed={},std::shared_ptr<const Texture> cpu_seed={},const NativeDepthSeed* depth_seed=nullptr,bool color_only=false){
+                std::optional<std::pair<float,uint8_t>> reset_depth={},bool defer=false,std::optional<uint32_t> uniform_seed={},std::shared_ptr<const Texture> cpu_seed={},const NativeDepthSeed* depth_seed=nullptr,bool color_only=false,bool repeated_only=false){
         if(color_only&&(!detach_unconditional_depth(f)||depth_seed||reset_depth||
                          std::any_of(f.draws.begin(),f.draws.end(),native_writes_depth)))
             throw std::invalid_argument("detached depth contract");
@@ -2210,7 +2231,11 @@ public:
         }
         scene(combined?&*combined:&f,t.rt,&t.color[next],color_only?nullptr:&t.depth,t.color_sync[next],spec.width,spec.height,seed,restore&&!cpu_seed?&t.image[t.current]:nullptr,defer,uniform_seed.value_or(0xff000000),restore?cpu_seed:nullptr,queue_fixed);
         t.current=next;t.valid=true;t.gpu_written[next]=true;
-        if(key)store_pass(fixed_replay,std::move(*key),t);
+        if(key){
+            bool retain=!repeated_only;
+            if(repeated_only)try{retain=preview_history.observe(*key);}catch(const std::bad_alloc&){}
+            if(retain)store_pass(fixed_replay,std::move(*key),t);
+        }
     }
     bool submit_graph(const TargetSpec& spec,const NativeGraphPacket& packet,bool depth_valid,
                       const Frame& source,const Draw& draw,const std::vector<NativeGraphOracle>* probe_oracle=nullptr,bool no_replay=false){
@@ -2787,6 +2812,64 @@ public:
             return false;
         }
     }
+    bool try_preview_scale(const TargetSpec& output,const std::shared_ptr<const Texture>& image){
+        if(!image||!detached_depth_certified||!readback_certified||
+           !image->width||!image->height||output.width%image->width||output.height%image->height||
+           output.width/image->width!=output.height/image->height||!find_alias(image))return false;
+        const unsigned factor=output.width/image->width;
+        if((factor!=2&&factor!=4&&factor!=8)||!(preview_scale_mask&factor))return false;
+        const bool existed=find(output)!=nullptr;
+        try{
+            auto f=texture_frame(image);f.draws.front().filter=Filter::point;
+            const auto before=fixed_replays;
+            submit(output,f,existed,{},true,{},{},nullptr,true,true);
+            ++preview_scale_draws;preview_scale_replays+=fixed_replays!=before;
+            return true;
+        }catch(const std::exception& e){
+            if(in_scene)throw;
+            if(!existed&&find(output))discard(output);
+            if(probe_log)std::fprintf(probe_log,"GPU PREVIEW SCALE REJECT %s\n",e.what());
+            return false;
+        }
+    }
+    void certify_preview_scale(){
+        if(!detached_depth_certified||!readback_certified)return;
+        // Diverse nonuniform channels, exact entire output comparison.
+        // Use a real GXM producer and its immutable native texture, not
+        // host-only scalar parity or a flat initialization color.
+        for(unsigned factor:{2u,4u,8u}){
+            const unsigned w=40,h=24;
+            TargetSpec a{0,0,w,w,h,0};a.depth_base=target_tiles(a);
+            TargetSpec b{1024,0,w*factor,w*factor,h*factor,0};b.depth_base=b.color_base+target_tiles(b);
+            bool passed=false;size_t errors=0;
+            try{
+                Texture pattern{w,h,RenderPixels(size_t(w)*h)};
+                for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x)
+                    pattern.rgba[size_t(y)*w+x]=((x*13+y*7)&255u)|(((x*23+y*31)&255u)<<8)|
+                        (((x*37+y*11)&255u)<<16)|(((x*41+y*17)&255u)<<24);
+                auto expected=pattern.rgba;
+                auto f=texture_frame(std::move(pattern));
+                submit(a,f,false,{},true);
+                auto produced=snapshot(a);
+                auto source=capture(a,true);
+                preview_scale_mask|=factor;
+                if(produced.rgba==expected&&try_preview_scale(b,source)){
+                    const auto got=snapshot(b);
+                    for(unsigned y=0;y<b.height;++y)for(unsigned x=0;x<b.width;++x)
+                        errors+=got.rgba[size_t(y)*b.width+x]!=expected[size_t(y/factor)*w+x/factor];
+                    passed=errors==0;
+                }
+            }catch(const std::exception& e){
+                if(in_scene)throw;
+                if(probe_log)std::fprintf(probe_log,"GPU PREVIEW SCALE PROBE REJECT %s\n",e.what());
+            }
+            finish_pending();if(find(a))discard(a);if(find(b))discard(b);clear_passes();
+            if(!passed)preview_scale_mask&=~factor;
+            if(probe_log)std::fprintf(probe_log,"GPU PREVIEW SCALE PROBE factor=%u pass=%u mismatch=%u\n",
+                factor,unsigned(passed),unsigned(errors));
+        }
+        preview_scale_draws=preview_scale_replays=0;
+    }
     bool cached_graph_result(const NativeGraphPacket& packet){
         try{return bool(find_pass(graph_replay,graph_replay_key(packet)));}
         catch(const std::bad_alloc&){return false;}
@@ -2922,6 +3005,8 @@ public:
         std::fprintf(log,"GPU FRAGMENT NOTIFY enabled=%u issued=%u retired=%u fallback=%u scoped=%u scanout_scoped=%u\n",
             unsigned(notification_certified),unsigned(notification_issued),unsigned(notification_retired),unsigned(notification_fallbacks),unsigned(notification_scoped),unsigned(scanout_scoped));
         std::fprintf(log,"GPU NOTIFY POLL tries=%u hits=%u cooldown=%u\n",unsigned(notification_poll_tries),unsigned(notification_poll_hits),notification_poll.cooldown());
+        std::fprintf(log,"GPU PREVIEW SCALE mask=%x native=%u replay=%u scanout_fused=%u\n",preview_scale_mask,
+            unsigned(preview_scale_draws),unsigned(preview_scale_replays),unsigned(preview_scanout_fused));
         std::fprintf(log,"GPU NATIVE GRID mask=%03x restores=%u bytes=%llu shader_views=%u shader_view_bytes=%llu\n",
             physical_grid_mask,unsigned(grid_restore_bindings),(unsigned long long)grid_restore_bytes,
             unsigned(shader_view_bindings),(unsigned long long)shader_view_bytes);
@@ -2971,7 +3056,7 @@ struct GxmBackend::Impl {
 #else
     unsigned preview_factor=0;
 #endif
-    size_t preview_draws=0,preview_gpu_attempts=0,preview_gpu_draws=0,preview_expands=0,preview_early=0;
+    size_t preview_draws=0,preview_gpu_attempts=0,preview_gpu_draws=0,preview_expands=0,preview_early=0,preview_native_scales=0;
     size_t detached_batches=0,detached_draws=0,restore_elisions=0;
     size_t depth_seed_passes=0,depth_seed_rectangles=0,depth_seed_rejects=0;
     size_t native_draws=0,cpu_draws=0,transfers=0,uniform_seeds=0,frames=0,dual_draws=0,triple_draws=0,cpu_lowered=0,fast_clears=0,clip_draws=0,alpha_draws=0,msaa_draws=0;
@@ -3056,6 +3141,7 @@ struct GxmBackend::Impl {
                 unsigned(unsupported_draws),unsigned(profile_rejects),unsigned(depth_rejects),unsigned(avoided_reads),
                 (unsigned long long)lower_us,(unsigned long long)cpu_us,(unsigned long long)native_us,
                 unsigned(shadow.replay_hits()),unsigned(shadow.replay_misses()),unsigned(shadow.replay_bytes()),unsigned(lattice_draws),unsigned(depth_write_only),preview_factor,unsigned(preview_draws),(unsigned long long)preview_us);
+            std::fprintf(log,"GPU PREVIEW LEASE native_scales=%u lazy=%u\n",unsigned(preview_native_scales),unsigned(preview_expands));
             std::fprintf(log,"GPU PREVIEW NATIVE attempts=%u passed=%u cpu_fallback=%u expands=%u early=%u\n",unsigned(preview_gpu_attempts),unsigned(preview_gpu_draws),unsigned(preview_draws-preview_gpu_draws),unsigned(preview_expands),unsigned(preview_early));
             const auto& mc=material_cache.stats();
             std::fprintf(log,"GPU MATERIAL CACHE hits=%llu misses=%llu stores=%llu evictions=%llu bypass=%llu\n",
@@ -3246,7 +3332,7 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
     // native graphs at the requested reduced size BEFORE the exact shader
     // consumes the frame, then expand with the native row scaler. No second
     // GXM scene (or dependent feedback edge) is necessary for this tier.
-    auto try_preview=[&](size_t idx,bool allow_cpu)->bool{
+    auto try_preview=[&](size_t idx,bool allow_cpu,unsigned minimum_dependent=0)->bool{
         uint32_t rw=0,rh=0;
         auto reduced=postprocess_preview(frame,frame.draws[idx],spec.width,spec.height,b.preview_factor,rw,rh);
         if(!reduced)return false;
@@ -3255,6 +3341,7 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
         std::string reason;
         for(bool packed:{true,false}){
             if(auto packet=b.material_cache.compile(*reduced,reduced->draws.front(),rw,rh,&reason,true,packed)){
+                if(packet->dependent_reads<minimum_dependent)continue;
                 ++b.preview_gpu_attempts;
                 try{preview_image=b.renderer.try_preview_graph(spec,*packet,*reduced);}
                 catch(const NativeReadbackUnavailable&){}
@@ -3269,15 +3356,24 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
             reference_submit(*reduced,small,rw,rh,false);
             preview_image=std::make_shared<const Texture>(std::move(small.color));
         }
-        // The full overwrite proof above guarantees all logical color
-        // samples are replaced. Preserve the independent depth journal.
-        Texture expanded;expanded.width=spec.width;expanded.height=spec.height;
-        expanded.rgba.resize(size_t(spec.width)*spec.height);
-        scanout_point_words(preview_image->pixels().data(),rw,rh,rw,expanded.rgba.data(),spec.width,spec.height,spec.width);
-        b.shadow.mark_full_native_color(spec);
-        b.shadow.adopt_native_color(spec,std::move(expanded));
-        b.cpu_written(spec,true,false);
-        ++b.preview_draws;b.preview_gpu_draws+=gpu;++b.preview_expands;b.preview_early+=!allow_cpu;
+        // Keep the reduced producer on the GPU when its independently
+        // certified exact point expansion can feed the full logical plane.
+        // No software texture readback or full-size upload on this route.
+        if(gpu&&b.renderer.try_preview_scale(spec,preview_image)){
+            auto state=b.find(spec);
+            if(state==b.native_targets.end())b.native_targets.push_back({{false,true,false},spec});
+            else state->native_written(false);
+            b.shadow.mark_full_native_color(spec);
+            ++b.preview_native_scales;
+        }else{
+            // Retain a small immutable producer and materialize only for
+            // a real CPU/full-resolution texture observer. Depth is separate.
+            auto expanded=point_scaled_texture(preview_image,spec.width,spec.height);
+            b.shadow.adopt_full_color_lease(spec,std::move(expanded));
+            b.cpu_written(spec,true,false);
+            ++b.preview_expands;
+        }
+        ++b.preview_draws;b.preview_gpu_draws+=gpu;b.preview_early+=!allow_cpu;
         if(gpu)++b.native_draws;else ++b.cpu_draws;
         return true;
     };
@@ -3290,6 +3386,9 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
         if(executable[first]==NativeLower::unsupported&&frame.draws[first].programmable){
             const auto& original=frame.draws[first];++b.graph_attempts;
             PerfTimer timer{b.graph_us};std::string reason;
+            if(b.preview_factor&&try_preview(first,false,4)){
+                ++b.graph_compiled;++b.graph_dep_compiled;++first;continue;
+            }
             auto packet=b.material_cache.compile(frame,original,spec.width,spec.height,&reason);
             if(!packet)packet=b.material_cache.compile(frame,original,spec.width,spec.height,&reason,true,false);
             if(packet){
@@ -3501,6 +3600,8 @@ bool GxmBackend::present(std::shared_ptr<const Texture> image){
     auto& b=ensure();if(!b.renderer.present_image(image))b.renderer.draw(texture_frame(std::move(image)));if(programmable_)b.report(log_);return true;
 }
 bool GxmBackend::present_frame(const Frame& frame){auto& b=ensure();b.renderer.draw(frame,true);if(programmable_)b.report(log_);return true;}
+void GxmBackend::prepare_native_movie(){(void)ensure();}
+void GxmBackend::present_native_movie(const void* pixels,unsigned w,unsigned h){ensure().renderer.present_nv12(pixels,w,h);}
 void GxmBackend::present_target(const TargetSpec& spec){auto& b=ensure();if(programmable_&&!b.active(spec))present(b.shadow.capture(spec));else{b.renderer.present_target(spec);if(programmable_)b.report(log_);}}
 bool GxmBackend::software_mode()const noexcept{return impl_&&impl_->cpu_draws!=0;}
 size_t GxmBackend::native_resolve_samples()const noexcept{return impl_?impl_->renderer.native_resolve_samples():0;}

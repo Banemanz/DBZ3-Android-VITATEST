@@ -762,6 +762,22 @@ void ReferenceTargetRenderer::adopt_native_color(const TargetSpec& t,Texture ima
     }
     throw std::invalid_argument("unknown native color target");
 }
+// A fully overwritten color plane is independently authoritative across
+// all MSAA samples. Publish immediately so later discard can retain
+// the immutable lease without copying it into the dense placeholder.
+void ReferenceTargetRenderer::adopt_full_color_lease(const TargetSpec& t,std::shared_ptr<const Texture> image){
+    if(!image||image->depth24||image->width!=t.width||image->height!=t.height||
+       image->pixel_count()!=size_t(t.width)*t.height)throw std::invalid_argument("invalid full color lease");
+    for(auto& e:targets_)if(e.spec==t){
+        if(backing_&&!backing_->publish_color(t,image)){
+            mark_full_native_color(t);adopt_native_color(t,image->cpu_copy());return;
+        }
+        mark_full_native_color(t);
+        e.color_seed=std::move(image);e.color_seed_all_samples=true;
+        return;
+    }
+    throw std::invalid_argument("unknown full color lease target");
+}
 void ReferenceTargetRenderer::invalidate_depth(Entry& e){
     e.uniform_depth.reset();e.depth_known=false;
 }

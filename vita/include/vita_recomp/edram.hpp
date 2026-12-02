@@ -72,6 +72,7 @@ public:
     // Hybrid renderer: native color is authoritative until a CPU transition.
     void prepare_native(const TargetSpec&,bool preserve);
     void adopt_native_color(const TargetSpec&,Texture);
+    void adopt_full_color_lease(const TargetSpec&,std::shared_ptr<const Texture>);
     bool can_archive_native_color(const TargetSpec&);
     bool discard_native_color(const TargetSpec&,std::shared_ptr<const Texture>);
     size_t backing_projections()const noexcept{return backing_?backing_->projected_count():0;}

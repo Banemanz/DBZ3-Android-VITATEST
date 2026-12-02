@@ -55,6 +55,11 @@ if [[ -n "${VITA_XMA_FFMPEG:-}" ]]; then
           -c vita/src/movie_codec.cpp -o "$OUT/movie-codec.o"
         FLAGS+=(-DVITA_RECOMP_NATIVE_MOVIE)
         EXTRA_SOURCES+=("$OUT/movie-codec.o" vita/src/movie_probe.cpp)
+        if [[ -n "${VITA_GXM_SHADERS:-}" ]]; then
+            FLAGS+=(-DVITA_RECOMP_HARDWARE_MOVIE)
+            EXTRA_SOURCES+=(vita/src/movie_hardware.cpp)
+            EXTRA_LIBS+=(-lSceAvPlayer_stub -lSceSysmodule_stub)
+        fi
         EXTRA_LIBS+=("$ff/libavformat/libavformat.a")
     fi
     FLAGS+=(-DVITA_RECOMP_XMA_CODEC)

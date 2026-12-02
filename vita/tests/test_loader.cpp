@@ -3049,6 +3049,20 @@ int main(int argc,char** argv){
                     preview.discard(ms);preview.restore_edram_target(ms);
                     all&=preview.snapshot(ms).rgba==expected&&preview.resolve_samples(ms,0,true)->rgba==before;
                     check(all,"M70 reduced result publication preserves all MSAA samples, depth/stencil and rebind");
+                    // M71 retains the logical point expansion without a full
+                    // buffer materialization, including physical rebind.
+                    auto lease_source=std::make_shared<const Texture>(16,16,RenderPixels(256,0xffe0c080));
+                    auto lease=point_scaled_texture(lease_source,64,64);
+                    preview.adopt_full_color_lease(ms,lease);
+                    bool retained=preview.capture(ms)==lease&&!lease->cpu_resident();
+                    for(uint8_t sample:{0,1,2,3,4,5,6})retained&=preview.resolve_samples(ms,sample,false)==lease;
+                    preview.discard(ms);preview.restore_edram_target(ms);
+                    retained&=preview.capture(ms)==lease&&!lease->cpu_resident()&&preview.resolve_samples(ms,0,true)->rgba==before;
+                    check(retained,"M71 full color lease survives MSAA resolve/rebind without observing pixels");
+                    preview.clear_region(ms,{4,4,8,8},0xff123456,{});
+                    auto patched=preview.snapshot(ms);
+                    check(patched.rgba[4*64+4]==0xff123456&&patched.rgba.front()==0xffe0c080&&preview.resolve_samples(ms,0,true)->rgba==before,
+                        "M71 partial CPU color write materializes lease and retains depth");
                     auto small=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
                     std::printf("BENCH M40 nine-tap nonuniform oracle=%lld us batch=%lld us reduced=%lld us\n",(long long)slow,(long long)quick,(long long)small);
                     if(argc>1){std::ofstream ppm(std::string(argv[1])+".m40-preview.ppm",std::ios::binary);

@@ -318,3 +318,5 @@ counter deltas; exact native device parity and FPS still unmeasured.
 - [M69 Exact graph replay and ring mode 2](M69_EXACT_GRAPH_REPLAY_AND_RING_MODE2.md)
 
 - [M70 Broad native runtime pass](M70_BROAD_NATIVE_RUNTIME_PASS.md)
+
+**M71:** [M71_NATIVE_COLOR_AND_AVC_HANDOFF.md](M71_NATIVE_COLOR_AND_AVC_HANDOFF.md) — parity-gated GPU point expansion or lazy full-plane logical color lease, integer-scale fused scanout, vertex direct-uniform dependency cache, hot import and SDK blocker windows, local AVC/AAC conversion and native NV12 playback route, owner-local lifecycle candidate analysis. Longer M70 trace exposes large color handoff traffic and a late unresolved GPU memory-equality wait. Actual guest cinematic lifecycle and player-model correctness remain open.

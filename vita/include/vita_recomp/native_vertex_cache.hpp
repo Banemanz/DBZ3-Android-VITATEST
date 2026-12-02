@@ -36,8 +36,7 @@ public:
             if(entry.program!=k.program||entry.indices!=k.indices||
                entry.viewport!=k.viewport||entry.streams.size()!=k.streams.size()||
                std::memcmp(&entry.environment,&k.environment,sizeof(k.environment))||
-               std::memcmp(entry.uniforms.values.data(),k.uniforms.values.data(),sizeof(k.uniforms.values))||
-               entry.uniforms.booleans!=k.uniforms.booleans)continue;
+               !same_uniforms(*k.program,entry.uniforms,k.uniforms))continue;
             bool match=true;
             for(size_t i=0;i<k.streams.size();++i){
                 const auto& a=entry.streams[i];const auto& b=k.streams[i];
@@ -60,6 +59,14 @@ public:
     void clear()noexcept{entries_.clear();}
     size_t hits=0,misses=0,bypasses=0,vertices_avoided=0;
 private:
+    static bool same_uniforms(const ShaderProgram& p,const ShaderUniforms& a,const ShaderUniforms& b) noexcept {
+        if(!p.static_uniform_dependencies)
+            return !std::memcmp(a.values.data(),b.values.data(),sizeof(a.values))&&a.booleans==b.booleans;
+        for(unsigned i=0;i<256;++i)if(p.fragment_constants.test(i)&&
+            std::memcmp(a.values[i].data(),b.values[i].data(),sizeof(ShaderVec)))return false;
+        for(unsigned i=0;i<8;++i)if((a.booleans[i]^b.booleans[i])&p.fragment_booleans[i])return false;
+        return true;
+    }
     struct Snapshot {unsigned slot;VertexFetch desc;std::vector<uint8_t> bytes;};
     struct Entry {
         std::shared_ptr<const ShaderProgram> program;

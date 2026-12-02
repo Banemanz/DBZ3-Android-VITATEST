@@ -185,6 +185,8 @@ std::shared_ptr<const ShaderProgram> decode_program(const GpuRing::Shader& words
             }
         }
         p->input_read_mask=read;
+    }
+    {
         p->static_uniform_dependencies=true;
         for(const auto& clause:p->clauses)if((clause.kind&3)==1)
             p->fragment_booleans[clause.condition>>5]|=1u<<(clause.condition&31);

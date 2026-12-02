@@ -384,6 +384,19 @@ void scanout_point_swizzled(const uint32_t* source,uint32_t sw,uint32_t sh,uint3
         default:scanout_impl<0xffff>(source,sw,sh,stride,dst,w,h,pitch,swizzle);break;
     }
 }
+std::shared_ptr<const Texture> point_scaled_texture(std::shared_ptr<const Texture> source,uint32_t w,uint32_t h){
+    if(!source||source->depth24||!bounded_surface(w,h)||
+       !bounded_surface(source->width,source->height)||source->pixel_count()!=size_t(source->width)*source->height)
+        throw std::invalid_argument("invalid scaled preview extent");
+    if(source->width==w&&source->height==h)return source;
+    auto image=std::make_shared<Texture>();image->width=w;image->height=h;
+    image->deferred=std::make_shared<DeferredTexturePixels>(size_t(w)*h,[source,w,h]{
+        RenderPixels out(size_t(w)*h);
+        scanout_point_words(source->pixels().data(),source->width,source->height,source->width,out.data(),w,h,w);
+        return out;
+    },source,0x688,std::nullopt,true);
+    return image;
+}
 uint32_t texture_pitch(uint32_t w){
     if(!w||w>max_surface_dimension)throw std::invalid_argument("invalid texture width");
     return (w+7u)&~7u;

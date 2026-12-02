@@ -24,6 +24,17 @@ int main(){
     key.viewport[9]=1;assert(!c.lookup(key));key.viewport[9]=0;
     assert(c.lookup(key));c.clear();assert(!c.lookup(key));
     resources[0].desc.bytes=NativeVertexCache::max_input+1;assert(!c.admissible(key));assert(!c.lookup(key));
+    resources[0].desc.bytes=4096;
+    auto static_program=std::make_shared<ShaderProgram>(*program);
+    static_program->static_uniform_dependencies=true;
+    static_program->fragment_constants.set(17);
+    static_program->fragment_booleans[1]=4;
+    key.program=static_program;
+    c.remember(key,vertices);
+    u.values[511][3]=-0.f;u.values[18][0]=.5f;u.booleans[1]=8;
+    assert(c.lookup(key));u.values[17][3]=-0.f;assert(!c.lookup(key));u.values[17][3]=0.f;
+    u.booleans[1]|=4;assert(!c.lookup(key));
+    static_program->static_uniform_dependencies=false;assert(!c.lookup(key));
     std::printf("VERTEX CACHE: 480 repeated meshes -> %zu vertex evaluations avoided; changed bytes, constants, indices, endian and viewport rejected\n",c.vertices_avoided);
     MovieBufferQueue<3> q;std::array<unsigned,3> frame{};
     std::thread producer([&]{for(unsigned i=0;i<480;++i){auto slot=q.acquire();assert(slot);frame[*slot]=i;assert(q.publish(*slot));}q.finish();});

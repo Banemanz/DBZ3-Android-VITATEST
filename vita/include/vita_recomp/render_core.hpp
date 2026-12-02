@@ -131,13 +131,14 @@ struct PhysicalColorView {
 class DeferredTexturePixels {
 public:
     using Read=std::function<RenderPixels()>;
-    DeferredTexturePixels(size_t count,Read read,std::shared_ptr<const Texture> source={},uint16_t swizzle=0x688,std::optional<PhysicalColorView> physical={}):count_(count),read_(std::move(read)),source_(std::move(source)),swizzle_(swizzle),physical_(physical) {
+    DeferredTexturePixels(size_t count,Read read,std::shared_ptr<const Texture> source={},uint16_t swizzle=0x688,std::optional<PhysicalColorView> physical={},bool point_scale=false):count_(count),read_(std::move(read)),source_(std::move(source)),swizzle_(swizzle),physical_(physical),point_scale_(point_scale) {
         if(!count_||!read_)throw std::invalid_argument("missing deferred texture source");
     }
     size_t size()const noexcept{return count_;}
     std::shared_ptr<const Texture> view_source()const noexcept{return source_.lock();}
     uint16_t view_swizzle()const noexcept{return swizzle_;}
     const std::optional<PhysicalColorView>& physical_view()const noexcept{return physical_;}
+    bool point_scale()const noexcept{return point_scale_;}
     bool ready()const noexcept{return ready_.load(std::memory_order_acquire);}
     const RenderPixels& pixels()const{
         if(!ready())std::call_once(once_,[this]{
@@ -158,6 +159,7 @@ private:
     const std::weak_ptr<const Texture> source_;
     const uint16_t swizzle_;
     const std::optional<PhysicalColorView> physical_;
+    const bool point_scale_;
 };
 struct Texture {
     uint32_t width=0,height=0;RenderPixels rgba;
@@ -198,6 +200,14 @@ inline std::shared_ptr<const Texture> channel_texture_view(std::shared_ptr<const
         return output;
     },source,swizzle);
     return image;
+}
+// Exact center-sampled logical expansion of an immutable preview. A GPU
+// or scanout consumer may bypass the expanded buffer only when the
+// integer-scale composition proof applies; all other consumers see pixels().
+std::shared_ptr<const Texture> point_scaled_texture(std::shared_ptr<const Texture>,uint32_t,uint32_t);
+inline bool integer_point_scale(const Texture& view,const Texture& source) noexcept {
+    return source.width&&source.height&&view.width>=source.width&&view.height>=source.height&&
+        view.width%source.width==0&&view.height%source.height==0;
 }
 // UV endpoints for a point-sampled restore quad. For downsampling select
 // the first physical sample, not the center of the sample group.
@@ -361,6 +371,8 @@ public:
     bool gpu_idle()const noexcept override;
     void wait_gpu() override;
     void benchmark_native(FILE*);
+    void prepare_native_movie();
+    void present_native_movie(const void*,unsigned,unsigned);
     void trim_optional_caches() noexcept override;
     void submit(const TargetSpec&,const Frame&,bool preserve) override;
     void discard(const TargetSpec&) override;

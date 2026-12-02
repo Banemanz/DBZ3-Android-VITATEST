@@ -9,6 +9,17 @@
 namespace vita_recomp {
 // 256 samples per channel, 48 kHz, BE planar 5.1 float -> native stereo S16.
 // All audio-thread buffers are host-owned. It may never touch guest RAM.
+// A genuinely empty output batch can be represented by one silence
+// submission followed by an idle port. Never skip a submitted block,
+// even when its samples happen to be zero.
+struct AudioSinkCadence {
+    bool silent=false;
+    bool submit(unsigned filled) noexcept {
+        if(filled){silent=false;return true;}
+        if(silent)return false;
+        silent=true;return true;
+    }
+};
 class AudioTransport {
 public:
     static constexpr unsigned samples=256,queue_limit=8,client_limit=8,output_batch=4;
@@ -33,8 +44,8 @@ public:
     void note_callback() noexcept {callbacks_.fetch_add(1,std::memory_order_relaxed);}
     bool healthy()const noexcept{return running_.load();}
     static Frame decode(const GuestMemory&,uint32_t address);
-    struct Stats {uint32_t submitted=0,nonzero=0,mixed=0,underruns=0,output_errors=0,batches=0,callbacks=0;};
-    Stats stats()const noexcept{return {submitted_.load(),nonzero_.load(),mixed_.load(),underruns_.load(),output_errors_.load(),batches_.load(),callbacks_.load()};}
+    struct Stats {uint32_t submitted=0,nonzero=0,mixed=0,underruns=0,output_errors=0,batches=0,callbacks=0,native_writes=0,idle_skips=0;};
+    Stats stats()const noexcept{return {submitted_.load(),nonzero_.load(),mixed_.load(),underruns_.load(),output_errors_.load(),batches_.load(),callbacks_.load(),native_writes_.load(),idle_skips_.load()};}
 private:
     mutable std::mutex mutex_;
     // Fixed-size FIFO: no allocator traffic while streaming, no copies
@@ -51,12 +62,12 @@ private:
     };
     std::map<uint32_t,Queue> clients_;
     std::atomic<bool> running_{false};
-    std::atomic<uint32_t> submitted_{0},nonzero_{0},mixed_{0},underruns_{0},output_errors_{0},batches_{0},callbacks_{0};
+    std::atomic<uint32_t> submitted_{0},nonzero_{0},mixed_{0},underruns_{0},output_errors_{0},batches_{0},callbacks_{0},native_writes_{0},idle_skips_{0};
     bool manual_=false;
     uint32_t next_=0;
     int port_=-1;
     std::thread output_;
     void output_loop() noexcept;
-    void mix_into(Frame* frames,unsigned count);
+    unsigned mix_into(Frame* frames,unsigned count);
 };
 }

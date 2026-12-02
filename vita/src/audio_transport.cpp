@@ -145,7 +145,7 @@ AudioTransport::Submit AudioTransport::submit(uint32_t h,const GuestMemory& m,ui
     if(std::any_of(frame.begin(),frame.end(),[](int16_t s){return s!=0;}))nonzero_.fetch_add(1,std::memory_order_relaxed);
     return Submit::ok;
 }
-void AudioTransport::mix_into(Frame* frames,unsigned count){
+unsigned AudioTransport::mix_into(Frame* frames,unsigned count){
     // Consume consecutive guest blocks with a single lock acquisition.
     // Saturate once per sample after all client contributions, preserving
     // the old mix order and zero-filling only the genuinely empty blocks.
@@ -181,6 +181,7 @@ void AudioTransport::mix_into(Frame* frames,unsigned count){
     }
     if(filled)mixed_.fetch_add(filled,std::memory_order_relaxed);
     if(count>filled)underruns_.fetch_add(count-filled,std::memory_order_relaxed);
+    return filled;
 }
 AudioTransport::Frame AudioTransport::mix(){
     Frame out;mix_into(&out,1);return out;
@@ -194,10 +195,16 @@ AudioTransport::Batch AudioTransport::mix_batch(){
 void AudioTransport::output_loop() noexcept {
 #ifdef __vita__
     using Clock=std::chrono::steady_clock;
+    AudioSinkCadence cadence;
     while(running_.load()){
         auto start=Clock::now();
-        alignas(64) auto frame=mix_batch();
-        if(sceAudioOutOutput(port_,frame.front().data())<0){++output_errors_;running_.store(false);break;}
+        alignas(64) Batch frame;
+        const unsigned filled=mix_into(frame.data(),output_batch);
+        batches_.fetch_add(1,std::memory_order_relaxed);
+        if(cadence.submit(filled)){
+            if(sceAudioOutOutput(port_,frame.front().data())<0){++output_errors_;running_.store(false);break;}
+            ++native_writes_;
+        }else ++idle_skips_;
         // Vita3K may accept buffers faster than real hardware. Do not
         // spin and drain the queues unpaced when output returns immediately.
         std::this_thread::sleep_until(start+std::chrono::microseconds(21333));

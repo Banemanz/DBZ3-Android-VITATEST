@@ -7,6 +7,19 @@ namespace vita_recomp::render {
 // proof of this scene's completion. Zero and missing slots never retire.
 // The renderer owns the region and may reset/reuse a slot only once
 // all currently submitted resource leases are retired.
+// Optional optimization, never a substitute for a real fence: a miss
+// must still enter the authoritative context finish path.
+class CompletionPollPolicy {
+    unsigned failures_=0,cooldown_=0;
+public:
+    static constexpr unsigned attempts=4,delay_us=250;
+    bool admit() noexcept {if(cooldown_){--cooldown_;return false;}return true;}
+    void record(bool hit) noexcept {
+        if(hit){failures_=0;return;}
+        if(++failures_>=3){cooldown_=120;failures_=0;}
+    }
+    unsigned cooldown()const noexcept{return cooldown_;}
+};
 template<unsigned Capacity> class CompletionFence {
     volatile uint32_t* words_=nullptr;
     std::array<uint32_t,Capacity> expected_{};

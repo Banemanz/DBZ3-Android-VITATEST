@@ -5,6 +5,15 @@
 #include <cstring>
 #include <stdexcept>
 #include <unordered_map>
+#if defined(VITA_RECOMP_TEST_NEON)
+#include <simde/arm/neon.h>
+#define VERTEX_NEON 1
+#define VERTEX_INTRIN(x) simde_##x
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#define VERTEX_NEON 1
+#define VERTEX_INTRIN(x) x
+#endif
 
 namespace vita_recomp::render {
 namespace {
@@ -251,7 +260,7 @@ ShaderUniforms shader_uniforms(const GpuRing& r,bool vertex){
     r.copy_shader_registers(0x4900,8,u.booleans.data());
     return u;
 }
-ShaderResult execute_program(const ShaderProgram& p,const ShaderBindings& bindings,uint32_t vertex_index,const ShaderVaryings* in){
+ShaderResult execute_program(const ShaderProgram& p,const ShaderBindings& bindings,uint32_t vertex_index,const ShaderVaryings* in,bool vertex_simd){
     if(p.requires_vertex_patch)throw std::invalid_argument("offline vertex shader needs runtime fetch patching");
     if(!bindings.uniforms)throw std::invalid_argument("shader uniforms missing");
     const auto& u=*bindings.uniforms;
@@ -340,7 +349,61 @@ ShaderResult execute_program(const ShaderProgram& p,const ShaderBindings& bindin
             };
             ShaderVec vec{};
             bool new_pred=predicate;int new_address=address;
-            if(maskv||(vop>=20&&vop<=27)||vop==29){
+            bool native_vector=false;
+#ifdef VERTEX_NEON
+            // Cortex-A9 SIMD is not a general VFP substitute: it uses
+            // fixed rounding/FTZ. Only normal, bounded inputs and exact
+            // zero are admitted; all exceptional cases retain the oracle.
+            // The caller checks FE_TONEAREST once for the immutable draw.
+            if(vertex_simd&&p.vertex&&maskv&&(vop==0||vop==1||vop==11||vop==15||vop==16||vop==17)){
+                const unsigned count=(vop==11||vop==17)?3:2;
+                // Only identity-swizzle operands take the direct NEON
+                // route. Nonidentity gathers would cost more than scalar.
+                // Reinterpret exponent bits without per-lane FP tests.
+                auto a=VERTEX_INTRIN(vdupq_n_f32)(0.f),b=a,c=a;
+                bool safe=true;
+                auto load=[&](unsigned n,auto& dest){
+                    const auto& source=sources[n];
+                    if(!source.values||source.swizzle)return false;
+                    auto v=VERTEX_INTRIN(vld1q_f32)(source.values->data());
+                    auto magnitude=VERTEX_INTRIN(vandq_u32)(VERTEX_INTRIN(vreinterpretq_u32_f32)(v),VERTEX_INTRIN(vdupq_n_u32)(0x7fffffffu));
+                    auto exp=VERTEX_INTRIN(vandq_u32)(magnitude,VERTEX_INTRIN(vdupq_n_u32)(0x7f800000u));
+                    auto range=VERTEX_INTRIN(vandq_u32)(VERTEX_INTRIN(vcgeq_u32)(exp,VERTEX_INTRIN(vdupq_n_u32)(80u<<23)),VERTEX_INTRIN(vcleq_u32)(exp,VERTEX_INTRIN(vdupq_n_u32)(185u<<23)));
+                    auto ok=VERTEX_INTRIN(vorrq_u32)(range,VERTEX_INTRIN(vceqq_u32)(magnitude,VERTEX_INTRIN(vdupq_n_u32)(0)));
+                    auto pair=VERTEX_INTRIN(vand_u32)(VERTEX_INTRIN(vget_low_u32)(ok),VERTEX_INTRIN(vget_high_u32)(ok));
+                    if((VERTEX_INTRIN(vget_lane_u32)(pair,0)&VERTEX_INTRIN(vget_lane_u32)(pair,1))!=UINT32_MAX)return false;
+                    if(source.absolute)v=VERTEX_INTRIN(vabsq_f32)(v);
+                    if(source.negative)v=VERTEX_INTRIN(vnegq_f32)(v);
+                    dest=v;return true;
+                };
+                safe=load(0,a)&&load(1,b)&&(count==2||load(2,c));
+                if(safe){
+                    auto z=VERTEX_INTRIN(vdupq_n_f32)(0.f);
+                    if(vop==0)VERTEX_INTRIN(vst1q_f32)(vec.data(),VERTEX_INTRIN(vaddq_f32)(a,b));
+                    else{
+                        auto product=VERTEX_INTRIN(vmulq_f32)(a,b);
+                        // Xenos mul returns +0 for either zero, even -0.
+                        auto zero=VERTEX_INTRIN(vorrq_u32)(VERTEX_INTRIN(vceqq_f32)(a,z),VERTEX_INTRIN(vceqq_f32)(b,z));
+                        product=VERTEX_INTRIN(vbslq_f32)(zero,z,product);
+                        if(vop==11)product=VERTEX_INTRIN(vaddq_f32)(product,c);
+                        VERTEX_INTRIN(vst1q_f32)(vec.data(),product);
+                        if(vop>=15){
+                            float total=0;
+                            const unsigned lanes=vop==15?4:vop==16?3:2;
+                            // Scalar accumulation order matches Xenos;
+                            // never NEON horizontal reassociation/FMA.
+                            for(unsigned j=0;j<lanes;++j)total+=vec[j];
+                            if(vop==17)total+=VERTEX_INTRIN(vgetq_lane_f32)(c,0);
+                            vec.fill(total);
+                        }
+                    }
+                    native_vector=true;
+                }
+            }
+#else
+            (void)vertex_simd;
+#endif
+            if(!native_vector&&(maskv||(vop>=20&&vop<=27)||vop==29)){
                 if(vop<=14){
                     // Ordinary component-wise operations have no side
                     // effects outside the vector export/write mask.

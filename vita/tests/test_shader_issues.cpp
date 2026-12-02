@@ -119,6 +119,31 @@ void scalar_liveness_cases(){
     }
     std::printf("M63 scalar liveness: 1024 conditional PS chains, dead transcendental and masks PASS\n");
 }
+void vertex_simd_cases(){
+    std::mt19937 rng(0x70);unsigned checked=0;
+    for(unsigned vop:{0u,1u,11u,15u,16u,17u})for(unsigned mask=1;mask<16;++mask){
+        for(unsigned n=0;n<256;++n){
+            // Explicit raw constant operands, swizzles and modifiers.
+            uint32_t a=62u|0x8000u|(mask<<16)|(50u<<26);
+            uint32_t b=(uint32_t(rng())&0x07ffffffu);
+            if(n&1)b&=0x07000000u; // direct identity-swizzle SIMD admission
+            uint32_t c=(vop<<24)|(1u<<16)|(2u<<8)|3u;
+            auto words=std::make_shared<const std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+                1u|(1u<<12),0x2000u,0u,a,b,c});
+            std::string error;auto p=decode_program(words,true,error);check(bool(p));
+            ShaderUniforms u;for(unsigned k=1;k<=3;++k)for(auto& x:u.values[k]){
+                if(n%7==0){uint32_t raw=rng();std::memcpy(&x,&raw,4);}
+                else x=float(int(rng()%257)-128)/16.f;
+            }
+            // Undefined NaN payload bits can differ by host SIMD lane
+            // order; the conservative admission must fall back for them.
+            ShaderBindings bind{&u};
+            check(equal(execute_program(*p,bind,0,nullptr,false),execute_program(*p,bind,0,nullptr,true)));
+            ++checked;
+        }
+    }
+    std::printf("VERTEX SIMD: %u matrix/vector ALU exact differential cases PASS\n",checked);
+}
 void float_fetch_cases(){
     // 4 native float layouts, all endian permutations and signed zeros.
     const unsigned lanes[]={0,1,3,2};
@@ -137,7 +162,7 @@ void float_fetch_cases(){
 }
 }
 int main(){
-    fetch_cases();float_fetch_cases();scalar_liveness_cases();
+    fetch_cases();float_fetch_cases();scalar_liveness_cases();vertex_simd_cases();
     std::mt19937 rng(1968);unsigned cases=0;
     for(bool vertex:{false,true}){
         for(unsigned n=0;n<256;++n){
@@ -184,7 +209,9 @@ int main(){
                 ShaderBindings binding{&u};
                 auto first=execute_program(*p,binding,trial,&in);
                 auto second=execute_program(original,binding,trial,&in);
-                check(equal(first,second));++cases;
+                check(equal(first,second));
+                if(vertex)check(equal(first,execute_program(*p,binding,trial,&in,true)));
+                ++cases;
             }
         }
     }

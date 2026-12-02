@@ -1,6 +1,7 @@
 #pragma once
 #include "xenos_shader.hpp"
 #include "xenos_fetch.hpp"
+#include "native_vertex_cache.hpp"
 namespace vita_recomp::render {
 // Window and screen scissor intersection; screen reset to 8192 is
 // a clipping bound, not the dimensions of the allocated render target.
@@ -40,6 +41,7 @@ public:
     size_t canonical_texture_bytes_saved()const noexcept{return canonical_saved_;}
     bool complete()const noexcept override{return !in_flight_&&frame_.draws.empty();}
     const char* failure_detail()const noexcept override{return error_.c_str();}
+    const NativeVertexCache& vertex_cache_stats()const noexcept{return vertex_cache_;}
     size_t shader_translations()const noexcept{return translations_;}
     size_t texture_decodes()const noexcept{return decodes_;}
     size_t resolved_texture_hits()const noexcept{return resolve_hits_;}
@@ -58,6 +60,7 @@ private:
     struct TextureCache {TextureFetch desc;RenderBuffer<uint8_t> bytes;std::shared_ptr<const Texture> texture;bool resolved=false;bool canonical=false;bool hot=false;uint64_t admission_stamp=0;};
     struct ProgramCache {GpuRing::Shader code;bool vertex;std::shared_ptr<const ShaderProgram> program;std::string error;};
     std::vector<ProgramCache> programs_;
+    NativeVertexCache vertex_cache_;
     std::shared_ptr<const ShaderProgram> cached_program(const GpuRing::Shader&,bool vertex);
     bool draw_programmable(const GpuRing&,const GpuRing::DrawPacket&);
     bool programmable_=false;

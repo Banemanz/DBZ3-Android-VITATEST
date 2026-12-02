@@ -39,11 +39,11 @@ OP = {("eq", ""): "==", ("eq", "!"): "!=", ("lt", ""): "<",
 # checkpoints. Comments may span between operations, but any non-code
 # token in the actual statement disqualifies it.
 WINDOW_LOAD = re.compile(
-    r"[ \t]*(?P<dst>ctx\.[rf](?:[0-9]|[12][0-9]|3[01])\.[us](?:32|64))\s*=\s*"
-    r"REX_LOAD_U(?P<bits>8|16|32|64)\(ctx\.(?P<base>r(?:[0-9]|[12][0-9]|3[01]))\.u32 \+ (?P<offset>-?\d+)\);[ \t]*")
+    r"[ \t]*(?P<dst>(?:ctx\.[rf](?:[0-9]|[12][0-9]|3[01])|temp)\.[us](?:32|64))\s*=\s*"
+    r"(?:(?P<cast>int(?:8|16|32|64)_t)\()?REX_LOAD_U(?P<bits>8|16|32|64)\(ctx\.(?P<base>r(?:[0-9]|[12][0-9]|3[01]))\.u32 \+ (?P<offset>-?\d+)\)(?(cast)\));[ \t]*")
 WINDOW_STORE = re.compile(
     r"[ \t]*REX_STORE_U(?P<bits>8|16|32|64)\(ctx\.(?P<base>r(?:[0-9]|[12][0-9]|3[01]))\.u32 \+ "
-    r"(?P<offset>-?\d+), (?P<value>ctx\.[rf](?:[0-9]|[12][0-9]|3[01])\.[us](?:8|16|32|64))\);[ \t]*")
+    r"(?P<offset>-?\d+), (?P<value>(?:ctx\.[rf](?:[0-9]|[12][0-9]|3[01])|temp)\.[us](?:8|16|32|64))\);[ \t]*")
 
 # A straight-line integer assignment cannot observe memory/guest scheduling.
 # Do not carry a token over a write to its base, or a call, branch, label,
@@ -51,6 +51,15 @@ WINDOW_STORE = re.compile(
 PURE_REG = r"ctx\.r(?:[0-9]|[12][0-9]|3[01])\.[us](?:8|16|32|64)"
 PURE_ATOM = rf"(?:{PURE_REG}|-?(?:0[xX][0-9a-fA-F]+|[0-9]+)(?:[uUlL]{{0,3}}))"
 PURE_ASSIGN = re.compile(rf"[ \t]*(?P<dst>{PURE_REG})\s*=\s*{PURE_ATOM}(?:\s*(?:[+&|^-])\s*{PURE_ATOM})?;[ \t]*")
+
+# The pinned emitter spills single-precision floating-point loads through
+# a local union and uses a separate conversion assignment. Keep the
+# conversion in place (including guest rounding), only reuse RAM lookup.
+FP_BRIDGE = re.compile(r"[ \t]*(?:ctx\.f(?:[0-9]|[12][0-9]|3[01])\.f64 = double\(temp\.f32\)|temp\.f32 = float\(ctx\.f(?:[0-9]|[12][0-9]|3[01])\.f64\));[ \t]*")
+LR_BRIDGE = re.compile(r"[ \t]*ctx\.lr = ctx\.r(?:[0-9]|[12][0-9]|3[01])\.u64;[ \t]*")
+
+def pure_bridge(line):
+    return PURE_ASSIGN.fullmatch(line) or FP_BRIDGE.fullmatch(line) or LR_BRIDGE.fullmatch(line)
 
 def window_rewrites(body, original):
     """Fuse >=3 RAM ops or adjacent homogeneous pairs; preserve fault order."""
@@ -60,7 +69,7 @@ def window_rewrites(body, original):
     def flush():
         nonlocal bridges
         pair = (len(run)==2 and run[0][3]==run[1][3] and
-                not body[run[0][1]:run[1][0]].strip())
+                all(not line.strip() or pure_bridge(line) for line in body[run[0][1]:run[1][0]].splitlines()))
         if len(run) >= 3 or pair:
             lo = min(int(m["offset"]) for _, _, m, _ in run)
             hi = max(int(m["offset"])+int(m["bits"])//8 for _, _, m, _ in run)
@@ -77,7 +86,10 @@ def window_rewrites(body, original):
                     if store:
                         changed.append(f"\tVITA_REX_MEM.window_store<{ty}>(vita_span, {delta}u, {ty}({m['value']}));")
                     else:
-                        changed.append(f"\t{m['dst']} = VITA_REX_MEM.window_load<{ty}>(vita_span, {delta}u);")
+                        value = f"VITA_REX_MEM.window_load<{ty}>(vita_span, {delta}u)"
+                        if m["cast"]:
+                            value = f"{m['cast']}({value})"
+                        changed.append(f"\t{m['dst']} = {value};")
                     pos = end
                 prologue = (f"\t{{ const auto vita_span = VITA_REX_MEM.aot_window(ctx.{run[0][2]['base']}.u32 + "
                             f"uint32_t({lo}), {hi-lo}u, ::vita_recomp::Access::{access});\n")
@@ -85,9 +97,9 @@ def window_rewrites(body, original):
                 stats["ram_windows"] += 1
                 if pair: stats["ram_window_pairs"] += 1
                 stats["ram_window_fp_raw_ops"] += sum(
-                    ("ctx.f" in (m["value"] if store else m["dst"])) for _,_,m,store in run)
+                    ("ctx.f" in (m["value"] if store else m["dst"]) or "temp." in (m["value"] if store else m["dst"])) for _,_,m,store in run)
                 stats["ram_window_operations"] += len(run)
-                stats["ram_window_bridged_assignments"] += sum(1 for a,b in zip(run,run[1:]) for line in body[a[1]:b[0]].splitlines() if PURE_ASSIGN.fullmatch(line))
+                stats["ram_window_bridged_assignments"] += sum(1 for a,b in zip(run,run[1:]) for line in body[a[1]:b[0]].splitlines() if pure_bridge(line))
                 stats["ram_window_page_walks_avoided"] += len(run)-1
         run.clear()
         bridges = 0
@@ -110,9 +122,9 @@ def window_rewrites(body, original):
             if not store and m["dst"].startswith("ctx."+m["base"]+"."):
                 flush()
         elif line.strip() or (original[pos:end].strip() and not original[pos:end].lstrip().startswith("//")):
-            pure=PURE_ASSIGN.fullmatch(body[pos:end])
+            pure=pure_bridge(body[pos:end])
             if (run and boundary and pure and bridges<12 and original[pos:end]==body[pos:end]
-                    and not pure["dst"].startswith("ctx."+run[-1][2]["base"]+".")):
+                    and not body[pos:end].lstrip().startswith("ctx."+run[-1][2]["base"]+".")):
                 bridges+=1
             else:
                 flush()

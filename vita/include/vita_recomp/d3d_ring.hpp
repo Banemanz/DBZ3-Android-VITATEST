@@ -15,10 +15,11 @@ inline std::optional<D3dRingReservation> plan_d3d_inline_ring(
     if(!device||device>UINT32_MAX-15344u||!bytes||(bytes&3)||!alignment||
        (alignment&(alignment-1))||alignment>65536u)return {};
     if(m.load<uint32_t>(device+13600))return {};
-    const auto cursor=m.load<uint32_t>(device+15320);
+    const auto window=m.aot_window(device+15308,36,Access::read);
+    const auto cursor=m.window_load<uint32_t>(window,12);
     if(!cursor)return {};
-    const auto end=m.load<uint32_t>(device+15312);
-    const auto epoch=m.load<uint32_t>(device+15324);
+    const auto end=m.window_load<uint32_t>(window,4);
+    const auto epoch=m.window_load<uint32_t>(window,16);
     const uint64_t start=(uint64_t(cursor)+alignment-1)&~uint64_t(alignment-1);
     const uint64_t next=start+bytes;
     if(next>end||start>UINT32_MAX||next>UINT32_MAX)return {};
@@ -36,29 +37,31 @@ inline std::optional<D3dRingReservation> plan_d3d_chunk(
         const GuestMemory& m,uint32_t device,uint32_t bytes){
     if(!device||device>UINT32_MAX-15344u||(bytes&3))return {};
     if(!bytes)bytes=56*4;
-    uint64_t cursor=m.load<uint32_t>(device+15320);
+    const auto window=m.aot_window(device+15308,36,Access::read);
+    uint64_t cursor=m.window_load<uint32_t>(window,12);
     if(!cursor){
         const auto initial=m.load<uint32_t>(device+48);
         if(!initial)return {};
         cursor=uint64_t(initial)+4;
     }
-    const auto limit=m.load<uint32_t>(device+15312);
-    const auto chunk=m.load<uint32_t>(device+15316)&~3u;
+    const auto limit=m.window_load<uint32_t>(window,4);
+    const auto chunk=m.window_load<uint32_t>(window,8)&~3u;
     const uint64_t begin=(cursor+31)&~uint64_t(31);
     const uint64_t requested_end=begin+std::max(bytes,chunk);
     if(begin>UINT32_MAX||requested_end>UINT32_MAX||begin>limit)return {};
     uint64_t end=std::min<uint64_t>(requested_end,limit);
     if(end-begin<bytes||end-begin>INT32_MAX||((end-begin)&3u))return {};
-    const auto base=m.load<uint32_t>(device+15308);
-    const auto secondary=m.load<uint32_t>(device+15328);
+    const auto base=m.window_load<uint32_t>(window,0);
+    const auto secondary=m.window_load<uint32_t>(window,20);
     if(secondary<base||secondary-base>INT32_MAX||
-       ((secondary-base)&~3u)>m.load<uint32_t>(device+15340))return {};
-    const auto epoch=m.load<uint32_t>(device+15324);
+       ((secondary-base)&~3u)>m.window_load<uint32_t>(window,32))return {};
+    const auto epoch=m.window_load<uint32_t>(window,16);
     // SDK's optional blocked frontier is meaningful only for its
     // current or immediately previous epoch. The latter still falls back.
-    const auto frontier=m.load<uint32_t>(device+13600);
+    const auto frontier_window=m.aot_window(device+13600,8,Access::read);
+    const auto frontier=m.window_load<uint32_t>(frontier_window,0);
     if(frontier){
-        const auto distance=m.load<uint32_t>(device+13604)-epoch;
+        const auto distance=m.window_load<uint32_t>(frontier_window,4)-epoch;
         if(distance==UINT32_MAX)return {};
         if(!distance&&frontier<end){
             end=frontier;

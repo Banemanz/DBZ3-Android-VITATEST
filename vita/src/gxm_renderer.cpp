@@ -194,6 +194,9 @@ class Renderer {
     bool notification_certified=false,notification_trial=false;
     bool depth_seed_certified=false;
     size_t notification_retired=0,notification_fallbacks=0,notification_issued=0,notification_scoped=0,scanout_scoped=0;
+    bool notification_poll_enabled=false;
+    CompletionPollPolicy notification_poll;
+    size_t notification_poll_tries=0,notification_poll_hits=0;
     bool graph_queue_enabled=false,graph_flight=false;
     // Independent fixed->graph admission is NOT a texture-feedback certificate.
     uint8_t fixed_graph_queue_mask=0;
@@ -771,6 +774,20 @@ public:
         if(notification_certified&&completion.completed(flight_count)){
             ++notification_retired;retire_scene();return;
         }
+        // A certified stamp is sufficient to retire exactly the same
+        // immutable resources. A short adaptive sleep (not a spin) can
+        // observe GPU completion without entering the heavier context
+        // finish path. Back off aggressively on backend misses.
+        if(notification_certified&&notification_poll_enabled&&notification_poll.admit()){
+            ++notification_poll_tries;
+            for(unsigned i=0;i<CompletionPollPolicy::attempts;++i){
+                sceKernelDelayThread(CompletionPollPolicy::delay_us);
+                if(completion.completed(flight_count)){
+                    notification_poll.record(true);++notification_poll_hits;++notification_retired;retire_scene();return;
+                }
+            }
+            notification_poll.record(false);
+        }
         if(notification_certified)++notification_fallbacks;
         ++full_waits;sceGxmFinish(ctx);retire_scene();
     }
@@ -975,6 +992,7 @@ public:
             for(auto& p:graph_cache)release_graph(*p);
             graph_cache.clear();
         }
+        notification_poll_enabled=notification_certified;
         if(log){std::fprintf(log,"GPU POOLED TEXTURE PROBE pass=%u\n",unsigned(pool_direct_enabled));std::fflush(log);}
         if(log){std::fprintf(log,"GPU NATIVE PROFILES clip_uv=%u alpha_cut=%u clip_alpha_cut=%u float_color=%u affine=%u clip_affine=%u dual_mask=%u affine_wide=%u clip_affine_wide=%u dual_flat_mask=%u combine_point=%u combine_point_flat=%u\n",
             unsigned(caps.clip_uv),unsigned(caps.alpha_cut),unsigned(caps.clip_alpha_cut),unsigned(caps.float_color),unsigned(caps.affine_texture),unsigned(caps.clip_affine_texture),unsigned(caps.texture_combine_mask),unsigned(caps.affine_wide),unsigned(caps.clip_affine_wide),unsigned(caps.texture_combine_flat_mask),unsigned(caps.texture_combine_point_mask),unsigned(caps.texture_combine_point_flat_mask));std::fflush(log);}
@@ -2100,7 +2118,7 @@ public:
         // Keep at most two actual target shapes inside a bounded CDRAM
         // budget. Small boot probes remain independent allocations.
         if(spec.width>=64&&spec.height>=64&&retired->bytes()<=idle_target_budget){
-            while(!idle_targets.empty()&&(idle_targets.size()>=2||idle_bytes()+retired->bytes()>idle_target_budget))
+            while(!idle_targets.empty()&&(idle_targets.size()>=3||idle_bytes()+retired->bytes()>idle_target_budget))
                 idle_targets.erase(idle_targets.begin());
             idle_targets.push_back(std::move(retired));
         }
@@ -2769,8 +2787,11 @@ public:
             return false;
         }
     }
-    // Approximate preview ONLY: if the full-resolution graph failed its
-    // oracle, independently compile and certify the smaller render target.
+    bool cached_graph_result(const NativeGraphPacket& packet){
+        try{return bool(find_pass(graph_replay,graph_replay_key(packet)));}
+        catch(const std::bad_alloc&){return false;}
+    }
+    // Approximate preview ONLY: independently compile and certify the smaller render target.
     // A reduced pipeline has a distinct width/height certification key.
     // Scratch is a private, nonoverlapping native target, never a guest
     // EDRAM owner. Return its immutable sampled lease, not a CPU copy.
@@ -2900,6 +2921,7 @@ public:
             unsigned(full_waits),unsigned(parked_targets),unsigned(unrelated_discards),unsigned(scoped_reads),unsigned(pending_scene));
         std::fprintf(log,"GPU FRAGMENT NOTIFY enabled=%u issued=%u retired=%u fallback=%u scoped=%u scanout_scoped=%u\n",
             unsigned(notification_certified),unsigned(notification_issued),unsigned(notification_retired),unsigned(notification_fallbacks),unsigned(notification_scoped),unsigned(scanout_scoped));
+        std::fprintf(log,"GPU NOTIFY POLL tries=%u hits=%u cooldown=%u\n",unsigned(notification_poll_tries),unsigned(notification_poll_hits),notification_poll.cooldown());
         std::fprintf(log,"GPU NATIVE GRID mask=%03x restores=%u bytes=%llu shader_views=%u shader_view_bytes=%llu\n",
             physical_grid_mask,unsigned(grid_restore_bindings),(unsigned long long)grid_restore_bytes,
             unsigned(shader_view_bindings),(unsigned long long)shader_view_bytes);
@@ -2949,7 +2971,7 @@ struct GxmBackend::Impl {
 #else
     unsigned preview_factor=0;
 #endif
-    size_t preview_draws=0,preview_gpu_attempts=0,preview_gpu_draws=0;
+    size_t preview_draws=0,preview_gpu_attempts=0,preview_gpu_draws=0,preview_expands=0,preview_early=0;
     size_t detached_batches=0,detached_draws=0,restore_elisions=0;
     size_t depth_seed_passes=0,depth_seed_rectangles=0,depth_seed_rejects=0;
     size_t native_draws=0,cpu_draws=0,transfers=0,uniform_seeds=0,frames=0,dual_draws=0,triple_draws=0,cpu_lowered=0,fast_clears=0,clip_draws=0,alpha_draws=0,msaa_draws=0;
@@ -3034,7 +3056,7 @@ struct GxmBackend::Impl {
                 unsigned(unsupported_draws),unsigned(profile_rejects),unsigned(depth_rejects),unsigned(avoided_reads),
                 (unsigned long long)lower_us,(unsigned long long)cpu_us,(unsigned long long)native_us,
                 unsigned(shadow.replay_hits()),unsigned(shadow.replay_misses()),unsigned(shadow.replay_bytes()),unsigned(lattice_draws),unsigned(depth_write_only),preview_factor,unsigned(preview_draws),(unsigned long long)preview_us);
-            std::fprintf(log,"GPU PREVIEW NATIVE attempts=%u passed=%u cpu_fallback=%u\n",unsigned(preview_gpu_attempts),unsigned(preview_gpu_draws),unsigned(preview_draws-preview_gpu_draws));
+            std::fprintf(log,"GPU PREVIEW NATIVE attempts=%u passed=%u cpu_fallback=%u expands=%u early=%u\n",unsigned(preview_gpu_attempts),unsigned(preview_gpu_draws),unsigned(preview_draws-preview_gpu_draws),unsigned(preview_expands),unsigned(preview_early));
             const auto& mc=material_cache.stats();
             std::fprintf(log,"GPU MATERIAL CACHE hits=%llu misses=%llu stores=%llu evictions=%llu bypass=%llu\n",
                 (unsigned long long)mc.hits,(unsigned long long)mc.misses,(unsigned long long)mc.stores,
@@ -3220,6 +3242,45 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
         }
         native.draws.clear();
     }
+    // Preview is deliberately approximate and opt-in. Execute complex
+    // native graphs at the requested reduced size BEFORE the exact shader
+    // consumes the frame, then expand with the native row scaler. No second
+    // GXM scene (or dependent feedback edge) is necessary for this tier.
+    auto try_preview=[&](size_t idx,bool allow_cpu)->bool{
+        uint32_t rw=0,rh=0;
+        auto reduced=postprocess_preview(frame,frame.draws[idx],spec.width,spec.height,b.preview_factor,rw,rh);
+        if(!reduced)return false;
+        PerfTimer timer{b.preview_us};
+        std::shared_ptr<const Texture> preview_image;
+        std::string reason;
+        for(bool packed:{true,false}){
+            if(auto packet=b.material_cache.compile(*reduced,reduced->draws.front(),rw,rh,&reason,true,packed)){
+                ++b.preview_gpu_attempts;
+                try{preview_image=b.renderer.try_preview_graph(spec,*packet,*reduced);}
+                catch(const NativeReadbackUnavailable&){}
+                catch(const std::bad_alloc&){}
+            }
+            if(preview_image)break;
+        }
+        const bool gpu=bool(preview_image);
+        if(!gpu){
+            if(!allow_cpu)return false;
+            ReferenceSurface small;
+            reference_submit(*reduced,small,rw,rh,false);
+            preview_image=std::make_shared<const Texture>(std::move(small.color));
+        }
+        // The full overwrite proof above guarantees all logical color
+        // samples are replaced. Preserve the independent depth journal.
+        Texture expanded;expanded.width=spec.width;expanded.height=spec.height;
+        expanded.rgba.resize(size_t(spec.width)*spec.height);
+        scanout_point_words(preview_image->pixels().data(),rw,rh,rw,expanded.rgba.data(),spec.width,spec.height,spec.width);
+        b.shadow.mark_full_native_color(spec);
+        b.shadow.adopt_native_color(spec,std::move(expanded));
+        b.cpu_written(spec,true,false);
+        ++b.preview_draws;b.preview_gpu_draws+=gpu;++b.preview_expands;b.preview_early+=!allow_cpu;
+        if(gpu)++b.native_draws;else ++b.cpu_draws;
+        return true;
+    };
     size_t first=0;
     while(first<plans.size()){
         if(plans[first]==NativeLower::invisible){++first;continue;}
@@ -3233,6 +3294,9 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
             if(!packet)packet=b.material_cache.compile(frame,original,spec.width,spec.height,&reason,true,false);
             if(packet){
                 ++b.graph_compiled;if(packet->dependent_reads)++b.graph_dep_compiled;auto state=b.find(spec);bool depth_valid=state!=b.native_targets.end()&&state->depth_valid;
+                if(b.preview_factor&&packet->dependent_reads>=4&&!b.renderer.cached_graph_result(*packet)&&try_preview(first,false)){
+                    ++first;continue;
+                }
                 bool accepted=b.renderer.try_graph(spec,*packet,depth_valid,frame,original);
                 if(!accepted&&std::any_of(packet->reads.begin(),packet->reads.end(),[](const auto& r){return bool(r.source);})){
                     auto fallback=b.material_cache.compile(frame,original,spec.width,spec.height,&reason,false);
@@ -3262,47 +3326,7 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
                 b.graph_rejections.push_back(reason);std::fprintf(log_,"GPU GRAPH FALLBACK %s\n",reason.c_str());std::fflush(log_);
             }
         }
-        if(b.preview_factor&&executable[first]==NativeLower::unsupported){
-            uint32_t rw=0,rh=0;
-            if(auto reduced=postprocess_preview(frame,frame.draws[first],spec.width,spec.height,b.preview_factor,rw,rh)){
-                PerfTimer timer{b.preview_us};
-                std::shared_ptr<const Texture> preview_image;
-                std::string preview_reason;
-                for(bool packed:{true,false}){
-                    if(auto packet=b.material_cache.compile(*reduced,reduced->draws.front(),rw,rh,&preview_reason,true,packed)){
-                        ++b.preview_gpu_attempts;
-                        try{preview_image=b.renderer.try_preview_graph(spec,*packet,*reduced);}
-                        catch(const NativeReadbackUnavailable&){/* exact reduced CPU fallback */}
-                        catch(const std::bad_alloc&){/* optional preview allocation */}
-                    }
-                    if(preview_image)break;
-                }
-                const bool native_preview=bool(preview_image);
-                if(!preview_image){
-                    ReferenceSurface small;
-                    reference_submit(*reduced,small,rw,rh,false);
-                    preview_image=std::make_shared<const Texture>(std::move(small.color));
-                }
-                auto upsample=texture_frame(std::move(preview_image));
-                upsample.draws.front().filter=Filter::linear;
-                auto state=b.find(spec);const bool cold=state==b.native_targets.end();
-                bool passed=true;
-                try{b.renderer.submit(spec,upsample,!cold,{},true);}
-                catch(const NativeReadbackUnavailable& e){
-                    if(cold)b.renderer.discard(spec);
-                    passed=false;
-                    if(log_)std::fprintf(log_,"GPU PREVIEW READBACK REJECT %s\n",e.what());
-                }
-                if(passed){
-                    if(cold)b.native_targets.push_back({{false,true,false},spec});
-                    else state->native_written(false);
-                    // Full opaque color: no previous color or depth consumed.
-                    b.shadow.mark_full_native_color(spec);
-                    ++b.preview_draws;b.preview_gpu_draws+=native_preview;++b.native_draws;
-                    ++first;continue;
-                }
-            }
-        }
+        if(b.preview_factor&&executable[first]==NativeLower::unsupported&&try_preview(first,true)){++first;continue;}
         // Isolate exact depth-only operations before mixing with color
         // draws: a compact metadata operation must not create a fake
         // GXM color producer/readback. Complex depth work stays native.

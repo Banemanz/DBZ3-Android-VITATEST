@@ -1,6 +1,7 @@
 #include "vita_recomp/xenos_draw.hpp"
 #include "vita_recomp/edram.hpp"
 #include <algorithm>
+#include <cfenv>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -307,6 +308,7 @@ void XenosDrawBridge::cache_texture(const TextureFetch& desc,const uint8_t* byte
 }
 void XenosDrawBridge::trim_optional_caches() noexcept{
     projection_views_.clear();
+    vertex_cache_.clear();
     // Both exact raw bytes and decoded pixels can live outside the
     // C++ heap; evict only entries consuming significant heap memory.
     // Shader programs remain bounded by their independent LRU limits.
@@ -395,6 +397,7 @@ bool XenosDrawBridge::draw_programmable(const GpuRing& ring,const GpuRing::DrawP
         if(!(raster==default_viewport(width_,height_)))d.viewport=raster;
         d.depth_clamp=viewport.clip_disabled;
         auto indices=ring.indices(packet);
+        if(indices.empty())throw std::invalid_argument("empty programmable vertex indices");
         auto limits=std::minmax_element(indices.begin(),indices.end());
         uint32_t lo=*limits.first,hi=*limits.second;
         if(hi-lo>=max_vertices)throw std::invalid_argument("programmable vertex span");
@@ -419,9 +422,10 @@ bool XenosDrawBridge::draw_programmable(const GpuRing& ring,const GpuRing::DrawP
             index=uint32_t(id);
         }
         verts.resize(unique.size());
+        const bool simd=std::fegetround()==FE_TONEAREST;
         auto run_vertices=[&](size_t first,size_t last){
             for(size_t i=first;i<last;++i){
-                auto r=execute_program(*vs,bindings,unique[i]);
+                auto r=execute_program(*vs,bindings,unique[i],nullptr,simd);
                 if(r.position_mask!=15)throw std::invalid_argument("incomplete vertex position export");
                 auto v=r.vertex;
                 v.position=viewport.lower(v.position,width_,height_);
@@ -432,7 +436,23 @@ bool XenosDrawBridge::draw_programmable(const GpuRing& ring,const GpuRing::DrawP
         // Skinning and model vertex work scales with program length.
         // Small (title/UI) quads stay on the calling thread.
         const size_t threshold=std::max<size_t>(96,8192/std::max<size_t>(1,vs->ops.size()));
-        native_parallel_ranges(unique.size(),threshold,run_vertices);
+        std::vector<NativeVertexCache::Stream> resources;
+        for(unsigned j=0;j<streams.size();++j)if(streams[j].bytes)resources.push_back({j,streams[j].desc,streams[j].bytes});
+        std::array<uint32_t,10> transform{width_,height_,viewport.control,unsigned(viewport.clip_disabled)|(unsigned(viewport.dx_depth)<<1)};
+        unsigned at=4;
+        for(float value:{viewport.guest.xs,viewport.guest.xo,viewport.guest.ys,viewport.guest.yo,viewport.guest.zs,viewport.guest.zo})
+            std::memcpy(&transform[at++],&value,sizeof(value));
+        NativeVertexCache::Key key{vs,uniforms,unique,resources,transform,{}};
+        const bool env_valid=std::fegetenv(&key.environment)==0;
+        const auto* cached=env_valid?vertex_cache_.lookup(key):nullptr;
+        if(cached)verts=*cached;
+        else{
+            native_parallel_ranges(unique.size(),threshold,run_vertices);
+            // Do not elide observable host FP-environment changes.
+            std::fenv_t after{};
+            if(env_valid&&std::fegetenv(&after)==0&&!std::memcmp(&after,&key.environment,sizeof(after)))
+                try{vertex_cache_.remember(key,verts);}catch(const std::bad_alloc&){}
+        }
         std::vector<uint32_t> expanded;
         const bool line=packet.primitive==2||packet.primitive==3||packet.primitive==12;
         if(line){

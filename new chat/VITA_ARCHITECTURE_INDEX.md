@@ -316,3 +316,5 @@ counter deltas; exact native device parity and FPS still unmeasured.
 - [M68 Native movie and ARMv7 batch](M68_NATIVE_MOVIE_AND_ARMV7_BATCH.md)
 
 - [M69 Exact graph replay and ring mode 2](M69_EXACT_GRAPH_REPLAY_AND_RING_MODE2.md)
+
+- [M70 Broad native runtime pass](M70_BROAD_NATIVE_RUNTIME_PASS.md)

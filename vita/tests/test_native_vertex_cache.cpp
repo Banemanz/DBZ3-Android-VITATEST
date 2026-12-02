@@ -1,0 +1,40 @@
+#include "vita_recomp/native_vertex_cache.hpp"
+#include "vita_recomp/movie_queue.hpp"
+#include "vita_recomp/completion_fence.hpp"
+#include <cassert>
+#include <thread>
+#include <cstdio>
+using namespace vita_recomp;
+using namespace vita_recomp::render;
+int main(){
+    NativeVertexCache c;
+    auto program=std::make_shared<ShaderProgram>();program->vertex=true;program->ops.resize(16);
+    ShaderUniforms u;std::vector<uint32_t> indices(64);
+    std::vector<uint8_t> bytes(4096);
+    std::vector<NativeVertexCache::Stream> resources{{0,{0x10000,4096,2},bytes.data()}};
+    std::vector<ShaderVertex> vertices(64);
+    NativeVertexCache::Key key{program,u,indices,resources,{},{}};
+    assert(!c.lookup(key));c.remember(key,vertices);
+    for(unsigned i=0;i<480;++i)assert(c.lookup(key));
+    assert(c.vertices_avoided==480*64);
+    bytes[4095]=1;assert(!c.lookup(key));bytes[4095]=0;
+    u.values[511][3]=-0.f;assert(!c.lookup(key));u.values[511][3]=0.f;
+    indices[63]=4;assert(!c.lookup(key));indices[63]=0;
+    resources[0].desc.endian=0;assert(!c.lookup(key));resources[0].desc.endian=2;
+    key.viewport[9]=1;assert(!c.lookup(key));key.viewport[9]=0;
+    assert(c.lookup(key));c.clear();assert(!c.lookup(key));
+    resources[0].desc.bytes=NativeVertexCache::max_input+1;assert(!c.admissible(key));assert(!c.lookup(key));
+    std::printf("VERTEX CACHE: 480 repeated meshes -> %zu vertex evaluations avoided; changed bytes, constants, indices, endian and viewport rejected\n",c.vertices_avoided);
+    MovieBufferQueue<3> q;std::array<unsigned,3> frame{};
+    std::thread producer([&]{for(unsigned i=0;i<480;++i){auto slot=q.acquire();assert(slot);frame[*slot]=i;assert(q.publish(*slot));}q.finish();});
+    std::optional<unsigned> displayed;unsigned n=0;
+    while(!q.drained()){auto slot=q.take();if(!slot){std::this_thread::yield();continue;}assert(frame[*slot]==n++);if(displayed){assert(*displayed!=*slot);q.release(*displayed);}displayed=slot;}
+    producer.join();assert(n==480);if(displayed)q.release(*displayed);
+    MovieBufferQueue<2> stop;auto a=stop.acquire(),b=stop.acquire();assert(a&&b&&stop.publish(*a)&&stop.publish(*b));
+    std::thread blocked([&]{assert(!stop.acquire());});stop.stop();blocked.join();
+    CompletionPollPolicy p;
+    for(unsigned i=0;i<3;++i){assert(p.admit());p.record(false);}
+    for(unsigned i=0;i<120;++i)assert(!p.admit());
+    assert(p.admit());p.record(true);assert(p.admit());p.record(false);assert(p.admit());p.record(true);
+    std::puts("MOVIE FIFO: 480 ordered frames, front lease and blocked cancellation PASS; bounded completion polling backoff PASS");
+}

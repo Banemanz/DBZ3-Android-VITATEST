@@ -91,6 +91,14 @@ int main(){
     assert(!b.ready(b1)&&b.submit(b1,mem,p)==AudioTransport::Submit::full);
     (void)b.mix_batch();assert(b.queued(b1)==AudioTransport::queue_limit-AudioTransport::output_batch);
     assert(b.remove_client(b1)&&b.submissions(b1)==0);
+    // 480 entirely empty ticks use one actual native silence buffer.
+    // Submitted blocks always pass, including real silent PCM.
+    AudioSinkCadence cadence;unsigned writes=0;
+    for(unsigned i=0;i<480;++i)writes+=cadence.submit(0);
+    assert(writes==1);
+    assert(cadence.submit(1)&&cadence.submit(4)&&cadence.submit(0)&&!cadence.submit(0));
+    assert(cadence.submit(1)&&cadence.submit(0));
+    std::puts("AUDIO IDLE 480 empty batches -> 1 native silence submission; real queued blocks preserved");
     using Clock=std::chrono::steady_clock;
     uint32_t checksum=0;
     auto measure=[&](auto fun,unsigned count){

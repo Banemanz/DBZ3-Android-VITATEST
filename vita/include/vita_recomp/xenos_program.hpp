@@ -82,7 +82,7 @@ struct ShaderBindings {
     ShaderVec (*texture_fetch)(const void*,unsigned,float,float,int,int,bool,float,float)=nullptr;
 };
 ShaderResult execute_program(const ShaderProgram&,const ShaderBindings&,uint32_t vertex_index=0,
-                            const ShaderVaryings* interpolators=nullptr);
+                            const ShaderVaryings* interpolators=nullptr,bool vertex_simd=false);
 // Per-draw compiled scalar expression graph. Only values contributing to
 // a color export (plus executed texture reads) are evaluated. Uniforms,
 // source swizzles, constant/boolean control flow and overwritten ALU

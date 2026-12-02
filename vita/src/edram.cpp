@@ -1225,6 +1225,8 @@ bool EdramBridge::present(const GpuRing& r,uint32_t physical,uint32_t w,uint32_t
         const auto lazy=r.deferred_stats();
         std::fprintf(log_,"GPU TEX WORKING SET entries=%u evictions=%u bytes=%u hot_hits=%u\n",
             unsigned(pending_.cached_texture_count()),unsigned(pending_.texture_evictions()),unsigned(pending_.cached_texture_bytes()),unsigned(pending_.texture_protected_hits()));
+        const auto& vertex=pending_.vertex_cache_stats();
+        std::fprintf(log_,"GPU VERTEX CACHE hits=%u misses=%u bypass=%u vertices_avoided=%u\n",unsigned(vertex.hits),unsigned(vertex.misses),unsigned(vertex.bypasses),unsigned(vertex.vertices_avoided));
         std::fprintf(log_,"GPU RGBA CANONICAL hits=%u raw_bytes_avoided=%u\n",unsigned(pending_.canonical_texture_hits()),unsigned(pending_.canonical_texture_bytes_saved()));
         std::fprintf(log_,"GPU RESOLVE PROJECTION installed=%llu replaced=%llu materialized=%llu hits=%llu pending=%u bytes=%llu\n",
             (unsigned long long)lazy.installed,(unsigned long long)lazy.replaced,(unsigned long long)lazy.materialized,

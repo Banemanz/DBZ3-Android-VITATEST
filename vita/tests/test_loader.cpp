@@ -3023,6 +3023,32 @@ int main(int argc,char** argv){
                 if(reduced){
                     start=std::chrono::steady_clock::now();
                     auto pixels=reference_draw(*reduced,rw,rh);
+                    auto reduced_graph=compile_native_graph(*reduced,reduced->draws.front(),rw,rh);
+                    check(reduced_graph&&reduced_graph->width==rw&&reduced_graph->height==rh,
+                          "M70 reduced nine-tap graph compiles at its actual reduced extent");
+                    Texture expanded;expanded.width=640;expanded.height=480;expanded.rgba.resize(640*480);
+                    scanout_point_words(pixels.data(),rw,rh,rw,expanded.rgba.data(),640,480,640);
+                    bool exact_expand=true;
+                    for(unsigned y=0;y<480;++y)for(unsigned x=0;x<640;++x)
+                        exact_expand&=expanded.rgba[y*640+x]==pixels[(y/4)*rw+x/4];
+                    check(exact_expand,"M70 no second GXM scene: native row expansion matches nearest oracle");
+                    // Exercise the exact shadow publication used by preview,
+                    // including independent depth and all four MSAA samples.
+                    const TargetSpec ms{0,100,64,64,64,2};
+                    ReferenceTargetRenderer preview(true);
+                    preview.restore_edram_target(ms);
+                    preview.clear_depth(ms,.25f,17);
+                    auto before=preview.resolve_samples(ms,0,true)->rgba;
+                    Texture small_image;small_image.width=64;small_image.height=64;small_image.rgba.resize(64*64);
+                    scanout_point_words(pixels.data(),rw,rh,rw,small_image.rgba.data(),64,64,64);
+                    auto expected=small_image.rgba;
+                    preview.mark_full_native_color(ms);
+                    preview.adopt_native_color(ms,std::move(small_image));
+                    bool all=preview.all_color_samples_written(ms)&&preview.resolve_samples(ms,0,true)->rgba==before;
+                    for(uint8_t sample:{0,1,2,3,4,5,6})all&=preview.resolve_samples(ms,sample,false)->rgba==expected;
+                    preview.discard(ms);preview.restore_edram_target(ms);
+                    all&=preview.snapshot(ms).rgba==expected&&preview.resolve_samples(ms,0,true)->rgba==before;
+                    check(all,"M70 reduced result publication preserves all MSAA samples, depth/stencil and rebind");
                     auto small=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
                     std::printf("BENCH M40 nine-tap nonuniform oracle=%lld us batch=%lld us reduced=%lld us\n",(long long)slow,(long long)quick,(long long)small);
                     if(argc>1){std::ofstream ppm(std::string(argv[1])+".m40-preview.ppm",std::ios::binary);

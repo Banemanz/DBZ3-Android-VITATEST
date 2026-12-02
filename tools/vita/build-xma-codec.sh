@@ -13,11 +13,15 @@ git -C "$SRC" archive "$PIN" | tar -x -C "$OUT/source"
 rm -f "$OUT/source/config.h"
 cd "$OUT/build"
 FLAGS=()
+ASM_FLAGS=(--disable-asm)
 CFLAGS="-Wno-error=incompatible-pointer-types"
 if [[ "${1:-vita}" == vita ]]; then
     : "${VITASDK:?Path to VitaSDK}"
     FLAGS=(--target-os=none --arch=arm --cpu=cortex-a9 --cross-prefix="$VITASDK/bin/arm-vita-eabi-" --enable-cross-compile)
     CFLAGS+=" -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -fno-short-enums"
+    # Explicit experimental tier for the pinned decoder. Default remains
+    # portable until actual device-side differential tests certify it.
+    if [[ "${VITA_XMA_ARM_ASM:-0}" == 1 ]]; then ASM_FLAGS=(--enable-asm --enable-neon); fi
 elif [[ "${1:-vita}" != host ]]; then
     echo "usage: $0 [vita|host]" >&2; exit 2
 fi
@@ -29,7 +33,7 @@ fi
 "$OUT/source/configure" "${FLAGS[@]}" --disable-everything --disable-programs --disable-doc \
     --disable-network --disable-autodetect "${MOVIE_FLAGS[@]}" --disable-avdevice \
     --disable-swscale --disable-swresample --disable-avfilter --enable-decoder=xmaframes \
-    --disable-asm --disable-pthreads --disable-iconv --disable-zlib --disable-debug \
+    "${ASM_FLAGS[@]}" --disable-pthreads --disable-iconv --disable-zlib --disable-debug \
     --extra-cflags="$CFLAGS"
 make -j"${VITA_BUILD_JOBS:-4}"
 printf 'VITA_XMA_FFMPEG=%s\n' "$OUT/build"

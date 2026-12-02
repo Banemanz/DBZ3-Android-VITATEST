@@ -99,13 +99,41 @@ class StaticAotTests(unittest.TestCase):
         self.assertEqual(stats["ram_window_operations"],2)
         self.assertIn("ctx.f1.u64",result)
 
+    def test_float_temp_signed_and_link_register_windows(self):
+        fragment = """    temp.u32 = REX_LOAD_U32(ctx.r3.u32 + 0);
+    ctx.f0.f64 = double(temp.f32);
+    temp.f32 = float(ctx.f0.f64);
+    REX_STORE_U32(ctx.r3.u32 + 4, temp.u32);
+    ctx.r9.s64 = int16_t(REX_LOAD_U16(ctx.r3.u32 + 8));
+    ctx.lr = ctx.r9.u64;
+    ctx.r11.s64 = int32_t(REX_LOAD_U32(ctx.r3.u32 + 12));
+"""
+        transformed,stats=opt.rewrite(HEAD+fragment+"}\n")
+        self.assertEqual(stats["ram_window_operations"],4)
+        self.assertIn("int16_t(VITA_REX_MEM.window_load<uint16_t>",transformed)
+        self.assertIn("int32_t(VITA_REX_MEM.window_load<uint32_t>",transformed)
+        self.assertIn("temp.u32 = VITA_REX_MEM.window_load<uint32_t>",transformed)
+        self.assertIn("ctx.f0.f64 = double(temp.f32);",transformed)
+        self.assertIn("ctx.lr = ctx.r9.u64;",transformed)
+        for barrier in ("ctx.fpscr.disableFlushMode();", "loc_82000004:", "ctx.r3.u64 = 0;", "unknown(ctx);"):
+            single="    temp.u32 = REX_LOAD_U32(ctx.r3.u32 + 0);\n"
+            orig=HEAD+single+"    "+barrier+"\n"+single+"}\n"
+            self.assertEqual(opt.rewrite(orig)[0],orig)
+
     @unittest.skipUnless(shutil.which("g++"), "native compiler required")
     def test_compiled_ram_window(self):
         source="""DEFINE_REX_FUNC(fixture) {
+    Reg temp{};
     ctx.f1.u64 = REX_LOAD_U64(ctx.r2.u32 + 0);
     ctx.f2.u64 = REX_LOAD_U64(ctx.r2.u32 + 8);
     REX_STORE_U64(ctx.r2.u32 + 16, ctx.f2.u64);
     REX_STORE_U64(ctx.r2.u32 + 24, ctx.f1.u64);
+    temp.u32 = REX_LOAD_U32(ctx.r2.u32 + 32);
+    ctx.f1.f64 = double(temp.f32);
+    temp.f32 = float(ctx.f1.f64);
+    REX_STORE_U32(ctx.r2.u32 + 36, temp.u32);
+    ctx.r5.s64 = int16_t(REX_LOAD_U16(ctx.r2.u32 + 40));
+    ctx.lr = ctx.r5.u64;
     ctx.r4.u64 = REX_LOAD_U32(ctx.r1.u32 + -8);
     ctx.r4.u64 = ctx.r4.u64 + 17;
     REX_STORE_U16(ctx.r1.u32 + 3, ctx.r4.u32);
@@ -114,20 +142,22 @@ class StaticAotTests(unittest.TestCase):
 }
 """
         transformed, stats=opt.rewrite(source)
-        self.assertEqual(stats["ram_window_operations"],8)
-        self.assertEqual(stats["ram_window_bridged_assignments"],1)
+        self.assertEqual(stats["ram_window_operations"],11)
+        self.assertEqual(stats["ram_window_bridged_assignments"],3)
         root=pathlib.Path(__file__).resolve().parents[2]
         prelude=r"""
 #include "vita_recomp/guest_memory.hpp"
 #include <random>
 #include <cstdio>
 using namespace vita_recomp;
-union Reg { uint64_t u64; uint32_t u32; };
-struct Context { Reg r1,r4,r5,r2,f1,f2; };
+union Reg { uint64_t u64; uint32_t u32; int64_t s64; double f64; float f32; };
+struct Context { Reg r1,r4,r5,r2,f1,f2; uint64_t lr=0; };
 #define DEFINE_REX_FUNC(name) void name(Context& ctx, GuestMemory* base)
 #define VITA_REX_MEM (*base)
 #define REX_LOAD_U32(a) base->load<uint32_t>(uint32_t(a))
 #define REX_LOAD_U64(a) base->load<uint64_t>(uint32_t(a))
+#define REX_LOAD_U16(a) base->load<uint16_t>(uint32_t(a))
+#define REX_STORE_U32(a,v) base->store<uint32_t>(uint32_t(a),uint32_t(v))
 #define REX_STORE_U16(a,v) base->store<uint16_t>(uint32_t(a),uint16_t(v))
 #define REX_STORE_U64(a,v) base->store<uint64_t>(uint32_t(a),uint64_t(v))
 """

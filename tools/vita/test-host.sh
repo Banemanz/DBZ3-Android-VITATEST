@@ -93,6 +93,24 @@ fi
 # Decode vertex/fragment ALU operands once; compare bitwise against
 # dynamic issue decoding for diverse source/relative address encodings.
 "$CXX" "${FLAGS[@]}" "${OBJECTS[@]}" vita/tests/test_shader_issues.cpp "${CODEC_LIBS[@]}" -o "$OUT/test-shader-issues"
+# The native vector ALU and cinematic integer SIMD paths are compiled
+# through SIMDe on Linux so exceptional operands exercise the exact fallback.
+if [[ -n "${VITA_REXSDK:-}" ]]; then
+    "$CXX" "${FLAGS[@]}" -DVITA_RECOMP_TEST_NEON -ffp-contract=off -c vita/src/xenos_program.cpp -o "$OUT/xenos-program-neon.o"
+    SHADER_NEON_OBJECTS=()
+    for obj in "${OBJECTS[@]}"; do
+        if [[ "$obj" == */xenos_program.cpp.o ]]; then SHADER_NEON_OBJECTS+=("$OUT/xenos-program-neon.o")
+        else SHADER_NEON_OBJECTS+=("$obj"); fi
+    done
+    "$CXX" "${FLAGS[@]}" "${SHADER_NEON_OBJECTS[@]}" vita/tests/test_shader_issues.cpp "${CODEC_LIBS[@]}" -o "$OUT/test-shader-issues-neon"
+    "$OUT/test-shader-issues-neon"
+    "$CXX" "${FLAGS[@]}" -DVITA_RECOMP_TEST_NEON vita/tests/test_movie_pixels.cpp -o "$OUT/test-movie-pixels"
+else
+    "$CXX" "${FLAGS[@]}" vita/tests/test_movie_pixels.cpp -o "$OUT/test-movie-pixels"
+fi
+"$OUT/test-movie-pixels"
+"$CXX" "${FLAGS[@]}" vita/tests/test_native_vertex_cache.cpp -o "$OUT/test-native-vertex-cache"
+"$OUT/test-native-vertex-cache"
 "$OUT/test-shader-issues"
 # Stress the exact texture-cache working set in the bridge, plus the
 # independent scalar oracle. Exercise the Cortex-A9 NEON row implementation

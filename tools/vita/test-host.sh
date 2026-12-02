@@ -14,7 +14,7 @@ if [[ -n "${VITA_REXSDK:-}" ]]; then
     EXTRA_SOURCES=(vita/tests/real_pch_fixture.cpp vita/src/kernel_exports.cpp)
     FLAGS+=(-I "$OUT" -std=c++23 -DVITA_RECOMP_REAL_CONTEXT -isystem "$OUT/sdk-headers" -isystem "$VITA_REXSDK/thirdparty/simde")
 else
-    FLAGS+=(-std=c++17)
+    FLAGS+=(-std=c++23)
 fi
 CODEC_LIBS=()
 if [[ -n "${VITA_XMA_FFMPEG:-}" ]]; then

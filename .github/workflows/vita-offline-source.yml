@@ -1,0 +1,43 @@
+name: Vita offline source recovery
+on:
+  workflow_dispatch:
+  push:
+    branches: ['vita/armv7-runtime']
+    paths: ['.github/workflows/vita-offline-source.yml']
+permissions:
+  contents: read
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Assemble source-only recovery kit
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/recovery"
+          mkdir -p "$root/project" "$root/deps"
+          # All inputs are tracked, source-only files. No owner media is used.
+          git archive HEAD vita tools/vita app/src/main/cpp/loader 'new chat' README.md | tar -x -C "$root/project"
+          git rev-parse HEAD > "$root/project/SOURCE_COMMIT"
+          git clone --depth 1 --branch v0.10.0 https://github.com/rexglue/rexglue-sdk.git "$root/deps/rexglue"
+          git -C "$root/deps/rexglue" checkout --detach f5337cdc947ff6d4c4196737e2c807a48f2a1fc2
+          git -C "$root/deps/rexglue" submodule update --init --depth 1 thirdparty/simde thirdparty/libmspack thirdparty/FFmpeg
+          test "$(git -C "$root/deps/rexglue/thirdparty/FFmpeg" rev-parse HEAD)" = 0604b464c7cb4ebc94940cf1f324a3b26b87717c
+          git clone https://github.com/xerpi/libvita2d.git "$root/deps/libvita2d"
+          git -C "$root/deps/libvita2d" checkout --detach a8f15ab09d5233f0a4e4ad0e8f6ade0da888cbed
+          # Preserve dependency Git metadata for existing revision checks and git archive.
+          tar -czf "$RUNNER_TEMP/VitaOfflineSource.tar.gz" -C "$root" .
+          cd "$RUNNER_TEMP"
+          sha256sum VitaOfflineSource.tar.gz > VitaOfflineSource.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VitaOfflineSource
+          path: |
+            ${{ runner.temp }}/VitaOfflineSource.tar.gz
+            ${{ runner.temp }}/VitaOfflineSource.sha256
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7

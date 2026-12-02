@@ -48,6 +48,15 @@ if [[ -n "${VITA_XMA_FFMPEG:-}" ]]; then
     "$BIN/arm-vita-eabi-g++" -std=c++17 -O2 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
       -fno-short-enums -ffp-contract=off -frounding-math -Wno-deprecated-declarations -I vita/include -isystem "$ff" -isystem "$ff/src" \
       -c vita/src/xma_codec.cpp -o "$OUT/xma-codec.o"
+    if [[ "${VITA_NATIVE_MOVIE:-0}" == 1 ]]; then
+        test -f "$ff/libavformat/libavformat.a"
+        "$BIN/arm-vita-eabi-g++" -std=c++17 -O2 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
+          -fno-short-enums -Wno-deprecated-declarations -I vita/include -isystem "$ff" -isystem "$ff/src" \
+          -c vita/src/movie_codec.cpp -o "$OUT/movie-codec.o"
+        FLAGS+=(-DVITA_RECOMP_NATIVE_MOVIE)
+        EXTRA_SOURCES+=("$OUT/movie-codec.o" vita/src/movie_probe.cpp)
+        EXTRA_LIBS+=("$ff/libavformat/libavformat.a")
+    fi
     FLAGS+=(-DVITA_RECOMP_XMA_CODEC)
     EXTRA_SOURCES+=("$OUT/xma-codec.o")
     EXTRA_LIBS+=(-Wl,--no-enum-size-warning "$ff/libavcodec/libavcodec.a" "$ff/libavutil/libavutil.a" -lm)

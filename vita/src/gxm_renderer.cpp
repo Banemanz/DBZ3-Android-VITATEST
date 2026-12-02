@@ -198,7 +198,7 @@ class Renderer {
     // Independent fixed->graph admission is NOT a texture-feedback certificate.
     uint8_t fixed_graph_queue_mask=0;
     size_t fixed_graph_queued=0;
-    bool fixed_queue_enabled=false,fixed_queue_preserve_enabled=false;
+    bool fixed_queue_enabled=false,fixed_queue_preserve_enabled=false,detached_depth_certified=false;
     size_t fixed_queued=0,fixed_queue_oversize=0,fixed_queue_alloc_fail=0;
     // Two optional extra streams; slot zero reuses the existing serial
     // stream. Cap each extra slot at 1 MiB (rounded vertex/index storage).
@@ -297,31 +297,60 @@ class Renderer {
     // Alias lifetime stays entirely inside this renderer/context. A CPU
     // Texture can outlive it and always remains usable by the upload path.
     std::vector<NativeAlias> aliases;
-    // At most two immutable pass results, one per pipeline family.
-    // Storage pins keep the old color generation safe even while EDRAM
-    // changes logical ownership; the cache never retains input textures.
+    // Alternating physical render targets formerly evicted each other's
+    // exact pass result on every miss. Keep a small associative cache,
+    // bounded independently of the texture/cache/EDRAM budgets.
     struct PassReplay {
         NativePassKey key;
         std::shared_ptr<Block> storage;
         std::shared_ptr<const Texture> captured;
+        uint64_t last=0;
     };
-    std::optional<PassReplay> graph_replay,fixed_replay;
+    using PassCache=std::vector<PassReplay>;
+    PassCache graph_replay,fixed_replay;
+    uint64_t pass_clock=0;
     size_t graph_replays=0,fixed_replays=0,pass_captures=0;
     size_t graph_validation_draws=0,graph_flat_validations=0,graph_challenges=0,graph_challenge_passes=0;
-    static constexpr size_t pass_limit=2*1024*1024;
-    bool replay_color(NativeTarget& t,const std::optional<PassReplay>& pass){
+    static constexpr size_t pass_limit=2*1024*1024,pass_budget=6*1024*1024;
+    size_t pass_bytes()const noexcept{
+        size_t bytes=0;for(auto* c:{&graph_replay,&fixed_replay})for(auto& p:*c)bytes+=p.storage->bytes;
+        return bytes;
+    }
+    PassReplay* find_pass(PassCache& cache,const std::optional<NativePassKey>& key){
+        if(!key)return nullptr;
+        auto i=std::find_if(cache.begin(),cache.end(),[&](const auto& p){return p.key==*key;});
+        if(i==cache.end())return nullptr;
+        i->last=++pass_clock;return &*i;
+    }
+    bool replay_color(NativeTarget& t,const PassReplay* pass){
         if(!pass)return false;
         for(unsigned i=0;i<t.storage.size();++i)if(t.storage[i]==pass->storage&&t.gpu_written[i]&&t.readback_primed[i]){
             t.current=i;t.valid=true;return true;
         }
         return false;
     }
-    void store_pass(std::optional<PassReplay>& pass,NativePassKey key,NativeTarget& t){
+    void store_pass(PassCache& cache,NativePassKey key,NativeTarget& t){
         auto storage=t.storage[t.current];
-        if(storage&&storage->bytes<=pass_limit)pass.emplace(PassReplay{std::move(key),std::move(storage),{}});
-        else pass.reset();
+        if(!storage||storage->bytes>pass_limit)return;
+        // Pressure disables the optional extra retention before it can
+        // compete with render targets. No speculative pixel allocations.
+        SceKernelFreeMemorySizeInfo info{};info.size=sizeof(info);
+        if(sceKernelGetFreeMemorySize(&info)>=0&&info.size_cdram<16*1024*1024){clear_passes();return;}
+        cache.erase(std::remove_if(cache.begin(),cache.end(),[&](const auto& p){return p.key==key;}),cache.end());
+        while(cache.size()>=3||pass_bytes()+storage->bytes>pass_budget){
+            PassCache* oldest=&cache;
+            auto lru=[](PassCache& c){return std::min_element(c.begin(),c.end(),[](auto& a,auto& b){return a.last<b.last;});};
+            if(cache.size()<3){
+                auto* other=(&cache==&graph_replay)?&fixed_replay:&graph_replay;
+                if(!other->empty()&&(oldest->empty()||lru(*other)->last<lru(*oldest)->last))oldest=other;
+            }
+            if(oldest->empty())break;
+            oldest->erase(lru(*oldest));
+        }
+        try{cache.push_back({std::move(key),std::move(storage),{},++pass_clock});}
+        catch(const std::bad_alloc&){} // optional
     }
-    void clear_passes()noexcept{graph_replay.reset();fixed_replay.reset();}
+    void clear_passes()noexcept{graph_replay.clear();fixed_replay.clear();}
     size_t alias_bytes=0,alias_samples=0;
     size_t exported_generations=0,exported_bytes=0;
     struct GenerationCopyStats {size_t copies=0,bytes=0;};
@@ -918,6 +947,7 @@ public:
         certify_notifications();
         certify_fixed_queue();
         certify_fixed_preserve_queue();
+        certify_detached_depth();
         if(log){std::fprintf(log,"GPU POOLED TEXTURE PROBE pass=%u\n",unsigned(pool_direct_enabled));std::fflush(log);}
         if(log){std::fprintf(log,"GPU NATIVE PROFILES clip_uv=%u alpha_cut=%u clip_alpha_cut=%u float_color=%u affine=%u clip_affine=%u dual_mask=%u affine_wide=%u clip_affine_wide=%u dual_flat_mask=%u combine_point=%u combine_point_flat=%u\n",
             unsigned(caps.clip_uv),unsigned(caps.alpha_cut),unsigned(caps.clip_alpha_cut),unsigned(caps.float_color),unsigned(caps.affine_texture),unsigned(caps.clip_affine_texture),unsigned(caps.texture_combine_mask),unsigned(caps.affine_wide),unsigned(caps.clip_affine_wide),unsigned(caps.texture_combine_flat_mask),unsigned(caps.texture_combine_point_mask),unsigned(caps.texture_combine_point_flat_mask));std::fflush(log);}
@@ -1840,6 +1870,35 @@ public:
         fixed_queue_preserve_enabled=pass&&checked==3&&queued==2;
         if(probe_log)std::fprintf(probe_log,"GPU FIXED PRESERVE QUEUE PROBE pass=%u checked=%u queued=%u\n",unsigned(fixed_queue_preserve_enabled),checked,queued);
     }
+    bool can_detach_depth()const noexcept{return detached_depth_certified;}
+    void certify_detached_depth(){
+        if(!readback_certified)return;
+        unsigned checked=0,mismatch=0;bool pass=true;
+        for(auto [w,h]:{std::pair{64u,64u},std::pair{320u,240u}}){
+            TargetSpec spec{0,0,w,w,h,0};spec.depth_base=target_tiles(spec);
+            try{
+                auto base=clear_frame(0xff174983);
+                auto overlay=clear_frame(0xffb35e19);
+                overlay.draws[0].scissor=Scissor{w/4,h/4,3*w/4,3*h/4};
+                overlay.draws[0].blend=Blend::alpha;
+                for(auto& v:overlay.vertices)v.rgba=0x80b35e19u;
+                for(auto* f:{&base,&overlay})for(auto& d:f->draws){d.depth=Depth::always;d.depth_write=false;}
+                ReferenceSurface oracle;reference_submit(base,oracle,w,h,false);
+                reference_submit(overlay,oracle,w,h,true);
+                for(unsigned mode=0;mode<2;++mode){
+                    clear_passes();submit(spec,base,false,{},false,{}, {},nullptr,bool(mode));
+                    submit(spec,overlay,true,{},false,{}, {},nullptr,bool(mode));
+                    const auto actual=snapshot(spec);
+                    for(size_t i=0;i<actual.rgba.size();++i)for(unsigned c=0;c<4;++c)
+                        mismatch+=std::abs(int((actual.rgba[i]>>(c*8))&255)-int((oracle.color.rgba[i]>>(c*8))&255))>2;
+                    ++checked;discard(spec);
+                }
+            }catch(const std::exception& e){if(in_scene)throw;pass=false;if(probe_log)std::fprintf(probe_log,"GPU DETACHED DEPTH REJECT %s\n",e.what());}
+            finish_pending();clear_passes();if(find(spec))discard(spec);
+        }
+        detached_depth_certified=pass&&checked==4&&!mismatch;
+        if(probe_log)std::fprintf(probe_log,"GPU DETACHED DEPTH PROBE pass=%u checked=%u mismatch=%u\n",unsigned(detached_depth_certified),checked,mismatch);
+    }
     unsigned direct_front=0;bool direct_active=false;
     void flip(){
         ++scanout_count;
@@ -2022,7 +2081,10 @@ public:
         return next;
     }
     void submit(const TargetSpec& spec,const Frame& f,bool preserve,
-                std::optional<std::pair<float,uint8_t>> reset_depth={},bool defer=false,std::optional<uint32_t> uniform_seed={},std::shared_ptr<const Texture> cpu_seed={},const NativeDepthSeed* depth_seed=nullptr){
+                std::optional<std::pair<float,uint8_t>> reset_depth={},bool defer=false,std::optional<uint32_t> uniform_seed={},std::shared_ptr<const Texture> cpu_seed={},const NativeDepthSeed* depth_seed=nullptr,bool color_only=false){
+        if(color_only&&(!detach_unconditional_depth(f)||depth_seed||reset_depth||
+                         std::any_of(f.draws.begin(),f.draws.end(),native_writes_depth)))
+            throw std::invalid_argument("detached depth contract");
         prune_aliases();
         // Only hybrid deferred draws can reuse a native color result.
         // Reset of a real, valid depth plane is never elided. Cold
@@ -2033,40 +2095,39 @@ public:
                 (!preserve?std::optional<uint32_t>(0xff000000u):std::nullopt));}
             catch(const std::bad_alloc&){}
         }
-        bool match=key&&fixed_replay&&fixed_replay->key==*key;
-        if(key&&!match)fixed_replay.reset();
-        if(match)if(auto* existing=find(spec);existing&&replay_color(*existing,fixed_replay)){
+        auto* match=find_pass(fixed_replay,key);
+        if(match)if(auto* existing=find(spec);existing&&replay_color(*existing,match)){
             graph_saved_replay_waits+=pending_scene;++fixed_replays;return;
         }
         // Independent resident color/depth preservation has its own
         // certificate. CPU/dense seeds and legacy uploads stay serial.
-        const bool queue_fixed=fixed_flight_admit(fixed_queue_enabled,fixed_queue_preserve_enabled,defer,preserve,
+        const bool queue_fixed=fixed_flight_admit(fixed_queue_enabled,fixed_queue_preserve_enabled,defer,preserve&&!(color_only&&native_color_independent(f,spec.width,spec.height)),
             bool(reset_depth),bool(cpu_seed),bool(depth_seed),!f.texture.rgba.empty());
         if(!queue_fixed||graph_flight||flight_count==flight_limit)finish_pending();
-        auto& t=ensure(spec,preserve,match?fixed_replay->storage.get():nullptr);
+        auto pinned=match?match->storage:std::shared_ptr<Block>{};
+        auto& t=ensure(spec,preserve,pinned.get());
         if(target_in_flight(t.rt)){++graph_hazard_waits;finish_pending();}
         if(preserve&&!t.valid&&!uniform_seed&&!cpu_seed)throw std::logic_error("native target has no prior contents");
-        if(match&&replay_color(t,fixed_replay)){++fixed_replays;return;}
-        if(match)fixed_replay.reset();
+        if(replay_color(t,find_pass(fixed_replay,key))){++fixed_replays;return;}
         // If the first draw is proven full coverage and opaque, no color
         // reload or ping-pong is necessary. Depth preservation is independent.
-        bool seed=!fully_overwrites_target(f,spec.width,spec.height);
+        bool seed=!native_color_independent(f,spec.width,spec.height);
         const bool restore=seed&&(preserve||cpu_seed)&&!uniform_seed;
         if(cpu_seed&&(cpu_seed->width!=spec.width||cpu_seed->height!=spec.height||cpu_seed->depth24))
             throw std::invalid_argument("native restore dimensions");
         unsigned next=target_color_slot(t,restore&&!cpu_seed);
         if(!t.storage[next]||t.storage[next].use_count()!=1)t.allocate_color(next);
         prime_color_slot(t,next);
-        if(reset_depth||!preserve){const auto seed=reset_depth.value_or(std::make_pair(1.f,uint8_t(0)));
+        if(!color_only&&(reset_depth||!preserve)){const auto seed=reset_depth.value_or(std::make_pair(1.f,uint8_t(0)));
             sceGxmDepthStencilSurfaceSetBackgroundDepth(&t.depth,seed.first);
             sceGxmDepthStencilSurfaceSetBackgroundStencil(&t.depth,seed.second);}
-        sceGxmDepthStencilSurfaceSetForceLoadMode(&t.depth,preserve&&!reset_depth?SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED:SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
+        if(!color_only)sceGxmDepthStencilSurfaceSetForceLoadMode(&t.depth,preserve&&!reset_depth?SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED:SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
         std::optional<Frame> combined;
         if(depth_seed){
             combined=f;
             if(!prepend_native_depth_seed(*combined,*depth_seed))throw std::logic_error("depth seed batch bounds");
         }
-        scene(combined?&*combined:&f,t.rt,&t.color[next],&t.depth,t.color_sync[next],spec.width,spec.height,seed,restore&&!cpu_seed?&t.image[t.current]:nullptr,defer,uniform_seed.value_or(0xff000000),restore?cpu_seed:nullptr,queue_fixed);
+        scene(combined?&*combined:&f,t.rt,&t.color[next],color_only?nullptr:&t.depth,t.color_sync[next],spec.width,spec.height,seed,restore&&!cpu_seed?&t.image[t.current]:nullptr,defer,uniform_seed.value_or(0xff000000),restore?cpu_seed:nullptr,queue_fixed);
         t.current=next;t.valid=true;t.gpu_written[next]=true;
         if(key)store_pass(fixed_replay,std::move(*key),t);
     }
@@ -2084,21 +2145,21 @@ public:
             try{key=graph_replay_key(packet);}
             catch(const std::bad_alloc&){}
         }
-        const bool match=key&&graph_replay&&graph_replay->key==*key;
-        if(key&&!match)graph_replay.reset();
+        auto* match=find_pass(graph_replay,key);
         const bool had_target=find(spec)!=nullptr;
         // Existing successful exact-input result is eligible even when
         // the graph oracle was flat. New inputs still need parity; every
         // 120th use forces a real GPU submission and numerical check.
         if(match&&!p.failures&&p.uses%120!=0){
-            if(auto* existing=find(spec);existing&&replay_color(*existing,graph_replay)){
+            if(auto* existing=find(spec);existing&&replay_color(*existing,match)){
                 graph_saved_replay_waits+=pending_scene;++graph_replays;return true;
             }
             finish_pending();
-            auto& t=ensure(spec,false,graph_replay->storage.get());
-            if(replay_color(t,graph_replay)){++graph_replays;return true;}
+            auto pinned=match->storage;
+            auto& t=ensure(spec,false,pinned.get());
+            if(replay_color(t,find_pass(graph_replay,key))){++graph_replays;return true;}
         }
-        if(match)graph_replay.reset();
+
         const bool validate=probe_oracle||!p.verified||p.uses%120==0;
         const bool linear=std::any_of(packet.reads.begin(),packet.reads.end(),[](const NativeGraphRead& r){return r.filter==Filter::linear;});
         const unsigned rgb_tolerance=linear?5:2,alpha_tolerance=2;
@@ -2219,7 +2280,7 @@ public:
             if(probe_log){std::fprintf(probe_log,"GPU GRAPH PARITY reads=%u uniform=%u samples=%u error=%u diverse=%u gpu_diverse=%u mismatches=%u rgba_error=%u,%u,%u,%u cpu_sentinel=%u gpu_sentinel=%u rgb_tol=%u retry=%u\n",
                 unsigned(packet.reads.size()),packet.uniform_reads,unsigned(oracle.size()),max_error,unsigned(diverse),unsigned(gpu_diverse),mismatches,lane_error[0],lane_error[1],lane_error[2],lane_error[3],sentinels,gpu_sentinels,rgb_tolerance,p.failures);std::fflush(probe_log);}
             if(mismatches||sentinels||gpu_sentinels||(diverse&&!gpu_diverse)){
-                graph_replay.reset();p.verified=false;++p.failures;
+                graph_replay.clear();p.verified=false;++p.failures;
                 // Back off but continue testing later immutable resource
                 // generations. Flat output never certifies a pipeline.
                 p.retry_at=p.uses+std::min(30u,1u<<std::min(5u,p.failures-1));
@@ -2706,8 +2767,8 @@ public:
         // Repeated resolves of the same generation reuse the CPU image
         // and GXM descriptor, without another framebuffer copy.
         PassReplay* retained=nullptr;
-        for(auto* pass:{&graph_replay,&fixed_replay})if(*pass&&(*pass)->storage==storage){
-            retained=&**pass;
+        for(auto* cache:{&graph_replay,&fixed_replay})for(auto& pass:*cache)if(pass.storage==storage){
+            retained=&pass;
             if(retained->captured){++pass_captures;if(!defer_cpu)(void)retained->captured->pixels();return retained->captured;}
         }
         for(auto& alias:aliases)if(alias.storage==storage)if(auto hit=alias.source.lock()){
@@ -2776,7 +2837,7 @@ public:
         std::fprintf(log,"GPU SCANOUT VIEWS count=%u avoided_bytes=%llu\n",unsigned(scanout_views),(unsigned long long)scanout_view_bytes);
         std::fprintf(log,"GPU PASS REPLAY graph=%u fixed=%u captures=%u pinned=%u\n",
             unsigned(graph_replays),unsigned(fixed_replays),unsigned(pass_captures),
-            unsigned((graph_replay?graph_replay->storage->bytes:0)+(fixed_replay?fixed_replay->storage->bytes:0)));
+            unsigned(pass_bytes()));
         std::fprintf(log,"GPU COMPACT INGEST mask=%05x binds=%u misses=%u bytes=%llu rgba_avoided=%llu\n",compact_bind_mask,unsigned(compact_bindings),unsigned(compact_misses),(unsigned long long)compact_uploaded_bytes,(unsigned long long)compact_rgba_avoided);
         std::fprintf(log,"GPU POOL DIRECT bindings=%u saved_upload_bytes=%llu\n",unsigned(pool_direct_bindings),(unsigned long long)pool_saved_bytes);
         std::fprintf(log,"GPU READBACK transfer_mode=%u transfers=%u recovered=%u time_us=%llu certified=%u primed_slots=%u slot_failures=%u slot_transfer=%u\n",unsigned(explicit_readback),transfer_reads,transfer_recoveries,(unsigned long long)readback_us,unsigned(readback_certified),primed_slots,slot_failures,slot_transfer_fallbacks);
@@ -2807,6 +2868,7 @@ struct GxmBackend::Impl {
     unsigned preview_factor=0;
 #endif
     size_t preview_draws=0,preview_gpu_attempts=0,preview_gpu_draws=0;
+    size_t detached_batches=0,detached_draws=0,restore_elisions=0;
     size_t depth_seed_passes=0,depth_seed_rectangles=0,depth_seed_rejects=0;
     size_t native_draws=0,cpu_draws=0,transfers=0,uniform_seeds=0,frames=0,dual_draws=0,triple_draws=0,cpu_lowered=0,fast_clears=0,clip_draws=0,alpha_draws=0,msaa_draws=0;
     NativeGraphCache material_cache;
@@ -2907,6 +2969,7 @@ struct GxmBackend::Impl {
                 unsigned(shadow.backing_projection_tiles_retired()),unsigned(shadow.backing_projection_tiles_materialized()),
                 unsigned(shadow.backing_color_restores()),unsigned(shadow.backing_depth_restores()));
             std::fprintf(log,"GPU DEPTH JOURNAL elided=%u\n",unsigned(depth_only_journaled));
+            std::fprintf(log,"GPU DETACHED DEPTH batches=%u draws=%u prefix_restore_elisions=%u\n",unsigned(detached_batches),unsigned(detached_draws),unsigned(restore_elisions));
             renderer.report_texture_cache(log);std::fflush(log);
         }
     }
@@ -3179,6 +3242,7 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
         std::optional<std::pair<float,uint8_t>> seed;
         std::optional<NativeDepthSeed> dense_seed;
         auto existing=b.find(spec);
+        bool detached=false;
         if(gpu){
             native.draws.clear();
             bool needs_depth=false,writes_depth=false;
@@ -3188,7 +3252,12 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
             if(b.shadow.try_uniform_depth_only(spec,native)){
                 b.cpu_written(spec,false,true);++b.depth_only_elided;first=end;continue;
             }
-            if(existing==b.native_targets.end()||!existing->depth_valid){
+            // The guest's physical depth journal is authoritative anyway.
+            // When color cannot depend on depth, avoid any native attachment
+            // load/store/seed. Keep original metadata for later consumers.
+            detached=b.renderer.can_detach_depth()&&detach_unconditional_depth(native)&&
+                (existing==b.native_targets.end()||!existing->depth_valid||writes_depth);
+            if(!detached&&(existing==b.native_targets.end()||!existing->depth_valid)){
                 if(needs_depth||writes_depth){
                     // The first native draw may replace depth AND stencil
                     // completely, even if a preceding CPU draw made both
@@ -3217,6 +3286,17 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
             Frame batch;
             batch.vertices=native.vertices;batch.indices=native.indices;
             batch.draws=native.draws;batch.texture=native.texture;
+            if(detached){
+                for(auto& d:batch.draws){d.depth_write=false;d.stencil_front.write_mask=0;d.stencil_back.write_mask=0;}
+                // Colorless draws still execute in the depth journal, not
+                // as redundant fragment work on the detached GPU surface.
+                batch.draws.erase(std::remove_if(batch.draws.begin(),batch.draws.end(),
+                    [](const Draw& d){return !d.color_mask;}),batch.draws.end());
+                if(batch.draws.empty()){
+                    b.shadow.defer_metadata(spec,native);b.cpu_written(spec,false,true);
+                    ++b.detached_batches;b.detached_draws+=native.draws.size();first=end;continue;
+                }
+            }
             auto bind_slot=[&](uint16_t& slot){
                 if(!slot)return;
                 auto tex=native.textures.at(slot-1);
@@ -3230,7 +3310,8 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
                 if(d.texture_combine==TextureCombine::triple_poly)bind_slot(d.third_texture_slot);
             }
             bool cold=existing==b.native_targets.end();
-            const bool overwrite=fully_overwrites_target(batch,spec.width,spec.height);
+            const bool overwrite=native_color_independent(batch,spec.width,spec.height);
+            b.restore_elisions+=overwrite&&!fully_overwrites_target(native,spec.width,spec.height);
             const bool needs_seed=!overwrite&&(cold||!existing->native_color_valid);
             auto clear=needs_seed?b.shadow.uniform_color(spec):std::optional<uint32_t>{};
             std::shared_ptr<const Texture> cpu_seed;
@@ -3239,8 +3320,8 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
             // Restore CPU color through an ordinary immutable sampled
             // texture, never CPU-write a GXM color-surface allocation.
             // Native depth validity is independent of color ownership.
-            auto reset=cold&&!seed?std::optional<std::pair<float,uint8_t>>{{1.f,0}}:seed;
-            try{b.renderer.submit(spec,batch,!cold,reset,true,clear,std::move(cpu_seed),dense_seed?&*dense_seed:nullptr);}
+            auto reset=detached?std::optional<std::pair<float,uint8_t>>{}:cold&&!seed?std::optional<std::pair<float,uint8_t>>{{1.f,0}}:seed;
+            try{b.renderer.submit(spec,batch,!cold,reset,true,clear,std::move(cpu_seed),dense_seed?&*dense_seed:nullptr,detached);}
             catch(const NativeReadbackUnavailable& e){
                 if(cold)b.renderer.discard(spec);
                 gpu=false;
@@ -3250,8 +3331,13 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
             if(dense_seed){++b.depth_seed_passes;b.depth_seed_rectangles+=dense_seed->geometry.indices.size()/6;}
             if(cold)b.native_targets.push_back({{bool(seed),true,false},spec});
             else existing->native_written(bool(seed));
+            if(detached){
+                ++b.detached_batches;b.detached_draws+=native.draws.size();
+                auto now=b.find(spec);now->depth_valid=false;
+            }
             // Metadata raster never executes a guest fragment shader.
-            if(spec.samples_log2||std::any_of(batch.draws.begin(),batch.draws.end(),native_writes_depth))b.shadow.defer_metadata(spec,batch);
+            if(spec.samples_log2||std::any_of(native.draws.begin(),native.draws.end(),native_writes_depth))
+                b.shadow.defer_metadata(spec,detached?native:batch);
             if(!b.native_draws&&log_){std::fprintf(log_,"AOT GRAPHICS HYBRID NATIVE GXM DRAW\n");std::fflush(log_);}
             b.native_draws+=batch.draws.size();
             if(spec.samples_log2)b.msaa_draws+=batch.draws.size();

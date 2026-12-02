@@ -39,11 +39,11 @@ OP = {("eq", ""): "==", ("eq", "!"): "!=", ("lt", ""): "<",
 # checkpoints. Comments may span between operations, but any non-code
 # token in the actual statement disqualifies it.
 WINDOW_LOAD = re.compile(
-    r"[ \t]*(?P<dst>ctx\.r(?:[0-9]|[12][0-9]|3[01])\.[us](?:32|64))\s*=\s*"
+    r"[ \t]*(?P<dst>ctx\.[rf](?:[0-9]|[12][0-9]|3[01])\.[us](?:32|64))\s*=\s*"
     r"REX_LOAD_U(?P<bits>8|16|32|64)\(ctx\.(?P<base>r(?:[0-9]|[12][0-9]|3[01]))\.u32 \+ (?P<offset>-?\d+)\);[ \t]*")
 WINDOW_STORE = re.compile(
     r"[ \t]*REX_STORE_U(?P<bits>8|16|32|64)\(ctx\.(?P<base>r(?:[0-9]|[12][0-9]|3[01]))\.u32 \+ "
-    r"(?P<offset>-?\d+), (?P<value>ctx\.r(?:[0-9]|[12][0-9]|3[01])\.[us](?:8|16|32|64))\);[ \t]*")
+    r"(?P<offset>-?\d+), (?P<value>ctx\.[rf](?:[0-9]|[12][0-9]|3[01])\.[us](?:8|16|32|64))\);[ \t]*")
 
 # A straight-line integer assignment cannot observe memory/guest scheduling.
 # Do not carry a token over a write to its base, or a call, branch, label,
@@ -53,13 +53,15 @@ PURE_ATOM = rf"(?:{PURE_REG}|-?(?:0[xX][0-9a-fA-F]+|[0-9]+)(?:[uUlL]{{0,3}}))"
 PURE_ASSIGN = re.compile(rf"[ \t]*(?P<dst>{PURE_REG})\s*=\s*{PURE_ATOM}(?:\s*(?:[+&|^-])\s*{PURE_ATOM})?;[ \t]*")
 
 def window_rewrites(body, original):
-    """Fuse >=3 consecutive RAM operations; return local nonoverlapping edits."""
+    """Fuse >=3 RAM ops or adjacent homogeneous pairs; preserve fault order."""
     run, edits = [], []
     bridges = 0
     stats = collections.Counter()
     def flush():
         nonlocal bridges
-        if len(run) >= 3:
+        pair = (len(run)==2 and run[0][3]==run[1][3] and
+                not body[run[0][1]:run[1][0]].strip())
+        if len(run) >= 3 or pair:
             lo = min(int(m["offset"]) for _, _, m, _ in run)
             hi = max(int(m["offset"])+int(m["bits"])//8 for _, _, m, _ in run)
             if hi-lo <= 4096:
@@ -81,6 +83,9 @@ def window_rewrites(body, original):
                             f"uint32_t({lo}), {hi-lo}u, ::vita_recomp::Access::{access});\n")
                 edits.append((a,b,prologue+"".join(changed)+"\n\t}"))
                 stats["ram_windows"] += 1
+                if pair: stats["ram_window_pairs"] += 1
+                stats["ram_window_fp_raw_ops"] += sum(
+                    ("ctx.f" in (m["value"] if store else m["dst"])) for _,_,m,store in run)
                 stats["ram_window_operations"] += len(run)
                 stats["ram_window_bridged_assignments"] += sum(1 for a,b in zip(run,run[1:]) for line in body[a[1]:b[0]].splitlines() if PURE_ASSIGN.fullmatch(line))
                 stats["ram_window_page_walks_avoided"] += len(run)-1

@@ -126,7 +126,7 @@ class RasterWorkers {
     std::function<void(unsigned)> job_;
     std::exception_ptr error_;
     bool stopping_=false;
-    int rounding_=FE_TONEAREST;
+    std::fenv_t environment_{};
     unsigned generation_=0,pending_=0;
     void stop(){
         {std::lock_guard<std::mutex> lock(mutex_);stopping_=true;}
@@ -145,7 +145,10 @@ class RasterWorkers {
             seen=generation_;
             lock.unlock();
             std::exception_ptr error;
-            try{std::fesetround(rounding_);job_(band);}catch(...){error=std::current_exception();}
+            std::fenv_t previous{};
+            std::fegetenv(&previous);
+            try{std::fesetenv(&environment_);job_(band);}catch(...){error=std::current_exception();}
+            std::fesetenv(&previous);
             lock.lock();
             if(error&&!error_)error_=error;
             if(!--pending_)done_.notify_one();
@@ -159,7 +162,7 @@ public:
     ~RasterWorkers(){stop();}
     void run(const std::function<void(unsigned)>& job){
         std::lock_guard<std::mutex> serialize(run_mutex_);
-        {std::lock_guard<std::mutex> lock(mutex_);job_=job;error_=nullptr;rounding_=std::fegetround();pending_=2;++generation_;}
+        {std::lock_guard<std::mutex> lock(mutex_);job_=job;error_=nullptr;std::fegetenv(&environment_);pending_=2;++generation_;}
         work_.notify_all();
         std::exception_ptr error;
         try{job(0);}catch(...){error=std::current_exception();}
@@ -190,6 +193,19 @@ void quad(Frame& f,float x,float y,float w,float h,float z,uint32_t c,Material m
     for(unsigned i:{0,1,2,0,2,3})f.indices.push_back(uint16_t(v+i));
     f.draws.push_back({first,6,m,b,depth});
 }
+}
+void native_parallel_ranges(size_t count,size_t minimum,const std::function<void(size_t,size_t)>& job){
+    if(!count)return;
+    if(count>=minimum&&count>=3)if(auto* pool=raster_pool()){
+        pool->run([&](unsigned lane){
+            const auto q=count/3,r=count%3;
+            const auto first=q*lane+std::min<size_t>(lane,r);
+            const auto last=first+q+(lane<r);
+            job(first,last);
+        });
+        return;
+    }
+    job(0,count);
 }
 unsigned choose_color_slot(const std::array<ColorSlot,3>& slots,unsigned current,bool restore){
     if(current>=slots.size()||slots[current]==ColorSlot::vacant)
@@ -332,8 +348,9 @@ void scanout_impl(const uint32_t* source,uint32_t sw,uint32_t sh,uint32_t stride
         else if constexpr(Swizzle==0xa0a)return 0xff000000u|(v&0xff00u)|((v&0xffu)<<16)|((v>>16)&0xffu);
         else return swizzle_rgba8(v,dynamic_swizzle);
     };
+    auto band=[&](size_t first,size_t last){
     uint32_t prev=UINT32_MAX;
-    for(uint32_t y=0;y<h;++y){
+    for(uint32_t y=uint32_t(first);y<last;++y){
         auto row=uint32_t((uint64_t(2*y+1)*sh)/(2*h));
         auto* out=dst+size_t(y)*pitch;
         const auto* src=source+size_t(row)*stride;
@@ -344,6 +361,12 @@ void scanout_impl(const uint32_t* source,uint32_t sw,uint32_t sh,uint32_t stride
         }else for(uint32_t x=0;x<w;++x)out[x]=convert(src[columns[x]]);
         prev=row;
     }
+    };
+    // Small or same-width copies are cheaper on the calling core. The
+    // two other user cores participate on full-size resampling only.
+    if(uint64_t(w)*h>=256*1024&&(w!=sw||Swizzle!=0x688))
+        native_parallel_ranges(h,96,band);
+    else band(0,h);
 }
 }
 void scanout_point_words(const uint32_t* source,uint32_t sw,uint32_t sh,uint32_t stride,
@@ -850,6 +873,25 @@ bool fully_overwrites_target(const Frame& f,uint32_t w,uint32_t h) noexcept{
     if(d.color_mask!=15||effective_blend_word(d)!=0x00010001)return false;
     auto r=raster_rectangle(f,d,w,h);
     return r&&r->left==0&&r->top==0&&r->right==w&&r->bottom==h;
+}
+bool detach_unconditional_depth(const Frame& f) noexcept{
+    return !f.draws.empty()&&std::all_of(f.draws.begin(),f.draws.end(),[](const Draw& d){
+        return !d.programmable&&d.depth==Depth::always&&
+            d.stencil_front.test==Depth::always&&d.stencil_back.test==Depth::always;
+    });
+}
+bool native_color_independent(const Frame& f,uint32_t w,uint32_t h) noexcept{
+    if(fully_overwrites_target(f,w,h))return true;
+    // Colorless prefixes do not inspect or change destination color.
+    // Require the first color writer to be a certified complete overwrite.
+    for(const auto& d:f.draws){
+        if(!d.color_mask){if(d.programmable)return false;continue;}
+        if(d.color_mask!=15||effective_blend_word(d)!=0x00010001)return false;
+        if(full_quad(f,d))return true;
+        auto r=raster_rectangle(f,d,w,h);
+        return r&&r->left==0&&r->top==0&&r->right==w&&r->bottom==h;
+    }
+    return false;
 }
 bool fully_overwrites_depth_stencil(const Frame& f) noexcept{
     if(f.draws.empty()||!full_quad(f,f.draws.front()))return false;

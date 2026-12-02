@@ -82,9 +82,30 @@ class StaticAotTests(unittest.TestCase):
         original=HEAD+"    if (ctx.r3.u32)\n"+load+store+last+"}\n"
         self.assertEqual(opt.rewrite(original)[0],original)
 
+    def test_raw_fpr_adjacent_pairs(self):
+        a="    ctx.f1.u64 = REX_LOAD_U64(ctx.r3.u32 + 8);\n"
+        b="    ctx.f2.u64 = REX_LOAD_U64(ctx.r3.u32 + 16);\n"
+        result,stats=opt.rewrite(HEAD+a+b+"}\n")
+        self.assertEqual(stats["ram_window_operations"],2)
+        self.assertIn("window_load<uint64_t>",result)
+        # Do not pair across a conditional or mixed load/store.
+        for tail in ("    if (ctx.r4.u32)\n"+b,
+                     "    REX_STORE_U64(ctx.r3.u32 + 16, ctx.f2.u64);\n"):
+            source=HEAD+a+tail+"}\n"
+            self.assertEqual(opt.rewrite(source)[0],source)
+        # Store pairs must not consume an FP register as a numeric double.
+        result,stats=opt.rewrite(HEAD+"    REX_STORE_U64(ctx.r3.u32 + 8, ctx.f1.u64);\n"+
+           "    REX_STORE_U64(ctx.r3.u32 + 16, ctx.f2.u64);\n"+"}\n")
+        self.assertEqual(stats["ram_window_operations"],2)
+        self.assertIn("ctx.f1.u64",result)
+
     @unittest.skipUnless(shutil.which("g++"), "native compiler required")
     def test_compiled_ram_window(self):
         source="""DEFINE_REX_FUNC(fixture) {
+    ctx.f1.u64 = REX_LOAD_U64(ctx.r2.u32 + 0);
+    ctx.f2.u64 = REX_LOAD_U64(ctx.r2.u32 + 8);
+    REX_STORE_U64(ctx.r2.u32 + 16, ctx.f2.u64);
+    REX_STORE_U64(ctx.r2.u32 + 24, ctx.f1.u64);
     ctx.r4.u64 = REX_LOAD_U32(ctx.r1.u32 + -8);
     ctx.r4.u64 = ctx.r4.u64 + 17;
     REX_STORE_U16(ctx.r1.u32 + 3, ctx.r4.u32);
@@ -93,7 +114,7 @@ class StaticAotTests(unittest.TestCase):
 }
 """
         transformed, stats=opt.rewrite(source)
-        self.assertEqual(stats["ram_window_operations"],4)
+        self.assertEqual(stats["ram_window_operations"],8)
         self.assertEqual(stats["ram_window_bridged_assignments"],1)
         root=pathlib.Path(__file__).resolve().parents[2]
         prelude=r"""
@@ -102,12 +123,13 @@ class StaticAotTests(unittest.TestCase):
 #include <cstdio>
 using namespace vita_recomp;
 union Reg { uint64_t u64; uint32_t u32; };
-struct Context { Reg r1,r4,r5; };
+struct Context { Reg r1,r4,r5,r2,f1,f2; };
 #define DEFINE_REX_FUNC(name) void name(Context& ctx, GuestMemory* base)
 #define VITA_REX_MEM (*base)
 #define REX_LOAD_U32(a) base->load<uint32_t>(uint32_t(a))
 #define REX_LOAD_U64(a) base->load<uint64_t>(uint32_t(a))
 #define REX_STORE_U16(a,v) base->store<uint16_t>(uint32_t(a),uint16_t(v))
+#define REX_STORE_U64(a,v) base->store<uint64_t>(uint32_t(a),uint64_t(v))
 """
         main=r"""
 int main(){
@@ -117,7 +139,7 @@ int main(){
     uint8_t bytes[8192];for(auto& x:bytes)x=uint8_t(rng());
     a.write(0x10000,bytes,sizeof(bytes));b.write(0x10000,bytes,sizeof(bytes));
     for(unsigned i=0;i<32768;++i){
-        Context x{{0x10000u+rng()%8192},{rng()},{rng()}},y=x;
+        Context x{{0x10000u+rng()%8192},{rng()},{rng()},{0x10000u+rng()%8192},{rng()},{rng()}},y=x;
         auto call=[](auto fn,Context& c,GuestMemory& m){
             try {fn(c,&m);return uint64_t(0);}
             catch(const Fault& e){return (uint64_t(e.address())<<16)|(uint64_t(e.size())<<8)|unsigned(e.code());}

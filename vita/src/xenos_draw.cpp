@@ -405,20 +405,34 @@ bool XenosDrawBridge::draw_programmable(const GpuRing& ring,const GpuRing::DrawP
             for(unsigned j=0;j<16;++j)if(prog->varying_mask&(1u<<j))for(float f:v.varying[j])
                 if(!std::isfinite(f)||std::abs(f)>1e15f)throw std::invalid_argument("programmable shader varying");
         };
+        // First build a stable unique-index schedule, without touching
+        // shader resources. All streams were checked under the guest
+        // token; no guest callback/remap/GXM call occurs during this join.
+        std::vector<uint32_t> unique;unique.reserve(std::min(indices.size(),remap.size()));
         for(auto& index:indices){
             auto& id=remap[index-lo];
             if(id<0){
-                if(verts.size()>=max_vertices-frame_.vertices.size()||
-                   sizeof(ProgrammableDraw)+(verts.size()+1)*sizeof(ShaderVertex)>max_program_bytes-program_bytes_)return full();
-                auto r=execute_program(*vs,bindings,index);
+                if(unique.size()>=max_vertices-frame_.vertices.size()||
+                   sizeof(ProgrammableDraw)+(unique.size()+1)*sizeof(ShaderVertex)>max_program_bytes-program_bytes_)return full();
+                id=int32_t(unique.size());unique.push_back(index);
+            }
+            index=uint32_t(id);
+        }
+        verts.resize(unique.size());
+        auto run_vertices=[&](size_t first,size_t last){
+            for(size_t i=first;i<last;++i){
+                auto r=execute_program(*vs,bindings,unique[i]);
                 if(r.position_mask!=15)throw std::invalid_argument("incomplete vertex position export");
                 auto v=r.vertex;
                 v.position=viewport.lower(v.position,width_,height_);
                 checked_vertex(v);
-                id=int32_t(verts.size());verts.push_back(v);
+                verts[i]=v;
             }
-            index=uint32_t(id);
-        }
+        };
+        // Skinning and model vertex work scales with program length.
+        // Small (title/UI) quads stay on the calling thread.
+        const size_t threshold=std::max<size_t>(96,8192/std::max<size_t>(1,vs->ops.size()));
+        native_parallel_ranges(unique.size(),threshold,run_vertices);
         std::vector<uint32_t> expanded;
         const bool line=packet.primitive==2||packet.primitive==3||packet.primitive==12;
         if(line){

@@ -21,8 +21,13 @@ if [[ "${1:-vita}" == vita ]]; then
 elif [[ "${1:-vita}" != host ]]; then
     echo "usage: $0 [vita|host]" >&2; exit 2
 fi
+MOVIE_FLAGS=(--disable-avformat)
+if [[ "${VITA_NATIVE_MOVIE:-0}" == 1 ]]; then
+    MOVIE_FLAGS=(--enable-avformat --enable-demuxer=mpegps,mpegvideo --enable-protocol=file
+      --enable-decoder=mpeg1video,mpeg2video,adpcm_adx --enable-parser=mpegvideo,adx)
+fi
 "$OUT/source/configure" "${FLAGS[@]}" --disable-everything --disable-programs --disable-doc \
-    --disable-network --disable-autodetect --disable-avformat --disable-avdevice \
+    --disable-network --disable-autodetect "${MOVIE_FLAGS[@]}" --disable-avdevice \
     --disable-swscale --disable-swresample --disable-avfilter --enable-decoder=xmaframes \
     --disable-asm --disable-pthreads --disable-iconv --disable-zlib --disable-debug \
     --extra-cflags="$CFLAGS"

@@ -21,6 +21,9 @@
 #include <string>
 
 using namespace vita_recomp;
+#ifdef VITA_RECOMP_NATIVE_MOVIE
+namespace vita_recomp { void run_movie_probe(const char*,const SceDisplayFrameBuf&,FILE*); }
+#endif
 #ifdef VITA_RECOMP_LOCAL_AOT
 // Guest RAM uses native memblock-backed segments; reserve newlib for
 // runtime metadata, small allocations, audio and transient CPU buffers.
@@ -89,7 +92,11 @@ int main() {
         else if(ready) {
 #ifdef VITA_RECOMP_LOCAL_AOT
             screen.message("ORIGINAL MEDIA VERIFIED",summary,"LOCAL AOT CORE LINKED. EXPERIMENTAL BOOT.",
+                #ifdef VITA_RECOMP_NATIVE_MOVIE
+                "SQUARE: LAUNCH   L: MOVIE TEST   START: EXIT");
+#else
                 "SQUARE: LAUNCH   TRIANGLE: GXM   START: EXIT");
+#endif
 #else
             screen.message("MEDIA INSTALLED",summary+"ORIGINAL DATA FOUND.",
                            "LOCAL AOT NOT LINKED IN THIS BUILD.",
@@ -140,6 +147,15 @@ int main() {
         }
 #endif
 #ifdef VITA_RECOMP_LOCAL_AOT
+#ifdef VITA_RECOMP_NATIVE_MOVIE
+        if(!failed&&ready&&(pressed&SCE_CTRL_LTRIGGER)){
+            screen.message("NATIVE MOVIE BENCHMARK","UNPACED VIDEO / AUDIO DECODE ONLY","CIRCLE OR START RETURNS","SEE PROBE.LOG");
+            present_status();
+            const auto path=std::string(destination)+"/us/opening.sfd";
+            run_movie_probe(path.c_str(),fb,log);
+            refresh();
+        }
+#endif
         if(!failed&&ready&&(pressed&SCE_CTRL_SQUARE)){
             screen.message("LAUNCHING LOCAL AOT","ORIGINAL DISC INSTALL VERIFIED","EXPERIMENTAL BOOT. UNIMPLEMENTED IMPORTS STOP.","PLEASE WAIT");
             present_status();

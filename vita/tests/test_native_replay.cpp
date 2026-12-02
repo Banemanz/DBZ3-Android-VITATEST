@@ -3,6 +3,8 @@
 #include <iostream>
 #include <fstream>
 #include <stdexcept>
+#include <atomic>
+#include <cfenv>
 using namespace vita_recomp;
 using namespace vita_recomp::render;
 namespace {
@@ -49,6 +51,25 @@ void replay(const char* path){
     auto a=fixed_replay_key(f,128,128,{});
     check(bool(a),"opaque full overwrite");
     check(a==fixed_replay_key(f,128,128,{}),"fixed identical");
+    auto padded=f;
+    padded.vertices.insert(padded.vertices.begin(),Vertex{});
+    for(auto& i:padded.indices)++i;
+    padded.indices.insert(padded.indices.begin(),0);
+    padded.draws[0].first++;
+    check(a==fixed_replay_key(padded,128,128,{}),"unreferenced geometry and absolute offset independent");
+    auto prefix=f;auto depth=prefix.draws[0];depth.color_mask=0;depth.depth_write=true;
+    prefix.draws.insert(prefix.draws.begin(),depth);
+    check(native_color_independent(prefix,128,128),"colorless prefix before overwrite");
+    check(detach_unconditional_depth(prefix),"unconditional depth journal");
+    auto strip=prefix;strip.draws.erase(strip.draws.begin());
+    ReferenceSurface orig,detached;
+    reference_submit(prefix,orig,128,128,false);
+    reference_submit(strip,detached,128,128,false);
+    check(orig.color.rgba==detached.color.rgba,"detached color parity");
+    prefix.draws[1].depth=Depth::less;
+    check(!detach_unconditional_depth(prefix)&&!native_color_independent(prefix,128,128),"dependent depth rejects");
+    prefix.draws[1].depth=Depth::always;prefix.draws[1].scissor=Scissor{0,0,64,128};
+    check(!native_color_independent(prefix,128,128),"partial overwrite rejects");
     auto g=f;g.draws[0].filter=Filter::linear;
     check(a!=fixed_replay_key(g,128,128,{}),"fixed sampler");
     g=f;g.vertices[0].rgba^=0xff;check(a!=fixed_replay_key(g,128,128,{}),"fixed geometry");
@@ -72,9 +93,32 @@ void replay(const char* path){
             const char rgb[]={char(c),char(c>>8),char(c>>16)};out.write(rgb,3);
         }
     }
-    f={};g={};p.reads.clear();t.reset();
+    f={};g={};padded={};prefix={};strip={};p.reads.clear();t.reset();
     check(!(key==key),"expired graph texture never hits");
     check(!(a==a),"expired fixed texture never hits");
 }
 }
-int main(int argc,char** argv){blocker();replay(argc>1?argv[1]:nullptr);std::cout<<count<<" native replay/blocker checks passed\n";}
+void parallel_ranges(){
+    for(size_t n:{size_t(0),size_t(1),size_t(2),size_t(3),size_t(127),size_t(1031)}){
+        std::vector<std::atomic<unsigned>> seen(n);
+        native_parallel_ranges(n,3,[&](size_t first,size_t last){for(size_t i=first;i<last;++i)++seen[i];});
+        for(auto& x:seen)check(x==1,"range ownership exactly once");
+    }
+    int saved=std::fegetround();std::fesetround(FE_DOWNWARD);
+    std::atomic<bool> match{true};
+    native_parallel_ranges(99,3,[&](size_t,size_t){if(std::fegetround()!=FE_DOWNWARD)match=false;});
+    std::fesetround(saved);check(match,"worker fenv parity");
+    bool caught=false;try{native_parallel_ranges(99,3,[](size_t,size_t){throw std::runtime_error("worker");});}catch(const std::runtime_error&){caught=true;}
+    check(caught,"all workers joined exception");
+    constexpr unsigned sw=321,sh=241,sp=324,w=959,h=543,pitch=964;
+    std::vector<uint32_t> source(sp*sh),dst(pitch*h,0xdeadbeefu);
+    for(size_t i=0;i<source.size();++i)source[i]=uint32_t(i*0xabc723u);
+    scanout_point_words(source.data(),sw,sh,sp,dst.data(),w,h,pitch);
+    bool exact=true;
+    for(unsigned y=0;y<h;++y)for(unsigned x=0;x<pitch;++x){
+        const auto expected=x>=w?0xdeadbeefu:source[((2*y+1)*sh/(2*h))*sp+(2*x+1)*sw/(2*w)];
+        exact&=dst[y*pitch+x]==expected;
+    }
+    check(exact,"odd-sized parallel scanout and padding parity");
+}
+int main(int argc,char** argv){blocker();parallel_ranges();replay(argc>1?argv[1]:nullptr);std::cout<<count<<" native replay/blocker checks passed\n";}

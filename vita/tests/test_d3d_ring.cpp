@@ -43,8 +43,32 @@ int main(){
     m.store<uint8_t>(device+11069,0);
     set(0x30ff0000,0,0,0);
     m.store<uint32_t>(device+13600,1);assert(!fast_d3d_ring_allocate(m,device,1,size,4));
-    m.store<uint32_t>(device+13600,0);assert(!fast_d3d_ring_allocate(m,device,0,size,4));
+    m.store<uint32_t>(device+13600,0);
+    // A mode-zero request returns a chunk length, never mutates rptr.
+    // Synthetic independent cases cover clipping, configured minimum,
+    // secondary pressure and wrapping consumer epochs.
+    unsigned chunk_hits=0;
+    m.store<uint32_t>(device+15308,0x30ff0000);
+    for(unsigned i=0;i<20000;++i){
+        const uint32_t cursor=0x30ff0000u+(rand()&0xffffu);
+        const uint32_t bytes=4*((rand()%250)+1),pref=4*((rand()%1024)+1);
+        const uint32_t epoch=rand()%4,consumed=(uint32_t(0x30ff0000u+(rand()&0xffffu))&~3u)|(rand()%4);
+        const uint32_t secondary=0x30ff0000u+(rand()&0x3ffcu);
+        const uint32_t begin=(cursor+31)&~31u;
+        const uint32_t end=std::min(0x31000000u,begin+std::max(bytes,pref));
+        const uint32_t distance=(epoch-consumed)&3u;
+        const bool expected=begin<=end&&end-begin>=bytes&&secondary-0x30ff0000u<=0x2000u&&
+            (distance==0||(distance==1&&end<=(consumed&~3u)));
+        set(cursor,epoch,consumed,0);m.store<uint32_t>(size,bytes);
+        m.store<uint32_t>(device+15316,pref);m.store<uint32_t>(device+15328,secondary);
+        auto result=fast_d3d_ring_allocate(m,device,0,size,4);
+        assert(bool(result)==expected);
+        assert(m.load<uint32_t>(device+15320)==cursor);
+        assert(m.load<uint32_t>(size)==(expected?end-begin:bytes));
+        if(result){assert(*result==begin);++chunk_hits;}
+    }
+    assert(chunk_hits>0);
     assert(!fast_d3d_ring_allocate(m,device,1,size,3));
     set(0,0,0,0);assert(!fast_d3d_ring_allocate(m,device,1,size,4));
-    std::printf("M57 D3D ring: 40000 randomized transactions, %u eligible reservations per mode, boundary fallbacks PASS\n",successes);
+    std::printf("M68 D3D ring: 60000 randomized transactions, %u inline and %u mode-zero reservations, boundary fallbacks PASS\n",successes,chunk_hits);
 }

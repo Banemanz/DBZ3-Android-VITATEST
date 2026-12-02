@@ -1,0 +1,129 @@
+#include "vita_recomp/movie_codec.hpp"
+#include <new>
+#include <limits>
+#include <cerrno>
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/pixfmt.h>
+#include <libavutil/samplefmt.h>
+}
+namespace {
+struct Movie {
+    AVFormatContext* format=nullptr;
+    AVCodecContext* codec[2]{};
+    int index[2]{-1,-1};
+    AVPacket* packet=nullptr;
+    AVFrame* frame=nullptr;
+    int current=-1,flush=0;
+    bool eof=false,failed=false;
+    ~Movie(){
+        av_frame_free(&frame);av_packet_free(&packet);
+        for(auto& c:codec)avcodec_free_context(&c);
+        avformat_close_input(&format);
+    }
+    bool open(const char* path){
+        if(!path||!*path)return false;
+        auto* demux=av_find_input_format("mpeg");
+        if(!demux)return false;
+        format=avformat_alloc_context();if(!format)return false;
+        format->probesize=1024*1024;format->max_analyze_duration=2000000;
+        // Restrict input to local files; no URL access or arbitrary formats.
+        AVDictionary* options=nullptr;av_dict_set(&options,"protocol_whitelist","file",0);
+        int status=avformat_open_input(&format,path,demux,&options);
+        av_dict_free(&options);
+        if(status<0||avformat_find_stream_info(format,nullptr)<0)return false;
+        for(unsigned n=0;n<format->nb_streams;++n){
+            auto* par=format->streams[n]->codecpar;
+            int slot=-1;
+            if(par->codec_id==AV_CODEC_ID_MPEG1VIDEO||par->codec_id==AV_CODEC_ID_MPEG2VIDEO)slot=0;
+            if(par->codec_id==AV_CODEC_ID_ADPCM_ADX)slot=1;
+            if(slot<0||codec[slot])continue;
+            auto* type=avcodec_find_decoder(par->codec_id);
+            if(!type)continue;
+            codec[slot]=avcodec_alloc_context3(type);if(!codec[slot])return false;
+            auto* ctx=codec[slot];
+            if(avcodec_parameters_to_context(ctx,par)<0)return false;
+            ctx->max_pixels=1920*1088;
+            ctx->thread_count=1; // external worker, no hidden codec threads
+            if(avcodec_open2(ctx,type,nullptr)<0)return false;
+            index[slot]=int(n);
+        }
+        packet=av_packet_alloc();frame=av_frame_alloc();
+        return codec[0]&&packet&&frame;
+    }
+    int output(VitaMovieFrame& out,int slot){
+        auto* f=frame;
+        out={};out.kind=uint32_t(slot+1);
+        auto stamp=f->best_effort_timestamp;
+        out.pts_us=stamp==AV_NOPTS_VALUE?INT64_MIN:av_rescale_q(stamp,format->streams[index[slot]]->time_base,AVRational{1,1000000});
+        if(slot==0){
+            if(f->width<=0||f->height<=0||f->width>1920||f->height>1088||
+               (f->format!=AV_PIX_FMT_YUV420P&&f->format!=AV_PIX_FMT_YUVJ420P))return -1;
+            out.width=f->width;out.height=f->height;
+            out.full_range=f->format==AV_PIX_FMT_YUVJ420P||f->color_range==AVCOL_RANGE_JPEG;
+            for(unsigned p=0;p<3;++p){
+                if(!f->data[p]||f->linesize[p]<(p?(f->width+1)/2:f->width))return -1;
+                out.plane[p]=f->data[p];out.stride[p]=f->linesize[p];
+            }
+        }else{
+            const int channels=f->channels;
+            if(f->nb_samples<=0||f->nb_samples>8192||f->sample_rate<8000||f->sample_rate>48000||
+               channels<1||channels>2||f->format!=AV_SAMPLE_FMT_S16P)return -1;
+            out.samples=f->nb_samples;out.rate=f->sample_rate;out.channels=channels;
+            for(int p=0;p<channels;++p){if(!f->extended_data[p])return -1;out.plane[p]=f->extended_data[p];out.stride[p]=2;}
+        }
+        return 1;
+    }
+    int next(VitaMovieFrame& out){
+        // Drain the previously submitted packet before accepting another;
+        // no frames discarded at B-frame reorder or EOF.
+        av_frame_unref(frame);
+        for(;;){
+            if(current>=0){
+                int r=avcodec_receive_frame(codec[current],frame);
+                if(r>=0){
+                    // The pinned ADX decoder emits a zero-sample frame for
+                    // its well-formed end marker; drain, do not treat as
+                    // an audio error or stop before reordered video EOF.
+                    if(current==1&&frame->nb_samples==0){av_frame_unref(frame);continue;}
+                    return output(out,current);
+                }
+                if(r!=AVERROR(EAGAIN)&&r!=AVERROR_EOF)return -1;
+                current=-1;
+            }
+            if(eof){
+                while(flush<2&&!codec[flush])++flush;
+                if(flush==2)return 0;
+                current=flush++;
+                const int r=avcodec_send_packet(codec[current],nullptr);
+                if(r<0&&r!=AVERROR_EOF)return -1;
+                continue;
+            }
+            int r=av_read_frame(format,packet);
+            if(r==AVERROR_EOF){eof=true;continue;}
+            if(r<0)return -1;
+            int slot=packet->stream_index==index[0]?0:packet->stream_index==index[1]?1:-1;
+            if(slot>=0){
+                // Bound individual packet memory, including corrupt files.
+                if(packet->size<0||packet->size>4*1024*1024){av_packet_unref(packet);return -1;}
+                r=avcodec_send_packet(codec[slot],packet);av_packet_unref(packet);
+                if(r<0)return -1;
+                current=slot;
+            }else av_packet_unref(packet);
+        }
+    }
+};
+}
+extern "C" void* vita_movie_open(const char* path){
+    auto* m=new(std::nothrow) Movie;
+    if(!m||!m->open(path)){delete m;return nullptr;}return m;
+}
+extern "C" void vita_movie_close(void* p){delete static_cast<Movie*>(p);}
+extern "C" int vita_movie_next(void* p,VitaMovieFrame* frame){
+    auto* m=static_cast<Movie*>(p);
+    if(!m||!frame||m->failed)return -1;
+    *frame={};
+    int r=m->next(*frame);if(r<0){m->failed=true;*frame={};}
+    return r;
+}

@@ -312,3 +312,5 @@ counter deltas; exact native device parity and FPS still unmeasured.
 `audio_transport.cpp`, `xma_pcm.hpp`, `xma_device.cpp`,
 `kernel_abi.cpp`, `gxm_renderer.cpp` (reduced native scratch),
 `render_core.cpp`, `xenos_draw.cpp` (bounded larger LRU).
+
+- [M68 Native movie and ARMv7 batch](M68_NATIVE_MOVIE_AND_ARMV7_BATCH.md)

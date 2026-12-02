@@ -49,11 +49,16 @@ inline NativePassKey graph_replay_key(const NativeGraphPacket& p){
 // unknown prior color or on depth/stencil. Compact indexed geometry only.
 inline std::optional<NativePassKey> fixed_replay_key(const Frame& f,uint32_t w,uint32_t h,
         std::optional<uint32_t> uniform_seed){
-    if(f.draws.empty()||f.draws.size()>8||f.vertices.size()>128||f.indices.size()>192||
-       (!uniform_seed&&!fully_overwrites_target(f,w,h)))return {};
+    if(f.draws.empty()||f.draws.size()>8||
+       (!uniform_seed&&!native_color_independent(f,w,h)))return {};
+    size_t referenced=0;
+    for(const auto& d:f.draws){
+        if(uint64_t(d.first)+d.count>f.indices.size()||d.count>192-referenced)return {};
+        referenced+=d.count;
+    }
     NativePassKey k;
     k.append(w);k.append(h);k.append(bool(uniform_seed));k.append(uniform_seed.value_or(0));
-    k.vector(f.vertices);k.vector(f.indices);k.append(f.draws.size());
+    k.append(f.draws.size());
     auto stencil=[&](const StencilFace& s){
         k.append(s.test);k.append(s.fail);k.append(s.depth_fail);k.append(s.pass);
         k.append(s.reference);k.append(s.compare_mask);k.append(s.write_mask);
@@ -64,7 +69,17 @@ inline std::optional<NativePassKey> fixed_replay_key(const Frame& f,uint32_t w,u
     };
     for(const auto& d:f.draws){
         if(d.programmable||native_needs_depth(d))return {};
-        k.append(d.first);k.append(d.count);k.append(d.material);k.append(d.blend);k.append(d.depth_write);
+        // Unreferenced geometry and absolute index offsets are not inputs
+        // to this pass. Key the ordered indexed vertex values instead.
+        k.append(d.count);
+        for(uint32_t i=0;i<d.count;++i){
+            const auto vertex=f.indices[d.first+i];
+            if(vertex>=f.vertices.size())return {};
+            const auto& v=f.vertices[vertex];
+            k.append(v.x);k.append(v.y);k.append(v.z);k.append(v.w);k.append(v.rgba);
+            k.append(v.u);k.append(v.v);k.append(v.float_rgba);k.append(v.aux_uv);
+        }
+        k.append(d.material);k.append(d.blend);k.append(d.depth_write);
         k.append(d.depth);k.append(d.cull);k.append(d.filter);k.append(d.address_u);k.append(d.address_v);
         k.append(d.tint);k.append(d.tinted);k.append(d.transform);
         k.append(bool(d.viewport));

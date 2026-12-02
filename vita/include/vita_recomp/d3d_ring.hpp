@@ -1,6 +1,7 @@
 #pragma once
 #include "guest_memory.hpp"
 #include <optional>
+#include <algorithm>
 
 namespace vita_recomp {
 // A reservation is a transaction: check the SDK's frontier, wrapping
@@ -28,10 +29,45 @@ inline std::optional<D3dRingReservation> plan_d3d_inline_ring(
     if(distance!=0&&(distance!=1||next>(consumed&~3u)))return {};
     return D3dRingReservation{uint32_t(start),uint32_t(next)};
 }
+// Ordinary mode-zero chunk acquisition. The SDK reserves at least its
+// configured chunk size, clamps at the current end, and reports the
+// available byte count to the caller. Mode zero does NOT advance the
+// inline cursor; wrapping/recovery/blocking remain with the guest.
+inline std::optional<D3dRingReservation> plan_d3d_chunk(
+        const GuestMemory& m,uint32_t device,uint32_t bytes){
+    if(!device||device>UINT32_MAX-15344u||!bytes||(bytes&3))return {};
+    if(m.load<uint32_t>(device+13600))return {};
+    const auto cursor=m.load<uint32_t>(device+15320);
+    if(!cursor)return {};
+    const auto limit=m.load<uint32_t>(device+15312);
+    const auto chunk=m.load<uint32_t>(device+15316)&~3u;
+    const uint64_t begin=(uint64_t(cursor)+31)&~uint64_t(31);
+    const uint64_t requested_end=begin+std::max(bytes,chunk);
+    if(begin>UINT32_MAX||requested_end>UINT32_MAX||begin>limit)return {};
+    const uint64_t end=std::min<uint64_t>(requested_end,limit);
+    if(end-begin<bytes||((end-begin)&3u))return {};
+    const auto base=m.load<uint32_t>(device+15308);
+    const auto secondary=m.load<uint32_t>(device+15328);
+    if(secondary<base||secondary-base>m.load<uint32_t>(device+15340))return {};
+    const auto completion=m.load<uint32_t>(device+11024);
+    if(!completion||completion>UINT32_MAX-4u)return {};
+    const auto consumed=m.load<uint32_t>(completion+4);
+    const auto epoch=m.load<uint32_t>(device+15324);
+    const auto distance=(epoch-consumed)&3u;
+    if(distance!=0&&(distance!=1||end>(consumed&~3u)))return {};
+    return D3dRingReservation{uint32_t(begin),uint32_t(end)};
+}
 inline std::optional<uint32_t> fast_d3d_ring_allocate(GuestMemory& m,uint32_t device,
         uint32_t mode,uint32_t size_ptr,uint32_t alignment){
-    if(!(mode&1))return {};
+    if(mode!=0&&!(mode&1))return {};
     auto bytes=m.load<uint32_t>(size_ptr);
+    if(!(mode&1)){
+        auto r=plan_d3d_chunk(m,device,bytes);
+        if(!r)return {};
+        m.check_write(size_ptr,4,1);
+        m.store<uint32_t>(size_ptr,r->end-r->begin);
+        return r->begin;
+    }
     auto r=plan_d3d_inline_ring(m,device,bytes,alignment);
     if(!r)return {};
     m.check_write(device+15320,4,4);

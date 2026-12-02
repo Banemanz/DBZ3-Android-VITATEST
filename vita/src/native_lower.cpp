@@ -446,6 +446,48 @@ bool native_point_lattice(const Frame& f,Draw& d,uint32_t width,uint32_t height)
     if(d.texture_combine==TextureCombine::triple_poly)d.third_filter=Filter::point;
     return true;
 }
+std::shared_ptr<const Texture> native_full_color_copy(const Frame& f,uint32_t w,uint32_t h,bool single_sample){
+    if(f.draws.size()!=1||!w||!h||!fully_overwrites_target(f,w,h))return {};
+    const auto& d=f.draws.front();
+    if(d.programmable||native_needs_depth(d)||d.alpha_test||d.cull!=Cull::none||
+       d.material!=Material::texture||d.texture_combine!=TextureCombine::none||d.tinted||d.affine_texture||d.float_color||d.depth_clamp||
+       d.filter!=Filter::point||d.address_u!=Address::clamp||d.address_v!=Address::clamp||
+       d.transform!=identity||!d.texture_slot||d.texture_slot>f.textures.size()||
+       d.color_mask!=15||effective_blend_word(d)!=0x00010001||d.count!=6)return {};
+    const auto& t=f.textures[d.texture_slot-1];
+    if(!t||t->depth24||!t->width||!t->height||uint64_t(t->width)*t->height!=t->pixel_count())return {};
+    const auto vp=d.viewport.value_or(default_viewport(w,h));
+    if(!(vp.xs>0&&vp.ys<0))return {};
+    // All indexed vertices must have a common homogeneous W and form one
+    // axis-aligned position/UV rectangle. The coverage proof checks the
+    // actual two triangles and the scissor, not just a bounding box.
+    float x[6],y[6],u[6],v[6],l=INFINITY,r=-INFINITY,top=INFINITY,bottom=-INFINITY,common=0;
+    for(unsigned i=0;i<6;++i){
+        const auto& a=f.vertices[f.indices[d.first+i]];
+        const float q=d.clip_position?a.w:1.f;
+        if(!(q>=1e-5f)||(!d.clip_position&&a.w!=1.f)||(i&&q!=common)||!std::isfinite(a.u)||!std::isfinite(a.v))return {};
+        common=q;x[i]=a.x/q*vp.xs+vp.xo;y[i]=a.y/q*vp.ys+vp.yo;u[i]=a.u;v[i]=a.v;
+        l=std::min(l,x[i]);r=std::max(r,x[i]);top=std::min(top,y[i]);bottom=std::max(bottom,y[i]);
+    }
+    if(!(l<r&&top<bottom))return {};
+    float ul=0,ur=0,vt=0,vb=0;bool seen[4]{};
+    for(unsigned i=0;i<6;++i){
+        if((x[i]!=l&&x[i]!=r)||(y[i]!=top&&y[i]!=bottom))return {};
+        auto same=[&](unsigned k,float& edge,float value){if(seen[k])return edge==value;seen[k]=true;edge=value;return true;};
+        if(!(x[i]==l?same(0,ul,u[i]):same(1,ur,u[i]))||!(y[i]==top?same(2,vt,v[i]):same(3,vb,v[i])))return {};
+    }
+    auto same_axis=[](float lo,float hi,float uv0,float uv1,unsigned n){
+        // Project the first/last texel centers. Affinity implies every
+        // intervening center lies within the same strict quarter-texel
+        // error margin, away from point-sampler rounding boundaries.
+        auto error=[&](double x){return (double(uv0)+(double(uv1)-uv0)*(x-lo)/(hi-lo))*n-x;};
+        return std::abs(error(.5))<=.25&&std::abs(error(n-.5))<=.25;
+    };
+    if(single_sample&&w==t->width&&h==t->height&&same_axis(l,r,ul,ur,w)&&same_axis(top,bottom,vt,vb,h))return t;
+    if(w%t->width||h%t->height||w<t->width||h<t->height||
+       l!=0||r!=float(w)||top!=0||bottom!=float(h)||ul!=0||ur!=1||vt!=0||vb!=1)return {};
+    return point_scaled_texture(t,w,h);
+}
 std::optional<Frame> postprocess_preview(const Frame& source,const Draw& d,uint32_t w,uint32_t h,
                                          unsigned factor,uint32_t& rw,uint32_t& rh){
     if((factor!=2&&factor!=4&&factor!=8)||!d.programmable||!d.programmable->pixel||

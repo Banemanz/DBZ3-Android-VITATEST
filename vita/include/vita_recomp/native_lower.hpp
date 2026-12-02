@@ -52,5 +52,8 @@ bool native_point_lattice(const Frame&,Draw&,uint32_t width,uint32_t height) noe
 // programmable postprocessing may be shaded at a lower resolution.
 std::optional<Frame> postprocess_preview(const Frame&,const Draw&,uint32_t width,uint32_t height,
                                          unsigned factor,uint32_t& reduced_width,uint32_t& reduced_height);
+// Exact whole-plane point copy: return the immutable input or its integer
+// expansion instead of allocating/submitting another color generation.
+std::shared_ptr<const Texture> native_full_color_copy(const Frame&,uint32_t width,uint32_t height,bool single_sample=false);
 bool native_writes_depth(const Draw&) noexcept;
 }

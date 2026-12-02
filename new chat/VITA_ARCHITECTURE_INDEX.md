@@ -1,6 +1,8 @@
-# Vita native architecture: source-of-truth index (M63)
+# Vita native architecture: source-of-truth index (M74)
 
 Read this before rediscovering the stack.
+
+**M74:** [M74_PACKED_MEMORY_NATIVE_COPY_AND_REPLAY.md](M74_PACKED_MEMORY_NATIVE_COPY_AND_REPLAY.md) — compact ARMv7 page ABI, update-address stream lowering, broader native D3D submission, full-plane copy forwarding, exact seeded pass reuse and cinematic gate.
 
 **M63:** [M63_MESH_DMA_CACHE_AND_DEPTH_RESTORATION.md](M63_MESH_DMA_CACHE_AND_DEPTH_RESTORATION.md) — U16 mesh DMA alignment, 45-unit broader checked ARMv7 windows, scan-resistant exact cache, scalar liveness, depth/stencil seed gate and UI layer probe. M62 log isolates severe texture churn and residual synchronization.
 

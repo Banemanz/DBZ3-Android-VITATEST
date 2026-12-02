@@ -317,7 +317,9 @@ class Renderer {
     };
     using PassCache=std::vector<PassReplay>;
     PassCache graph_replay,fixed_replay;
-    NativePassHistory graph_history,preview_history;
+    NativePassHistory graph_history,preview_history,fixed_restore_history;
+    CpuPassInterner cpu_pass_inputs{[this](const auto& t){return !find_alias(t)&&!compact_texture(*t);}};
+    size_t seeded_replays=0,seeded_keys=0;
     unsigned preview_scale_mask=0,preview_virtual_mask=0;
     size_t virtual_leases=0,virtual_bindings=0,virtual_misses=0,virtual_avoided_bytes=0;
     size_t preview_scale_draws=0,preview_scale_replays=0,preview_scanout_fused=0;
@@ -373,7 +375,7 @@ class Renderer {
         try{cache.push_back({std::move(key),std::move(storage),{},++pass_clock,t.spec.width,t.spec.height,t.pitch,t.color[t.current],t.image[t.current],t.readback_primed[t.current]&&!t.readback_transfer[t.current]});}
         catch(const std::bad_alloc&){} // optional
     }
-    void clear_passes()noexcept{graph_replay.clear();fixed_replay.clear();graph_history.clear();preview_history.clear();}
+    void clear_passes()noexcept{graph_replay.clear();fixed_replay.clear();graph_history.clear();preview_history.clear();fixed_restore_history.clear();cpu_pass_inputs.clear();}
     size_t alias_bytes=0,alias_samples=0;
     size_t exported_generations=0,exported_bytes=0;
     struct GenerationCopyStats {size_t copies=0,bytes=0;};
@@ -2107,7 +2109,7 @@ public:
         // fence, and direct native aliases are checked immediately below.
         if(pending_scene)++scanout_scoped;
         std::optional<NativePassKey> key;
-        try{key.emplace();key->texture(image);}catch(const std::bad_alloc&){key.reset();}
+        try{key.emplace();key->texture(image,0,&cpu_pass_inputs);}catch(const std::bad_alloc&){key.reset();}
         if(direct_active&&(last_presented.lock()==image||(key&&last_scanout_key&&*key==*last_scanout_key))){
             PerfTimer timer{scanout_wait_us};
             const auto now=uint64_t(sceKernelGetSystemTimeWide());
@@ -2280,14 +2282,15 @@ public:
         // Reset of a real, valid depth plane is never elided. Cold
         // depth-free draws leave depth logically invalid as before.
         std::optional<NativePassKey> key;
-        if(defer&&!depth_seed&&(!reset_depth||!preserve)&&!cpu_seed&&spec.width>=64&&spec.height>=64){
+        if(defer&&!depth_seed&&(!reset_depth||!preserve)&&spec.width>=64&&spec.height>=64){
             try{key=fixed_replay_key(f,spec.width,spec.height,uniform_seed?uniform_seed:
-                (!preserve?std::optional<uint32_t>(0xff000000u):std::nullopt));}
+                (!preserve&&!cpu_seed?std::optional<uint32_t>(0xff000000u):std::nullopt),cpu_seed,&cpu_pass_inputs);
+                seeded_keys+=bool(cpu_seed&&key);}
             catch(const std::bad_alloc&){}
         }
         auto* match=find_pass(fixed_replay,key);
         if(match)if(auto* existing=find(spec);existing&&replay_color(*existing,match)){
-            graph_saved_replay_waits+=pending_scene;++fixed_replays;return;
+            graph_saved_replay_waits+=pending_scene;++fixed_replays;seeded_replays+=bool(cpu_seed);return;
         }
         // Independent resident color/depth preservation has its own
         // certificate. CPU/dense seeds and legacy uploads stay serial.
@@ -2298,7 +2301,7 @@ public:
         auto& t=ensure(spec,preserve,pinned.get());
         if(target_in_flight(t.rt)){++graph_hazard_waits;finish_pending();}
         if(preserve&&!t.valid&&!uniform_seed&&!cpu_seed)throw std::logic_error("native target has no prior contents");
-        if(replay_color(t,find_pass(fixed_replay,key))){++fixed_replays;return;}
+        if(replay_color(t,find_pass(fixed_replay,key))){++fixed_replays;seeded_replays+=bool(cpu_seed);return;}
         // If the first draw is proven full coverage and opaque, no color
         // reload or ping-pong is necessary. Depth preservation is independent.
         bool seed=!native_color_independent(f,spec.width,spec.height);
@@ -2320,8 +2323,8 @@ public:
         scene(combined?&*combined:&f,t.rt,&t.color[next],color_only?nullptr:&t.depth,t.color_sync[next],spec.width,spec.height,seed,restore&&!cpu_seed?&t.image[t.current]:nullptr,defer,uniform_seed.value_or(0xff000000),restore?cpu_seed:nullptr,queue_fixed);
         t.current=next;t.valid=true;t.gpu_written[next]=true;
         if(key){
-            bool retain=!repeated_only;
-            if(repeated_only)try{retain=preview_history.observe(*key);}catch(const std::bad_alloc&){}
+            bool retain=!repeated_only&&!cpu_seed;
+            if(repeated_only||cpu_seed)try{retain=(cpu_seed?fixed_restore_history:preview_history).observe(*key);}catch(const std::bad_alloc&){}
             if(retain)store_pass(fixed_replay,std::move(*key),t);
         }
     }
@@ -2336,7 +2339,7 @@ public:
         if(p.uses<p.retry_at)return false;
         std::optional<NativePassKey> key;
         if(!no_replay&&!probe_oracle&&spec.width>=64&&spec.height>=64){
-            try{key=graph_replay_key(packet);}
+            try{key=graph_replay_key(packet,&cpu_pass_inputs);}
             catch(const std::bad_alloc&){}
         }
         auto* match=find_pass(graph_replay,key);
@@ -3002,7 +3005,7 @@ public:
         virtual_bindings=virtual_misses=virtual_avoided_bytes=0;
     }
     bool cached_graph_result(const NativeGraphPacket& packet){
-        try{return bool(find_pass(graph_replay,graph_replay_key(packet)));}
+        try{return bool(find_pass(graph_replay,graph_replay_key(packet,&cpu_pass_inputs)));}
         catch(const std::bad_alloc&){return false;}
     }
     // Approximate preview ONLY: independently compile and certify the smaller render target.
@@ -3159,6 +3162,7 @@ public:
         std::fprintf(log,"GPU PASS REPLAY graph=%u fixed=%u captures=%u pinned=%u\n",
             unsigned(graph_replays),unsigned(fixed_replays),unsigned(pass_captures),
             unsigned(pass_bytes()));
+        std::fprintf(log,"GPU EXACT SEED REPLAY keys=%u hits=%u cpu_content_hits=%u cpu_content_bytes=%u\n",unsigned(seeded_keys),unsigned(seeded_replays),unsigned(cpu_pass_inputs.hits()),unsigned(cpu_pass_inputs.bytes()));
         std::fprintf(log,"GPU REPLAY ADMISSION graph_keys=%u transient_bypass=%u adopted=%u graph_detached=%u gates=%u/%u\n",unsigned(graph_key_hits),unsigned(graph_admission_bypass),unsigned(cross_target_replays),unsigned(graph_detached),unsigned(cross_target_replay_certified),unsigned(graph_detach_certified));
         std::fprintf(log,"GPU COMPACT INGEST mask=%05x binds=%u misses=%u bytes=%llu rgba_avoided=%llu\n",compact_bind_mask,unsigned(compact_bindings),unsigned(compact_misses),(unsigned long long)compact_uploaded_bytes,(unsigned long long)compact_rgba_avoided);
         std::fprintf(log,"GPU POOL DIRECT bindings=%u saved_upload_bytes=%llu\n",unsigned(pool_direct_bindings),(unsigned long long)pool_saved_bytes);
@@ -3189,6 +3193,7 @@ struct GxmBackend::Impl {
 #else
     unsigned preview_factor=0;
 #endif
+    size_t forwarded_copies=0,forwarded_bytes=0;
     size_t preview_draws=0,preview_gpu_attempts=0,preview_gpu_draws=0,preview_expands=0,preview_early=0,preview_native_scales=0;
     size_t detached_batches=0,detached_draws=0,restore_elisions=0;
     size_t depth_seed_passes=0,depth_seed_rectangles=0,depth_seed_rejects=0;
@@ -3274,6 +3279,7 @@ struct GxmBackend::Impl {
                 unsigned(unsupported_draws),unsigned(profile_rejects),unsigned(depth_rejects),unsigned(avoided_reads),
                 (unsigned long long)lower_us,(unsigned long long)cpu_us,(unsigned long long)native_us,
                 unsigned(shadow.replay_hits()),unsigned(shadow.replay_misses()),unsigned(shadow.replay_bytes()),unsigned(lattice_draws),unsigned(depth_write_only),preview_factor,unsigned(preview_draws),(unsigned long long)preview_us);
+            std::fprintf(log,"GPU NATIVE COPY FORWARD count=%u logical_bytes=%llu\n",unsigned(forwarded_copies),(unsigned long long)forwarded_bytes);
             std::fprintf(log,"GPU PREVIEW LEASE native_scales=%u lazy=%u\n",unsigned(preview_native_scales),unsigned(preview_expands));
             std::fprintf(log,"GPU PREVIEW NATIVE attempts=%u passed=%u cpu_fallback=%u expands=%u early=%u\n",unsigned(preview_gpu_attempts),unsigned(preview_gpu_draws),unsigned(preview_draws-preview_gpu_draws),unsigned(preview_expands),unsigned(preview_early));
             const auto& mc=material_cache.stats();
@@ -3458,6 +3464,17 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
             uint32_t color=native.vertices[native.indices[d.first]].rgba;bool uniform=true;
             for(uint32_t i=1;i<d.count;++i)uniform&=native.vertices[native.indices[d.first+i]].rgba==color;
             if(uniform){b.shadow.clear_region(spec,{0,0,spec.width,spec.height},color,{});b.cpu_written(spec,true,false);++b.fast_clears;return;}
+        }
+        // Exact transfer passes do not need a GXM scene at all. Preserve
+        // the immutable owner and publish the identical logical color;
+        // depth/stencil are untouched and no sampled pixel comparison.
+        std::shared_ptr<const Texture> copy_image;
+        try{copy_image=native_full_color_copy(native,spec.width,spec.height,!spec.samples_log2);}catch(const std::bad_alloc&){}
+        if(auto image=std::move(copy_image)){
+            b.shadow.adopt_full_color_lease(spec,std::move(image));
+            b.cpu_written(spec,true,false);
+            ++b.forwarded_copies;b.forwarded_bytes+=size_t(spec.width)*spec.height*4;
+            return;
         }
         native.draws.clear();
     }

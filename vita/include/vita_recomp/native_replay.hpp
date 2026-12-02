@@ -4,7 +4,45 @@
 #include <cstring>
 #include <algorithm>
 #include <type_traits>
+#include <functional>
 namespace vita_recomp::render {
+// A small bounded CPU-only content interner. Re-created RGBA snapshots
+// can describe identical immutable inputs; compare every byte before
+// canonicalizing. Never read a deferred/GPU-only image or rely on a hash.
+// The renderer excludes compact/driver-backed source representations.
+class CpuPassInterner {
+    using Image=std::shared_ptr<const Texture>;
+    std::vector<Image> entries_;
+    size_t bytes_=0;
+    size_t hits_=0;
+    std::function<bool(const Image&)> eligible_;
+    static constexpr size_t budget=2u*1024*1024,limit=4;
+public:
+    explicit CpuPassInterner(std::function<bool(const Image&)> eligible={}):eligible_(std::move(eligible)){}
+    Image canonical(const Image& t){
+        if(!t||t->deferred||t->depth24||!t->width||!t->height||
+           uint64_t(t->width)*t->height!=t->rgba.size()||t->rgba.size()>budget/4||
+           (eligible_&&!eligible_(t)))return t;
+        const size_t bytes=t->rgba.size()*4;
+        auto it=std::find_if(entries_.begin(),entries_.end(),[&](const Image& a){
+            return a==t||(a->width==t->width&&a->height==t->height&&a->depth_swizzle==t->depth_swizzle&&
+                a->rgba.size()==t->rgba.size()&&a->rgba.front()==t->rgba.front()&&a->rgba.back()==t->rgba.back()&&
+                std::memcmp(a->rgba.data(),t->rgba.data(),bytes)==0);
+        });
+        if(it!=entries_.end()){
+            auto hit=*it;if(hit!=t)++hits_;
+            if(it+1!=entries_.end())std::rotate(it,it+1,entries_.end());
+            return hit;
+        }
+        while(!entries_.empty()&&(entries_.size()>=limit||bytes_+bytes>budget)){
+            bytes_-=entries_.front()->rgba.size()*4;entries_.erase(entries_.begin());
+        }
+        entries_.push_back(t);bytes_+=bytes;return t;
+    }
+    size_t hits()const noexcept{return hits_;}
+    size_t bytes()const noexcept{return bytes_;}
+    void clear()noexcept{entries_.clear();bytes_=0;}
+};
 // A pass key is an exact immutable input descriptor, not a raster
 // fingerprint or a sampled framebuffer comparison. Texture ownership is
 // weak: expired or changed generations are misses, even with equal IDs.
@@ -28,7 +66,7 @@ struct NativePassKey {
     // Distinct wrappers may describe the same physical grid or channel map.
     // Keep the root weak, and encode every mapping/dimension explicitly;
     // never hash/sparsely inspect pixels or equate unrelated generations.
-    void texture(const std::shared_ptr<const Texture>& t,unsigned depth=0){
+    void texture(const std::shared_ptr<const Texture>& t,unsigned depth=0,CpuPassInterner* interner=nullptr){
         if(!t){append(uint8_t(0));textures.emplace_back(t);return;}
         append(t->width);append(t->height);append(t->depth24);append(t->depth_swizzle);
         if(depth<8&&!t->depth24&&t->deferred){
@@ -42,18 +80,18 @@ struct NativePassKey {
                     (uint64_t(t->height)<<view->dest_y)<=(uint64_t(src->height)<<view->source_y)&&sw==0x688;
                 if(valid){
                     append(uint8_t(2));append(view->source_x);append(view->source_y);append(view->dest_x);
-                    append(view->dest_y);append(view->all_samples);texture(src,depth+1);return;
+                    append(view->dest_y);append(view->all_samples);texture(src,depth+1,interner);return;
                 }
             }
             if(valid&&t->deferred->point_scale()&&!view&&sw==0x688){
-                append(uint8_t(4));texture(src,depth+1);return;
+                append(uint8_t(4));texture(src,depth+1,interner);return;
             }
             if(valid&&!view&&src->width==t->width&&src->height==t->height&&sw!=0x688){
                 for(unsigned i=0;i<4;++i)valid&=((sw>>(3*i))&7)<=5;
-                if(valid){append(uint8_t(3));append(sw);texture(src,depth+1);return;}
+                if(valid){append(uint8_t(3));append(sw);texture(src,depth+1,interner);return;}
             }
         }
-        append(uint8_t(1));textures.emplace_back(t);
+        append(uint8_t(1));textures.emplace_back(interner?interner->canonical(t):t);
     }
     bool operator==(const NativePassKey& b)const{
         if(bytes!=b.bytes||textures.size()!=b.textures.size())return false;
@@ -81,7 +119,7 @@ public:
     }
     void clear()noexcept{recent_.clear();}
 };
-inline NativePassKey graph_replay_key(const NativeGraphPacket& p){
+inline NativePassKey graph_replay_key(const NativeGraphPacket& p,CpuPassInterner* interner=nullptr){
     NativePassKey key;
     key.append(p.width);key.append(p.height);key.append(p.varying_pairs);
     key.append(p.perspective);key.append(p.temp_pairs);key.append(p.uniform_reads);key.append(p.dependent_reads);
@@ -90,15 +128,16 @@ inline NativePassKey graph_replay_key(const NativeGraphPacket& p){
     key.append(p.viewport.xs);key.append(p.viewport.xo);key.append(p.viewport.ys);
     key.append(p.viewport.yo);key.append(p.viewport.zs);key.append(p.viewport.zo);
     key.append(p.reads.size());
-    for(const auto& r:p.reads){key.texture(r.binding());key.append(r.shader_swizzle);key.append(r.filter);key.append(r.u);key.append(r.v);}
+    for(const auto& r:p.reads){key.texture(r.binding(),0,interner);key.append(r.shader_swizzle);key.append(r.filter);key.append(r.u);key.append(r.v);}
     return key;
 }
 // Fixed material pass may depend on a known uniform seed, but never on an
 // unknown prior color or on depth/stencil. Compact indexed geometry only.
 inline std::optional<NativePassKey> fixed_replay_key(const Frame& f,uint32_t w,uint32_t h,
-        std::optional<uint32_t> uniform_seed){
+        std::optional<uint32_t> uniform_seed,std::shared_ptr<const Texture> restore_seed={},CpuPassInterner* interner=nullptr){
     if(f.draws.empty()||f.draws.size()>8||
-       (!uniform_seed&&!native_color_independent(f,w,h)))return {};
+       (!uniform_seed&&!restore_seed&&!native_color_independent(f,w,h))||
+       (restore_seed&&(uniform_seed||restore_seed->depth24||restore_seed->width!=w||restore_seed->height!=h)))return {};
     size_t referenced=0;
     for(const auto& d:f.draws){
         if(uint64_t(d.first)+d.count>f.indices.size()||d.count>192-referenced)return {};
@@ -106,6 +145,7 @@ inline std::optional<NativePassKey> fixed_replay_key(const Frame& f,uint32_t w,u
     }
     NativePassKey k;
     k.append(w);k.append(h);k.append(bool(uniform_seed));k.append(uniform_seed.value_or(0));
+    k.append(bool(restore_seed));if(restore_seed)k.texture(restore_seed,0,interner);
     k.append(f.draws.size());
     auto stencil=[&](const StencilFace& s){
         k.append(s.test);k.append(s.fail);k.append(s.depth_fail);k.append(s.pass);
@@ -113,7 +153,7 @@ inline std::optional<NativePassKey> fixed_replay_key(const Frame& f,uint32_t w,u
     };
     auto texture=[&](uint16_t slot){
         if(!slot||slot>f.textures.size()||!f.textures[slot-1])return false;
-        k.texture(f.textures[slot-1]);return true;
+        k.texture(f.textures[slot-1],0,interner);return true;
     };
     for(const auto& d:f.draws){
         if(d.programmable||native_needs_depth(d))return {};

@@ -240,15 +240,16 @@ bool vita_d3d_entry(unsigned role,PPCContext& ctx,uint8_t* base){
     auto& exec=HookExec::from(base);
     if(role>=d3d_calls.size()||hook_owner.load(std::memory_order_acquire)!=&exec)return false;
     d3d_calls[role].fetch_add(1,std::memory_order_relaxed);
-    if(role==5&&native_clean_kickoff(exec,ctx)){d3d_fast[role].fetch_add(1,std::memory_order_relaxed);return true;}
     if(role>1&&role!=5&&role!=8&&role!=9&&role!=10)return false;
+    if(role==5){
+        std::optional<uint32_t> result;
+        try{result=fast_d3d_kickoff(exec.memory,ctx.r3.u32);}catch(const Fault&){}
+        if(result)ctx.r3.u64=*result;
+        else if(!native_clean_kickoff(exec,ctx))return false;
+        d3d_fast[role].fetch_add(1,std::memory_order_relaxed);return true;
+    }
     try{
         if(role==10)return fast_blocker(exec,ctx);
-        if(role==5){
-            auto result=fast_d3d_kickoff(exec.memory,ctx.r3.u32);
-            if(!result)return false;
-            ctx.r3.u64=*result;d3d_fast[role].fetch_add(1,std::memory_order_relaxed);return true;
-        }
         if(role==8||role==9){
             auto result=role==8?fast_d3d_ring_allocate(exec.memory,ctx.r3.u32,ctx.r4.u32,ctx.r5.u32,ctx.r6.u32):
                                 fast_d3d_inline_allocate(exec.memory,ctx.r3.u32,ctx.r4.u32,ctx.r5.u32);

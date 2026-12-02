@@ -21,8 +21,8 @@ std::string describe(FaultCode code, uint32_t address, size_t size) {
 }
 }
 namespace {
-// Kept outside GuestMemory to preserve the exact private-AOT ABI. Hot
-// scalar loads still use the original inlined Page::data test. Only
+// Kept outside GuestMemory to avoid enlarging the hot memory object. Hot
+// scalar loads use the inlined tagged Page pointer test. Only
 // trapped pages enter the checked slow path.
 struct DeferredRange {
     uint32_t physical;size_t size;uint8_t* data;uint64_t key;
@@ -53,10 +53,10 @@ uint8_t* GuestMemory::deferred_destination(uint32_t p,size_t n)const{
     }
     const auto views=physical_views(p);
     const auto* first=page(views[0]);
-    if(!first||!first->data||!first->block||!first->writable)return nullptr;
+    if(!first||!first->data()||!first->block||!first->writable())return nullptr;
     auto* b=first->block;
     if(b->refs!=3*(b->bytes/page_size))return nullptr;
-    const auto start=reinterpret_cast<uintptr_t>(first->data),base=reinterpret_cast<uintptr_t>(b->data);
+    const auto start=reinterpret_cast<uintptr_t>(first->data()),base=reinterpret_cast<uintptr_t>(b->data);
     if(start<base||start-base>b->bytes||n>b->bytes-(start-base)||p<start-base+page_size)return nullptr;
     // Prove the *whole block* has exactly the canonical three aliases.
     // A mere reference count could hide a missing alias elsewhere and
@@ -68,23 +68,23 @@ uint8_t* GuestMemory::deferred_destination(uint32_t p,size_t n)const{
         const auto* pg=page(view+uint32_t(i));
         if(!pg||pg->block!=b)return nullptr;
         const uint32_t at=block_phys+uint32_t(i);
-        if(at>=p&&uint64_t(at)<uint64_t(p)+n&&!pg->writable)return nullptr;
-        if(pg->data==b->data+i)continue;
-        if(pg->data||state==registry.states.end())return nullptr;
+        if(at>=p&&uint64_t(at)<uint64_t(p)+n&&!pg->writable())return nullptr;
+        if(pg->data()==b->data+i)continue;
+        if(pg->data()||state==registry.states.end())return nullptr;
         bool trapped=false;
         for(auto& e:state->second.entries)
             if(at>=e.physical&&uint64_t(at)<uint64_t(e.physical)+e.size&&
                e.data+(at-e.physical)==b->data+i){trapped=true;break;}
         if(!trapped)return nullptr;
     }
-    return first->data;
+    return first->data();
 }
 bool GuestMemory::can_defer_physical(uint32_t p,size_t n)const{
     auto& r=deferred_registry();std::lock_guard lock(r.lock);return deferred_destination(p,n)!=nullptr;
 }
 void GuestMemory::publish_deferred_pages(uint32_t p,size_t n,uint8_t* data)noexcept{
     for(auto view:physical_views(p))for(size_t i=0;i<n;i+=page_size)
-        page(view+uint32_t(i))->data=data?data+i:nullptr;
+        page(view+uint32_t(i))->set_data(data?data+i:nullptr);
 }
 bool GuestMemory::defer_physical(uint32_t p,size_t n,uint64_t key,
                               std::shared_ptr<const void> payload,DeferredWriter writer){
@@ -342,13 +342,13 @@ bool GuestMemory::alias(uint32_t dst, uint32_t src, size_t n, bool writable) {
     // Alias permissions cannot elevate a read-only source.
     if (writable)
         for (size_t off = 0; off < n; off += page_size)
-            if (!page(src + uint32_t(off))->writable) return false;
+            if (!page(src + uint32_t(off))->writable()) return false;
     // Ensure new aliases cannot bypass a deferred physical projection.
-    for(size_t off=0;off<n;off+=page_size){auto a=src+uint32_t(off);if(!page(a)->data)materialize_deferred(a,DeferredReason::mapping);}
+    for(size_t off=0;off<n;off+=page_size){auto a=src+uint32_t(off);if(!page(a)->data())materialize_deferred(a,DeferredReason::mapping);}
     try { prepare_tables(dst,n); } catch (const std::bad_alloc&) { return false; }
     for (size_t off = 0; off < n; off += page_size) {
         auto p = *page(src + uint32_t(off));
-        p.writable = writable;
+        p.set_writable(writable);
         ++p.block->refs;
         *page(dst + uint32_t(off)) = p;
     }
@@ -358,7 +358,7 @@ bool GuestMemory::alias(uint32_t dst, uint32_t src, size_t n, bool writable) {
 bool GuestMemory::unmap(uint32_t a, size_t n) {
     if (!page_range(a,n) || !present(a,n)) return false;
     for (size_t off = 0; off < n; off += page_size) {
-        auto at=a+uint32_t(off);if(!page(at)->data)materialize_deferred(at,DeferredReason::mapping);
+        auto at=a+uint32_t(off);if(!page(at)->data())materialize_deferred(at,DeferredReason::mapping);
         auto& p = *page(at);
         --p.block->refs;
         p = {};
@@ -374,7 +374,7 @@ bool GuestMemory::unmap(uint32_t a, size_t n) {
 }
 bool GuestMemory::protect(uint32_t a, size_t n, bool writable) {
     if (!page_range(a,n) || !present(a,n)) return false;
-    for (size_t off = 0; off < n; off += page_size){auto at=a+uint32_t(off);if(!page(at)->data)materialize_deferred(at,DeferredReason::mapping);page(at)->writable=writable;}
+    for (size_t off = 0; off < n; off += page_size){auto at=a+uint32_t(off);if(!page(at)->data())materialize_deferred(at,DeferredReason::mapping);page(at)->set_writable(writable);}
     return true;
 }
 size_t GuestMemory::metadata_bytes() const noexcept {
@@ -387,9 +387,9 @@ const GuestMemory::Page& GuestMemory::checked(uint32_t a, Access access) const {
     if (is_mmio(a)) throw Fault(FaultCode::mmio,a,1);
     auto p = page(a);
     if (!p || !p->block) throw Fault(FaultCode::unmapped,a,1);
-    if (access == Access::write && !p->writable) throw Fault(FaultCode::protection,a,1);
-    if(!p->data)materialize_deferred(a,access==Access::read?DeferredReason::read:DeferredReason::write);
-    if(!p->data)throw Fault(FaultCode::unmapped,a,1);
+    if (access == Access::write && !p->writable()) throw Fault(FaultCode::protection,a,1);
+    if(!p->data())materialize_deferred(a,access==Access::read?DeferredReason::read:DeferredReason::write);
+    if(!p->data())throw Fault(FaultCode::unmapped,a,1);
     return *p;
 }
 void GuestMemory::validate(uint32_t a, size_t n, Access access) const {
@@ -406,12 +406,12 @@ const uint8_t* GuestMemory::contiguous(uint32_t a, size_t n, size_t align, Acces
     if (n <= page_size && align <= page_size)
         if (auto p = fast_page(a,n,access)) return p;
     const auto& first = checked(a,access);
-    auto p = first.data + (a & (page_size-1));
+    auto p = first.data() + (a & (page_size-1));
     for (uint64_t off = page_size - (a & (page_size-1)); off < n; off += page_size) {
         const auto& next = checked(a + uint32_t(off),access);
         // Integer comparison avoids pointer arithmetic outside an allocation.
         if (next.block != first.block ||
-            reinterpret_cast<uintptr_t>(next.data) - reinterpret_cast<uintptr_t>(p) != off)
+            reinterpret_cast<uintptr_t>(next.data()) - reinterpret_cast<uintptr_t>(p) != off)
             throw Fault(FaultCode::range,a,n);
     }
     return p;
@@ -450,7 +450,7 @@ void GuestMemory::check_write(uint32_t a,size_t n,size_t align)const{
         if(is_mmio(at))throw Fault(FaultCode::mmio,at,1);
         const auto* p=page(at);
         if(!p||!p->block)throw Fault(FaultCode::unmapped,at,1);
-        if(!p->writable)throw Fault(FaultCode::protection,at,1);
+        if(!p->writable())throw Fault(FaultCode::protection,at,1);
         off+=std::min(n-off,page_size-(at&(page_size-1)));
     }
 }
@@ -460,7 +460,7 @@ void GuestMemory::read(uint32_t a, void* output, size_t n) const {
     for (size_t off = 0; off < n;) {
         auto here = a + uint32_t(off);
         auto chunk = std::min(n-off,page_size-(here & (page_size-1)));
-        std::memcpy(out+off,page(here)->data+(here & (page_size-1)),chunk);
+        std::memcpy(out+off,page(here)->data()+(here & (page_size-1)),chunk);
         off += chunk;
     }
 }
@@ -471,7 +471,7 @@ void GuestMemory::write(uint32_t a, const void* input, size_t n) {
     for (size_t off = 0; off < n;) {
         auto here = a + uint32_t(off);
         auto chunk = std::min(n-off,page_size-(here & (page_size-1)));
-        std::memcpy(page(here)->data+(here & (page_size-1)),in+off,chunk);
+        std::memcpy(page(here)->data()+(here & (page_size-1)),in+off,chunk);
         off += chunk;
     }
 }

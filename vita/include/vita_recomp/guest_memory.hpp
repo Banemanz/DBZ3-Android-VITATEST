@@ -79,7 +79,7 @@ public:
     // Full page-aligned physical writes may be represented by an immutable
     // payload until a CPU/incompatible GPU access actually needs bytes.
     // The three A/C/E views are trapped together using the existing
-    // null-data slow-path sentinel; no AOT object layout changes.
+    // null-data slow-path sentinel, including the tagged write bit.
     using DeferredWriter=void(*)(uint8_t*,size_t,const void*,uint64_t);
     struct DeferredStats {uint64_t installed=0,replaced=0,materialized=0,bytes=0,hits=0;size_t pending=0;
         uint64_t reads=0,writes=0,mapping_changes=0,evictions=0,flushes=0,materialized_bytes=0;
@@ -189,10 +189,20 @@ private:
     static std::shared_ptr<Backing> allocate_backing(size_t bytes,bool pooled,bool native_only=false);
     void publish_block(uint32_t address,std::unique_ptr<Block> block,bool writable);
     struct Page {
-        uint8_t* data = nullptr;
+        // Page bases are always page aligned. Use bit 0 for write permission
+        // rather than a third ARM word, including deferred (null) backing.
+        // This makes the hot table entry an 8-byte pair on ARMv7.
+        uintptr_t tagged = 0;
         Block* block = nullptr;
-        bool writable = false;
+        Page()=default;
+        Page(uint8_t* data,Block* owner,bool writable) noexcept
+            :tagged(reinterpret_cast<uintptr_t>(data)|uintptr_t(writable)),block(owner){}
+        uint8_t* data()const noexcept{return reinterpret_cast<uint8_t*>(tagged&~uintptr_t(1));}
+        bool writable()const noexcept{return bool(tagged&1u);}
+        void set_data(uint8_t* data)noexcept{tagged=reinterpret_cast<uintptr_t>(data)|(tagged&1u);}
+        void set_writable(bool value)noexcept{tagged=(tagged&~uintptr_t(1))|uintptr_t(value);}
     };
+    static_assert(sizeof(Page)==2*sizeof(void*), "compact page ABI");
     using Table = std::array<Page, 1024>;
     std::array<std::unique_ptr<Table>, 1024> tables_{};
     std::vector<std::unique_ptr<Block>> blocks_;
@@ -223,8 +233,11 @@ private:
     uint8_t* fast_page(uint32_t a, size_t n, Access access) const noexcept {
         if ((a & (page_size - 1)) > page_size - n) return nullptr;
         auto p = page(a);
-        return p && p->data && (access == Access::read || p->writable)
-            ? p->data + (a & (page_size - 1)) : nullptr;
+        if(!p)return nullptr;
+        const auto entry=p->tagged;
+        if(entry<=1u||(access==Access::write&&!(entry&1u)))return nullptr;
+        // The offset and permission bit never overlap the page base.
+        return reinterpret_cast<uint8_t*>((entry&~uintptr_t(1))+(a&(page_size-1)));
     }
     const uint8_t* contiguous(uint32_t address, size_t size, size_t alignment, Access access) const;
 

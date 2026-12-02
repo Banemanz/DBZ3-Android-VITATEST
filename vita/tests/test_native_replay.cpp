@@ -63,21 +63,28 @@ void kickoff(){
         m.store<uint64_t>(d+12248,(mask&4)?0:0xffffffffull);
         m.store<uint8_t>(d+11070,(mask&8)?4:0);
         put(d+12256,0);
-        auto expected=(mask&1)?KickoffPrelude::original:(mask&2)?KickoffPrelude::frontier:
-            (mask&12)?KickoffPrelude::original:KickoffPrelude::clean;
+        auto expected=(mask&1)?KickoffPrelude::recording:(mask&2)?KickoffPrelude::frontier:
+            (mask&12)?KickoffPrelude::dirty:KickoffPrelude::clean;
         check(kickoff_prelude(m,d)==expected,"ordinary kickoff predicate parity");
     }
     m.store<uint8_t>(d+11068,0);put(d+13600,0);m.store<uint64_t>(d+12248,0xffffffffull);m.store<uint8_t>(d+11070,0);
-    put(d+12256,1);check(kickoff_prelude(m,d)==KickoffPrelude::original,"dirty configuration falls back");put(d+12256,0);
+    put(d+12256,1);check(kickoff_prelude(m,d)==KickoffPrelude::dirty,"dirty configuration preserved");put(d+12256,0);
     struct Reg{union {uint64_t u64=0;uint32_t u32;};};
-    struct Context{Reg r1,r3,r4,r5,r6,r7,r12,r30,r31;uint64_t lr=0;};
+    struct Context{Reg r1,r3,r4,r5,r6,r7,r8,r9,r12,r30,r31;uint64_t lr=0;};
     struct Fixture {
-        GuestMemory& memory;unsigned submits=0,waits=0;
-        bool lookup(uint32_t a){return a==0x822321B0u||a==0x82231110u;}
+        GuestMemory& memory;unsigned submits=0,waits=0,configs=0,allocs=0,packets=0;
+        bool lookup(uint32_t a){return a==0x822321B0u||a==0x82231110u||a==0x82231850u||a==0x82231328u||a==0x82231FB0u;}
         void call(uint32_t a,Context& c){
             if(a==0x822321B0u){
                 check(c.lr==0x82232588u&&c.r1.u32==d+0x3f000-112&&c.r31.u32==d&&c.r3.u32==d,"guest-compatible submit frame");
                 ++submits;memory.store<uint32_t>(d+48,0xabcdef00);
+            }else if(a==0x82231850u){
+                check(c.lr==0x82232540u&&c.r4.u32==c.r1.u32+84&&c.r5.u32==c.r1.u32+80,"configuration helper ABI");
+                memory.store<uint32_t>(c.r4.u32,0x12340000);memory.store<uint32_t>(c.r5.u32,6);++configs;
+            }else if(a==0x82231328u){
+                check(c.lr==0x8223255Cu&&c.r4.u32==4&&c.r5.u32==4,"allocation ABI");c.r3.u64=command;++allocs;
+            }else if(a==0x82231FB0u){
+                check(c.lr==0x82232580u&&c.r3.u32==d&&c.r4.u32==command&&c.r5.u32==0x12340000&&c.r6.u32==6&&c.r7.u32==0&&c.r8.u32==d+13760&&c.r9.u32==0,"configuration packet submit ABI");++packets;
             }else{
                 check(c.lr==0x822325CCu&&c.r4.u32==42&&c.r5.u64==0&&c.r6.u64==0&&c.r7.u64==0,"optional fence args");
                 ++waits;
@@ -85,6 +92,7 @@ void kickoff(){
         }
     } fixture{m};
     check(m.commit(0x8251d000,4096),"SDK control page");
+    put(d+15332,0); // force the original submit helper in this ABI fixture
     for(unsigned test=0;test<4;++test){
         put(d+13600,(test&1)?1:0);m.store<uint8_t>(d+11069,0);put(0x8251dd88,(test&2)?1:0);put(d+11036,44);
         Context c;c.r1.u64=d+0x3f000;c.r3.u64=d;c.r30.u64=0x1111222233334444ull;c.r31.u64=0xaaaabbbbccccddddull;c.lr=0x12345678;
@@ -94,6 +102,23 @@ void kickoff(){
         check(bool(m.load<uint8_t>(d+11069)&2)==bool(test&2),"wait state");
     }
     check(fixture.submits==4&&fixture.waits==2,"real submit and wait callback counts");
+    put(d+13600,0);put(d+12256,1);put(0x8251dd88,0);
+    Context dirty;dirty.r1.u64=d+0x3f000;dirty.r3.u64=d;dirty.r30.u64=0x11223344;dirty.lr=0x65432100;
+    check(native_clean_kickoff(fixture,dirty)&&fixture.configs==1&&fixture.allocs==1&&fixture.packets==1&&fixture.submits==5,"dirty kickoff real helpers");
+    check(dirty.r1.u64==d+0x3f000&&dirty.lr==0x65432100&&dirty.r30.u64==0x11223344&&dirty.r3.u32==0xabcdef00,"dirty caller frame restored");
+    put(d+13600,1);
+    for(unsigned state:{0u,0x20u})for(unsigned words=0;words<256;++words){
+        m.store<uint8_t>(d+11069,state);put(d+15332,command);put(d+48,command+words*4-4);put(d+56,command+0x1000);
+        put(d+13772,ring);put(d+13776,ring+0x1000);put(ring,0xdeadbeef);put(ring+4,0xcafebabe);
+        check(fast_d3d_frontier_submit(m,d),"native deferred recording frontier");
+        auto end=(command+words*4+31)&~31u;
+        check(get(d+15332)==end&&get(d+48)==end-4,"exact aligned frontier");
+        bool emit=words&&!(state&0x20);
+        check(get(d+13772)==ring+(emit?8:0)&&get(ring)==(emit?(0x81000000u|words):0xdeadbeef)&&
+            get(ring+4)==(emit?((command&0x1fffffffu)+(((command>>20)+512u)&0x1000u)):0xcafebabe),"exact indirect packet");
+    }
+    put(d+15332,command);put(d+48,command+124);put(d+13772,ring+0xffc);m.store<uint8_t>(d+11069,0);
+    check(!fast_d3d_frontier_submit(m,d)&&get(d+13772)==ring+0xffc&&get(d+48)==command+124,"native frontier overflow untouched");
 }
 void scaled_color(){
     auto src=std::make_shared<const Texture>(3,2,RenderPixels{0xff010203,0x04050607,0x08090a0b,0x0c0d0e0f,0x10111213,0x14151617});
@@ -124,6 +149,49 @@ void scaled_color(){
         check(!integer_point_scale(*c,*src)&&!(ka==kc),"noninteger scale not fused or aliased");
         check(a->pixels().size()==size_t(3*f)*2*f,"deferred extent");
     }
+}
+void immutable_copy_and_seed(){
+    RenderPixels pixels(64*48);
+    for(size_t i=0;i<pixels.size();++i)pixels[i]=0xff000000u|uint32_t(i*0x010f0du);
+    auto src=std::make_shared<const Texture>(64,48,pixels);
+    for(unsigned fx:{1u,2u,4u})for(unsigned fy:{1u,2u,4u}){
+        auto f=texture_frame(src);f.draws[0].filter=Filter::point;
+        auto out=native_full_color_copy(f,64*fx,48*fy);
+        check(bool(out),"whole plane copy admitted");
+        ReferenceSurface ref;reference_submit(f,ref,64*fx,48*fy,false);
+        check(out->pixels()==ref.color.rgba,"whole plane lease pixel parity");
+    }
+    auto f=texture_frame(src);
+    auto reject=[&](auto change){auto g=f;change(g);check(!native_full_color_copy(g,64,48),"unsafe copy rejected");};
+    reject([](auto& g){g.draws[0].filter=Filter::linear;});
+    reject([](auto& g){g.draws[0].depth_write=true;});
+    reject([](auto& g){g.draws[0].color_mask=7;});
+    reject([](auto& g){g.draws[0].tinted=true;});
+    reject([](auto& g){g.draws[0].scissor=Scissor{0,0,32,48};});
+    reject([](auto& g){g.vertices[0].u=.25f;});
+    reject([](auto& g){g.vertices[0].w=2;});
+    auto part=f;part.draws[0].scissor=Scissor{0,0,32,48};
+    CpuPassInterner interner;NativePassHistory history;std::optional<NativePassKey> cached;
+    unsigned submits=0,hits=0;
+    for(unsigned i=0;i<1024;++i){
+        // Fresh wrappers and byte buffers; exact restored input content
+        // stays unchanged, so the compound pass should settle.
+        auto seed=std::make_shared<const Texture>(64,48,pixels);
+        auto k=fixed_replay_key(part,64,48,{},seed,&interner);
+        check(bool(k),"immutable restored color key");
+        if(cached&&*cached==*k)++hits;
+        else{++submits;if(history.observe(*k))cached=std::move(k);}
+    }
+    check(submits==2&&hits==1022&&interner.hits()>=1022,"1024 exact restored draws collapse to two");
+    auto changed=pixels;changed[changed.size()/2]^=1;auto diff=std::make_shared<const Texture>(64,48,std::move(changed));
+    check(cached&&*cached!=*fixed_replay_key(part,64,48,{},diff,&interner),"interior pixel mutation invalidates restored pass");
+    auto view=point_scaled_texture(src,128,96);
+    check(interner.canonical(view)==view&&!view->cpu_resident(),"never materialize GPU/deferred input");
+    check(!fixed_replay_key(part,64,48,0xff000000,src,&interner),"ambiguous seed rejected");
+    auto depth=part;depth.draws[0].depth_write=true;
+    check(!fixed_replay_key(depth,64,48,{},src,&interner),"depth writes never elided");
+    interner.clear();check(interner.bytes()==0,"bounded canonical storage release");
+    std::cout<<"M74 exact restored-pass replay: "<<submits<<" submits / "<<hits<<" reuses across 1024 immutable identical inputs\n";
 }
 void replay(const char* path){
     auto t=std::make_shared<const Texture>(2,2,RenderPixels{0xff2040b0,0xff10b060,0xffc0b040,0xffd04080});
@@ -270,4 +338,4 @@ void parallel_ranges(){
     }
     check(exact,"odd-sized parallel scanout and padding parity");
 }
-int main(int argc,char** argv){blocker();kickoff();scaled_color();parallel_ranges();replay(argc>1?argv[1]:nullptr);std::cout<<count<<" native replay/blocker checks passed\n";}
+int main(int argc,char** argv){blocker();kickoff();scaled_color();immutable_copy_and_seed();parallel_ranges();replay(argc>1?argv[1]:nullptr);std::cout<<count<<" native replay/blocker checks passed\n";}

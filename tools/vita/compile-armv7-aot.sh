@@ -21,7 +21,9 @@ mkdir -p "$(dirname "$out")"
 work=$(mktemp -d "$(dirname "$out")/.armv7-aot-XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 python3 tools/vita/optimize_armv7_aot.py "$src" "$work/pre-bulk-source" "${overlay[@]}" --report "$work/report.json"
-python3 tools/vita/batch_armv7_loops.py "$work/pre-bulk-source" "$work/source" --report "$work/bulk-report.json"
+python3 tools/vita/batch_armv7_loops.py "$work/pre-bulk-source" "$work/pre-stream-source" --report "$work/bulk-report.json"
+python3 tools/vita/batch_armv7_streams.py "$work/pre-stream-source" "$work/source" --report "$work/stream-report.json"
+rm -rf "$work/pre-stream-source"
 rm -rf "$work/pre-bulk-source"
 python3 tools/vita/prepare_sdk_headers.py "$VITA_REXSDK" "$work/sdk-headers"
 mkdir "$work/objects"

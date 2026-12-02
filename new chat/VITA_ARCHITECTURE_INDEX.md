@@ -340,3 +340,5 @@ counter deltas; exact native device parity and FPS still unmeasured.
 - [M72 Virtual preview color and automatic movies](M72_VIRTUAL_COLOR_AND_AUTOMATIC_MOVIES.md)
 
 - [M73 Batch ARMv7 memory and cinema I/O](M73_BATCH_MEMORY_AND_CINEMA_IO.md) — full generated memory-loop rewrite; ordinary clean/frontier KickOff wrapper; bounded SFD read-ahead and stack witnesses; duplicate scanout cadence.
+
+- [M81 Turbo color and reusable native vertex templates](M81_TURBO_COLOR_AND_NATIVE_VERTEX_TEMPLATES.md) — M80 trace's actual nine-dependent-read class, explicit Turbo16 screen-effect removal, compact detached color/representative MSAA, exact composed color roots and live-uniform native vertex templates; full Linux differential and ARM package receipts. M80 AOT cache unchanged.

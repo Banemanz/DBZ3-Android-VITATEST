@@ -62,11 +62,12 @@ public:
     void remember_resolve(const TextureFetch&,const uint8_t*,uint32_t,std::shared_ptr<const Texture>);
 private:
     struct TextureCache {TextureFetch desc;RenderBuffer<uint8_t> bytes;std::shared_ptr<const Texture> texture;bool resolved=false;bool canonical=false;bool hot=false;uint64_t admission_stamp=0;};
-    struct ProgramCache {GpuRing::Shader code;bool vertex;std::shared_ptr<const ShaderProgram> program;std::string error;};
+    struct ProgramCache {GpuRing::Shader code;bool vertex;std::shared_ptr<const ShaderProgram> program;std::string error;std::array<std::shared_ptr<const NativeVertexPlan>,2> templates{};std::array<bool,2> attempted{};};
     std::vector<ProgramCache> programs_;
     NativeVertexCache vertex_cache_;
     size_t native_vertex_draws_=0,native_vertex_count_=0,native_vertex_fallbacks_=0;
     std::shared_ptr<const ShaderProgram> cached_program(const GpuRing::Shader&,bool vertex);
+    std::shared_ptr<const NativeVertexPlan> native_template(const std::shared_ptr<const ShaderProgram>&,bool simd);
     bool draw_programmable(const GpuRing&,const GpuRing::DrawPacket&);
     bool programmable_=false,native_vertex_enabled_=true;
     size_t program_bytes_=0;

@@ -82,11 +82,17 @@ void differential(){
         }
         auto plan=prepare_native_vertex(*p,u);check(bool(plan),"static native admission");
         auto accelerated=prepare_native_vertex(*p,u,true);check(bool(accelerated),"SIMD native plan");
+        auto reusable=prepare_native_vertex_template(*p,true);check(bool(reusable),"M81 reusable native shader");
         for(unsigned idx:{0u,1u,89u,157u}){
             compare(*p,*plan,u,idx);
             check(equal(execute_program(*p,{&u},idx),execute_native_vertex(*accelerated,{&u},idx)),"compiled native SIMD exact result");
             ++cases;
+            // Change the live bank after the template is compiled, including
+            // exceptional operands already installed by the differential.
+            compare(*p,*reusable,u,idx);
         }
+        u.values[n%512][n%4]=float(n%11)/7.f;
+        compare(*p,*reusable,u,n%157);
     }
     std::printf("M77 native vertex: %u bitwise paired-ALU, fetch and FP-flag differential executions\n",cases);
 }
@@ -130,6 +136,11 @@ void fetch_and_control(){
         const auto old=execute_native_vertex(*bound,{&u},n);
         u.values[0].fill(17.f);u.booleans[0]^=1;
         check(equal(old,execute_native_vertex(*bound,{&u},n)),"immutable uniform snapshot");
+        auto reusable=prepare_native_vertex_template(*cond);
+        check(bool(reusable),"M81 live boolean template");
+        compare(*cond,*reusable,u,n);
+        u.booleans[0]^=1;u.values[0].fill(-3.f);
+        compare(*cond,*reusable,u,n);
     }
     std::printf("M77 native fetch/control: %u exact executions, dynamic a0/predicate, orphan mini fallback and bound snapshot\n",checked);
 }
@@ -173,6 +184,10 @@ void palette_addressing(){
         u.values[2][3]=float(int(511-n)-256)+.25f;
         auto plan=prepare_native_vertex(*p,u);check(bool(plan),"relative palette admission");
         compare(*p,*plan,u,n);++checked;
+        auto reusable=prepare_native_vertex_template(*p);check(bool(reusable),"M81 palette template");
+        compare(*p,*reusable,u,n);
+        u.values[0][3]*=-1;
+        compare(*p,*reusable,u,n);
     }
     std::printf("M77 dynamic palette: %u independent a0 and relative constant differentials\n",checked);
 }
@@ -210,6 +225,24 @@ void benchmark(){
     check(old.second==now.second,"benchmark checksum");
     std::printf("M77 native mesh: %u vertices, old %.2f ms, native %.2f ms, %.2fx (Linux host, compile included)\n",
         count*draws,old.first,now.first,old.first/now.first);
+    auto reusable=prepare_native_vertex_template(*p,true);check(bool(reusable),"M81 reusable UI shader");
+    constexpr unsigned ui_draws=48000;
+    auto ui_trial=[&](bool native){
+        float checksum=0;auto start=Clock::now();
+        for(unsigned d=0;d<ui_draws;++d){
+            u.values[1][0]=.5f+float(d%17)/32;
+            for(unsigned i=0;i<4;++i){
+                auto r=native?execute_native_vertex(*reusable,binding,i):execute_program(*p,binding,i,nullptr,true);
+                checksum+=r.vertex.position[0];
+            }
+        }
+        return std::pair{std::chrono::duration<double,std::milli>(Clock::now()-start).count(),checksum};
+    };
+    (void)ui_trial(false);(void)ui_trial(true);
+    auto ui_old=ui_trial(false),ui_new=ui_trial(true);
+    check(ui_old.second==ui_new.second,"M81 UI changing uniform checksum");
+    std::printf("M81 native UI: %u changing four-vertex draws, one compiled template: old %.2f ms, native %.2f ms, %.2fx (Linux host)\n",
+        ui_draws,ui_old.first,ui_new.first,ui_old.first/ui_new.first);
 }
 }
 int main(){differential();fetch_and_control();dynamic_predication();palette_addressing();benchmark();}

@@ -53,6 +53,13 @@ bool native_point_lattice(const Frame&,Draw&,uint32_t width,uint32_t height) noe
 // Explicit speed tier: omit a full-screen, same-source neighborhood
 // effect and forward its immutable input instead. The color effect is
 // approximate; coverage, sampler identity and texture geometry are proved.
+// Turbo is explicitly lossy: collapse a full-coverage single-source dependent
+// screen graph to its source, including sample-driven UVs and color math.
+std::shared_ptr<const Texture> postprocess_turbo_source(const Frame&,const Draw&,uint32_t width,uint32_t height);
+// Reduce detached fixed color batches, including ordinary UI and cinematic
+// blends. Original geometry still drives the full-resolution depth journal.
+std::optional<Frame> turbo_color_batch(const Frame&,uint32_t width,uint32_t height,
+                                      unsigned factor,uint32_t& reduced_width,uint32_t& reduced_height);
 std::shared_ptr<const Texture> postprocess_speed_source(const Frame&,const Draw&,uint32_t width,uint32_t height);
 std::optional<Frame> postprocess_preview(const Frame&,const Draw&,uint32_t width,uint32_t height,
                                          unsigned factor,uint32_t& reduced_width,uint32_t& reduced_height);

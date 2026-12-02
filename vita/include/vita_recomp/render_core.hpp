@@ -209,9 +209,9 @@ inline bool integer_point_scale(const Texture& view,const Texture& source) noexc
     return source.width&&source.height&&view.width>=source.width&&view.height>=source.height&&
         view.width%source.width==0&&view.height%source.height==0;
 }
-// A logical integer point expansion and one optional channel-only view
-// can be represented by its small root. Never collapse physical-grid
-// views, fractional ratios, a materialized view, or linear filtering.
+// Flatten a bounded chain of exact integer point expansions and channel
+// views. Channel selection commutes with integer point expansion. Physical
+// grid gathers and fractional/linear sampling still require their own path.
 struct PointScaleBinding {
     std::shared_ptr<const Texture> root;
     uint16_t swizzle=0x688;
@@ -219,21 +219,31 @@ struct PointScaleBinding {
 };
 inline PointScaleBinding point_scale_binding(const std::shared_ptr<const Texture>& image,
         Filter filter,Address u,Address v) noexcept {
-    if(!image||filter!=Filter::point||u!=Address::clamp||v!=Address::clamp||
-       image->cpu_resident()||!image->deferred||image->deferred->physical_view())return {};
-    auto scaled=image;
-    uint16_t swizzle=0x688;
-    if(!scaled->deferred->point_scale()){
-        auto source=scaled->deferred->view_source();
-        if(!source||source->width!=scaled->width||source->height!=scaled->height||
-           !source->deferred||source->cpu_resident())return {};
-        swizzle=scaled->deferred->view_swizzle();scaled=std::move(source);
+    if(!image||filter!=Filter::point||u!=Address::clamp||v!=Address::clamp)return {};
+    auto root=image;uint16_t swizzle=0x688;bool scaled=false;
+    for(unsigned i=0;i<16&&root->deferred&&!root->cpu_resident();++i){
+        if(root->deferred->physical_view())break;
+        auto parent=root->deferred->view_source();
+        if(!parent)break;
+        if(root->deferred->point_scale()){
+            if(!integer_point_scale(*root,*parent))break;
+            scaled=true;
+        }else{
+            if(parent->width!=root->width||parent->height!=root->height)break;
+            const auto inner=root->deferred->view_swizzle();uint16_t composed=0;
+            for(unsigned c=0;c<4;++c){
+                unsigned k=(swizzle>>(3*c))&7;
+                if(k<4)k=(inner>>(3*k))&7;
+                if(k>5)return {};
+                composed|=uint16_t(k<<(3*c));
+            }
+            swizzle=composed;
+        }
+        root=std::move(parent);
     }
-    if(!scaled->deferred->point_scale()||scaled->deferred->physical_view())return {};
-    auto root=scaled->deferred->view_source();
-    if(!root||!integer_point_scale(*scaled,*root))return {};
-    const unsigned f=scaled->width/root->width;
-    if((f!=2&&f!=4&&f!=8)||scaled->height/root->height!=f)return {};
+    if(!scaled||!integer_point_scale(*image,*root))return {};
+    const unsigned f=image->width/root->width;
+    if((f!=2&&f!=4&&f!=8)||image->height/root->height!=f)return {};
     return {std::move(root),swizzle,f};
 }
 // UV endpoints for a point-sampled restore quad. For downsampling select

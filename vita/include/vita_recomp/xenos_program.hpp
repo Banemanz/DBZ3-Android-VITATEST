@@ -91,6 +91,10 @@ ShaderResult execute_program(const ShaderProgram&,const ShaderBindings&,uint32_t
 // uniform pointers are retained. Unsupported dynamic state returns null.
 struct NativeVertexPlan;
 std::shared_ptr<const NativeVertexPlan> prepare_native_vertex(const ShaderProgram&,const ShaderUniforms&,bool vertex_simd=false);
+// Compile a shader once; draw-time uniform bank/boolean values are operands,
+// not part of the executable translation. No vertex output or guest pointer
+// is retained, so changing matrices, animation and UI vertices reuse it.
+std::shared_ptr<const NativeVertexPlan> prepare_native_vertex_template(const ShaderProgram&,bool vertex_simd=false);
 ShaderResult execute_native_vertex(const NativeVertexPlan&,const ShaderBindings&,uint32_t vertex_index);
 // Per-draw compiled scalar expression graph. Only values contributing to
 // a color export (plus executed texture reads) are evaluated. Uniforms,

@@ -208,6 +208,7 @@ class Renderer {
     CompletionPollPolicy notification_poll;
     size_t notification_poll_tries=0,notification_poll_hits=0;
     bool graph_queue_enabled=false,graph_flight=false;
+    bool turbo_color=false;
     // Independent fixed->graph admission is NOT a texture-feedback certificate.
     uint8_t fixed_graph_queue_mask=0;
     size_t fixed_graph_queued=0;
@@ -571,7 +572,7 @@ class Renderer {
             if(scale.root&&(preview_virtual_mask&scale.factor)){
                 // The original logical descriptor remains the cache key;
                 // only the certified point/clamp sampler sees the small root.
-                const bool point_ok=i>=frame.textures.size()||(i<point.size()&&point[i]);
+                const bool point_ok=turbo_color||i>=frame.textures.size()||(i<point.size()&&point[i]);
                 if(point_ok)if(auto* native=find_alias(scale.root)){
                     int profile=-1;
                     if(scale.swizzle!=0x688)for(unsigned j=0;j<view_swizzles.size();++j)
@@ -803,6 +804,7 @@ class Renderer {
         p={};
     }
 public:
+    void enable_turbo_color(bool enabled) noexcept {turbo_color=enabled;}
     NativeCapabilities capabilities()const noexcept{return caps;}
     ~Renderer(){
         if(ctx){if(in_scene)sceGxmEndScene(ctx,nullptr,nullptr);finish_display();}
@@ -2214,17 +2216,13 @@ public:
                     // A derived channel view is a logical alias, not a new
                     // image. Sample its immutable backing and transform only
                     // pixels actually sent to the display.
-                    if(!image->cpu_resident()&&image->deferred&&!image->deferred->physical_view()){
+                    if(auto scale=point_scale_binding(image,Filter::point,Address::clamp,Address::clamp);scale.root){
+                        source=std::move(scale.root);swizzle=scale.swizzle;++preview_scanout_fused;
+                    }else if(!image->cpu_resident()&&image->deferred&&!image->deferred->physical_view()&&!image->deferred->point_scale()){
                         auto original=image->deferred->view_source();
                         if(original&&original->width==image->width&&original->height==image->height){
                             source=std::move(original);swizzle=image->deferred->view_swizzle();
                             ++scanout_views;scanout_view_bytes+=image->pixel_count()*4;
-                        }
-                    }
-                    if(source->deferred&&source->deferred->point_scale()){
-                        auto root=source->deferred->view_source();
-                        if(root&&integer_point_scale(*source,*root)){
-                            source=std::move(root);++preview_scanout_fused;
                         }
                     }
                     auto* dst=static_cast<uint32_t*>(direct_buffers[next]->data);
@@ -3113,7 +3111,17 @@ public:
         if(!image)return false;
         if(find_alias(image))return true;
         auto scale=point_scale_binding(image,Filter::point,Address::clamp,Address::clamp);
-        if(scale.root&&scale.swizzle==0x688&&(preview_virtual_mask&scale.factor)&&find_alias(scale.root))return true;
+        if(scale.root&&(preview_virtual_mask&scale.factor)&&find_alias(scale.root)){
+            if(scale.swizzle==0x688)return true;
+            if(turbo_color)for(unsigned j=0;j<view_swizzles.size();++j)
+                if((view_mask&(1u<<j))&&view_swizzles[j]==scale.swizzle)return true;
+        }
+        if(turbo_color&&image->deferred&&!image->deferred->point_scale()&&!image->deferred->physical_view()){
+            auto root=image->deferred->view_source();
+            if(root&&root->width==image->width&&root->height==image->height&&find_alias(root))
+                for(unsigned j=0;j<view_swizzles.size();++j)
+                    if((view_mask&(1u<<j))&&view_swizzles[j]==image->deferred->view_swizzle())return true;
+        }
         if(image->deferred&&image->deferred->physical_view()){
             const auto grid=*image->deferred->physical_view();
             const unsigned x=unsigned(int(grid.dest_x)-int(grid.source_x)+1);
@@ -3331,6 +3339,7 @@ struct GxmBackend::Impl {
     size_t detached_batches=0,detached_draws=0,restore_elisions=0;
     size_t compact_fixed_attempts=0,compact_fixed_draws=0,compact_fixed_seeds=0;
     size_t speed_source_attempts=0,speed_source_forwards=0,compact_msaa_forwards=0;
+    size_t turbo_attempts=0,turbo_forwards=0,turbo_compact_batches=0,turbo_compact_rejects=0,turbo_sample_planes=0;
     uint64_t compact_fixed_pixels=0;
     size_t depth_seed_passes=0,depth_seed_rectangles=0,depth_seed_rejects=0;
     size_t native_draws=0,cpu_draws=0,transfers=0,uniform_seeds=0,frames=0,dual_draws=0,triple_draws=0,cpu_lowered=0,fast_clears=0,clip_draws=0,alpha_draws=0,msaa_draws=0;
@@ -3437,6 +3446,8 @@ struct GxmBackend::Impl {
             std::fprintf(log,"GPU DETACHED DEPTH batches=%u draws=%u prefix_restore_elisions=%u\n",unsigned(detached_batches),unsigned(detached_draws),unsigned(restore_elisions));
             std::fprintf(log,"GPU SPEED SOURCE attempts=%u forwards=%u compact_msaa=%u\n",
                 unsigned(speed_source_attempts),unsigned(speed_source_forwards),unsigned(compact_msaa_forwards));
+            std::fprintf(log,"GPU TURBO source_attempts=%u source_forwards=%u compact_batches=%u compact_rejects=%u representative_msaa=%u\n",
+                unsigned(turbo_attempts),unsigned(turbo_forwards),unsigned(turbo_compact_batches),unsigned(turbo_compact_rejects),unsigned(turbo_sample_planes));
             std::fprintf(log,"GPU COMPACT FIXED attempts=%u draws=%u seeds=%u pixels_avoided=%llu\n",
                 unsigned(compact_fixed_attempts),unsigned(compact_fixed_draws),unsigned(compact_fixed_seeds),
                 (unsigned long long)compact_fixed_pixels);
@@ -3449,11 +3460,13 @@ struct GxmBackend::Impl {
         // to zero. A separately labeled private preview build may choose
         // a factor; the file can override it with 0 for exact quality.
         if(auto* file=std::fopen("ux0:data/vita-recomp-probe/fast_postfx.txt","r")){
-            unsigned v=0;if(std::fscanf(file,"%u",&v)==1&&(v==0||v==2||v==4||v==8))preview_factor=v;
+            unsigned v=0;if(std::fscanf(file,"%u",&v)==1&&(v==0||v==2||v==4||v==8||v==16))preview_factor=v;
             std::fclose(file);
         }
-        if(log&&preview_factor){std::fprintf(log,"GPU APPROXIMATE POSTFX PREVIEW factor=%u (8=omit same-source neighborhood effects; compact cinematic producer at factor>=4)\n",preview_factor);std::fflush(log);}
+        if(log&&preview_factor){std::fprintf(log,"GPU APPROXIMATE POSTFX PREVIEW factor=%u (8=omit neighborhood effects; 16=omit dependent single-source effects and compact detached color batches)\n",preview_factor);std::fflush(log);}
         renderer.init(log,movie_only);
+        // Run exact device certification before allowing lossy Turbo bindings.
+        renderer.enable_turbo_color(preview_factor==16);
     }
     ~Impl(){if(restore){try{renderer.finish_display();present_display(restore);}catch(...){}}}
 };
@@ -3542,6 +3555,28 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
     validate(frame);
     if(!preserve)b.cpu_written(spec,true,true);
     b.shadow.prepare_native(spec,preserve);
+    auto turbo_forward=[&](const Draw& draw){
+        if(b.preview_factor!=16||!draw.programmable)return false;
+        ++b.turbo_attempts;
+        try{
+            if(auto source=postprocess_turbo_source(frame,draw,spec.width,spec.height)){
+                b.shadow.adopt_full_color_lease(spec,std::move(source));
+                b.cpu_written(spec,true,false);
+                ++b.turbo_forwards;
+                if(log_&&b.turbo_forwards==1)std::fprintf(log_,"GPU TURBO FIRST DEPENDENT FORWARD target=%ux%u\n",spec.width,spec.height);
+                return true;
+            }
+            if(log_&&b.turbo_attempts<=8&&draw.programmable->pixel){
+                std::fprintf(log_,"GPU TURBO SOURCE REJECT target=%ux%u indices=%u resources=%08x",
+                    spec.width,spec.height,draw.count,draw.programmable->pixel->texture_mask);
+                for(unsigned i=0;i<32;++i)if(auto image=draw.programmable->samplers[i].texture)
+                    std::fprintf(log_," slot%u=%ux%u",i,image->width,image->height);
+                std::fputc('\n',log_);
+            }
+        }catch(const std::bad_alloc&){}
+        return false;
+    };
+    if(frame.draws.size()==1&&turbo_forward(frame.draws.front()))return;
     // The common isolated screen graph needs neither the generic lowering
     // transaction nor a new scene in Speed8. Keep all ordinary geometry on
     // the existing route. No CPU pixel read is needed to select this path.
@@ -3638,7 +3673,7 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
     // GXM scene (or dependent feedback edge) is necessary for this tier.
     auto try_preview=[&](size_t idx,bool allow_cpu,unsigned minimum_dependent=0)->bool{
         uint32_t rw=0,rh=0;
-        auto reduced=postprocess_preview(frame,frame.draws[idx],spec.width,spec.height,b.preview_factor,rw,rh);
+        auto reduced=postprocess_preview(frame,frame.draws[idx],spec.width,spec.height,std::min(b.preview_factor,8u),rw,rh);
         if(!reduced)return false;
         PerfTimer timer{b.preview_us};
         std::shared_ptr<const Texture> preview_image;
@@ -3693,7 +3728,9 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
         // material lowering path. Only an isolated full-color/depth-free
         // draw can be tried transactionally in this first compiler tier.
         if(executable[first]==NativeLower::unsupported&&frame.draws[first].programmable){
-            const auto& original=frame.draws[first];++b.graph_attempts;
+            const auto& original=frame.draws[first];
+            if(frame.draws.size()>1&&turbo_forward(original)){++first;continue;}
+            ++b.graph_attempts;
             PerfTimer timer{b.graph_us};std::string reason;
             // Speed8 is an explicit opt-in removal of same-source screen
             // post-effects, not a shader fidelity shortcut in exact mode.
@@ -3782,7 +3819,7 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
             // When color cannot depend on depth, avoid any native attachment
             // load/store/seed. Keep original metadata for later consumers.
             detached=b.renderer.can_detach_depth()&&detach_unconditional_depth(native)&&
-                (existing==b.native_targets.end()||!existing->depth_valid||writes_depth);
+                (b.preview_factor==16||existing==b.native_targets.end()||!existing->depth_valid||writes_depth);
             if(!detached&&(existing==b.native_targets.end()||!existing->depth_valid)){
                 if(needs_depth||writes_depth){
                     // The first native draw may replace depth AND stencil
@@ -3849,16 +3886,17 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
             // authoritative equal-color MSAA plane may use the shared
             // all-samples approximation. Independent sample colors are
             // not reduced. Depth/stencil remain full-sized and journaled.
-            const bool compact_msaa=b.preview_factor==8&&spec.samples_log2&&
+            const bool turbo=b.preview_factor==16;
+            const bool compact_msaa=spec.samples_log2&&(turbo||(b.preview_factor==8&&
                 ((overwrite&&fully_overwrites_target(batch,spec.width,spec.height))||
-                    b.shadow.all_color_samples_written(spec));
+                    b.shadow.all_color_samples_written(spec))));
             if(b.preview_factor>=4&&detached&&(!spec.samples_log2||compact_msaa)){
                 uint32_t rw=0,rh=0;
-                unsigned compact_factor=b.preview_factor==8?4:2;
-                auto compact=fixed_color_preview(batch,spec.width,spec.height,compact_factor,rw,rh);
-                if(!compact&&compact_factor==4){
-                    compact_factor=2;compact=fixed_color_preview(batch,spec.width,spec.height,compact_factor,rw,rh);
-                }
+                unsigned compact_factor=b.preview_factor>=8?4:2;
+                auto reduce=[&](unsigned factor){return turbo?turbo_color_batch(batch,spec.width,spec.height,factor,rw,rh):
+                    fixed_color_preview(batch,spec.width,spec.height,factor,rw,rh);};
+                auto compact=reduce(compact_factor);
+                if(!compact&&compact_factor==4){compact_factor=2;compact=reduce(compact_factor);}
                 if(compact){
                     ++b.compact_fixed_attempts;
                     auto restore=cpu_seed;
@@ -3878,13 +3916,14 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
                                 b.shadow.defer_metadata(spec,native);
                             b.cpu_written(spec,true,true);
                             b.renderer.note_virtual_lease();
-                            ++b.compact_fixed_draws;b.compact_fixed_seeds+=bool(restore);b.compact_msaa_forwards+=compact_msaa;
+                            ++b.compact_fixed_draws;b.turbo_compact_batches+=turbo;b.compact_fixed_seeds+=bool(restore);b.compact_msaa_forwards+=compact_msaa;
                             b.compact_fixed_pixels+=uint64_t(spec.width)*spec.height-uint64_t(rw)*rh;
                             b.native_draws+=batch.draws.size();b.detached_draws+=native.draws.size();++b.detached_batches;
                             for(const auto& draw:batch.draws){b.clip_draws+=draw.clip_position;b.triple_draws+=draw.texture_combine==TextureCombine::triple_poly;}
                             first=end;continue;
                         }
                     }
+                    b.turbo_compact_rejects+=turbo;
                 }
             }
             // Restore CPU color through an ordinary immutable sampled
@@ -3905,8 +3944,15 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
                 ++b.detached_batches;b.detached_draws+=native.draws.size();
                 auto now=b.find(spec);now->depth_valid=false;
             }
+            // Turbo makes MSAA representative color authoritative for all
+            // samples, including untouched samples of a partial draw. It
+            // deliberately eliminates physical per-sample color coverage
+            // replay; depth/stencil are still the unmodified journal.
+            if(turbo&&spec.samples_log2){
+                b.shadow.mark_full_native_color(spec);++b.turbo_sample_planes;
+            }
             // Metadata raster never executes a guest fragment shader.
-            if(spec.samples_log2||std::any_of(native.draws.begin(),native.draws.end(),native_writes_depth))
+            if((!turbo&&spec.samples_log2)||std::any_of(native.draws.begin(),native.draws.end(),native_writes_depth))
                 b.shadow.defer_metadata(spec,detached?native:batch);
             if(!b.native_draws&&log_){std::fprintf(log_,"AOT GRAPHICS HYBRID NATIVE GXM DRAW\n");std::fflush(log_);}
             b.native_draws+=batch.draws.size();

@@ -371,6 +371,17 @@ std::shared_ptr<const ShaderProgram> XenosDrawBridge::cached_program(const GpuRi
     if(!prog)throw std::invalid_argument(reason);
     return prog;
 }
+std::shared_ptr<const NativeVertexPlan> XenosDrawBridge::native_template(const std::shared_ptr<const ShaderProgram>& program,bool simd){
+    for(auto& entry:programs_)if(entry.program==program){
+        const unsigned mode=unsigned(simd);
+        if(!entry.attempted[mode]){
+            try{entry.templates[mode]=prepare_native_vertex_template(*program,simd);entry.attempted[mode]=true;}
+            catch(const std::bad_alloc&){}
+        }
+        return entry.templates[mode];
+    }
+    return {};
+}
 bool XenosDrawBridge::draw_programmable(const GpuRing& ring,const GpuRing::DrawPacket& packet){
     auto full=[&](){needs_retire_=!frame_.draws.empty();error_="programmable draw batch budget";return false;};
     try{
@@ -450,6 +461,11 @@ bool XenosDrawBridge::draw_programmable(const GpuRing& ring,const GpuRing::DrawP
         // Skinning and model vertex work scales with program length.
         // Small (title/UI) quads stay on the calling thread.
         const size_t threshold=std::max<size_t>(96,8192/std::max<size_t>(1,vs->ops.size()));
+        if(native_vertex_enabled_&&unique.size()<32)native=native_template(vs,simd);
+        if(native){
+            run_vertices(0,unique.size(),nullptr);
+            ++native_vertex_draws_;native_vertex_count_+=unique.size();
+        }else{
         std::vector<NativeVertexCache::Stream> resources;
         for(unsigned j=0;j<streams.size();++j)if(streams[j].bytes)resources.push_back({j,streams[j].desc,streams[j].bytes});
         std::array<uint32_t,10> transform{width_,height_,viewport.control,unsigned(viewport.clip_disabled)|(unsigned(viewport.dx_depth)<<1)};
@@ -486,6 +502,7 @@ bool XenosDrawBridge::draw_programmable(const GpuRing& ring,const GpuRing::DrawP
                 if(trace&&witness.valid)vertex_cache_.remember_witness(key,verts,std::move(witness));
                 else vertex_cache_.remember(key,verts);
             }catch(const std::bad_alloc&){}
+        }
         }
         std::vector<uint32_t> expanded;
         const bool line=packet.primitive==2||packet.primitive==3||packet.primitive==12;

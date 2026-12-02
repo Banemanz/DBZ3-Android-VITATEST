@@ -392,6 +392,14 @@ std::shared_ptr<const Texture> point_scaled_texture(std::shared_ptr<const Textur
        !bounded_surface(source->width,source->height)||source->pixel_count()!=size_t(source->width)*source->height)
         throw std::invalid_argument("invalid scaled preview extent");
     if(source->width==w&&source->height==h)return source;
+    // Exact composition of integer nearest-neighbor expansions. Avoid
+    // retaining an unbounded chain of generations across ping-pong targets.
+    while(source->deferred&&source->deferred->point_scale()&&!source->cpu_resident()&&
+          w>=source->width&&h>=source->height&&w%source->width==0&&h%source->height==0){
+        auto root=source->deferred->view_source();
+        if(!root||!integer_point_scale(*source,*root))break;
+        source=std::move(root);
+    }
     auto image=std::make_shared<Texture>();image->width=w;image->height=h;
     image->deferred=std::make_shared<DeferredTexturePixels>(size_t(w)*h,[source,w,h]{
         RenderPixels out(size_t(w)*h);

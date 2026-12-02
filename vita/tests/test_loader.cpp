@@ -2938,6 +2938,17 @@ int main(int argc,char** argv){
                         save(".m79-cinema-exact.ppm",full);save(".m79-cinema-compact.ppm",expanded);
                     }
                 }
+                auto mixed=cinema;
+                auto overlay=cd;overlay.count=6;overlay.scissor=Scissor{1,3,639,477};
+                overlay.material=Material::color;overlay.texture_combine=TextureCombine::none;
+                overlay.float_color=false;overlay.affine_texture=false;overlay.tinted=false;
+                mixed.draws.push_back(overlay);
+                auto coarse=turbo_color_batch(mixed,640,480,4,cw,ch);
+                check(coarse&&cw==160&&ch==120&&coarse->draws.size()==2&&
+                    coarse->draws.back().scissor&&coarse->draws.back().scissor->left==0&&
+                    coarse->draws.back().scissor->top==0&&coarse->draws.back().scissor->right==160&&coarse->draws.back().scissor->bottom==120,"M81 compact mixed native color batch with coarse UI scissor");
+                mixed.draws.back().depth=Depth::less;
+                check(!turbo_color_batch(mixed,640,480,4,cw,ch),"M81 retains depth-tested model batch at full scale");
                 cd.depth_write=true;check(!fixed_color_preview(cinema,640,480,2,cw,ch),"M79 never reduces depth-writing character/geometry draws");
                 cd.depth_write=false;cd.scissor=Scissor{1,0,640,480};
                 check(!fixed_color_preview(cinema,640,480,2,cw,ch),"M79 misaligned scissor stays full resolution");
@@ -3037,6 +3048,77 @@ int main(int argc,char** argv){
                 speed_program->samplers[0].u=Address::repeat;
                 check(!postprocess_speed_source(speed_frame,speed_draw,640,480),"M80 speed route rejects repeated texture");
                 speed_program->samplers[0].u=Address::clamp;
+                // M81: representative nine *dependent* reads—the actual
+                // class M80 rejected in the title trace. Each read after
+                // the first consumes the preceding sampled RG as UVs.
+                auto dependent=std::make_shared<ShaderProgram>(*nine);
+                for(unsigned i=1;i<9;++i)dependent->ops[i]=make_fetch(0,2+i,1+i);
+                auto dp=std::make_shared<ProgrammableDraw>(*speed_program);
+                dp->pixel=dependent;
+                uint32_t observed=0;
+                auto root=std::make_shared<Texture>();root->width=320;root->height=240;
+                root->deferred=std::make_shared<DeferredTexturePixels>(320*240,[&observed]{
+                    ++observed;RenderPixels pixels(320*240);
+                    for(unsigned y=0;y<240;++y)for(unsigned x=0;x<320;++x)
+                        pixels[y*320+x]=0xff000000u|(x*255/319)|(y*255/239)<<8|((x+y)*255/558)<<16;
+                    return pixels;
+                });
+                dp->samplers[0].texture=root;
+                auto td=speed_draw;td.programmable=dp;
+                auto tf=speed_frame;tf.draws={td};tf.textures={root};
+                auto dep_plan=prepare_draw_fragment(*dp,false);
+                auto gp=dep_plan?compile_native_graph_plan(tf,td,*dep_plan,640,480):std::nullopt;
+                check(gp&&gp->dependent_reads>=8,"M81 genuine dependent native graph fixture");
+                check(!postprocess_speed_source(tf,td,640,480),"M81 former Speed8 rejects real dependent reads");
+                auto before=std::chrono::steady_clock::now();
+                std::shared_ptr<const Texture> turbo;
+                for(unsigned j=0;j<200;++j)turbo=postprocess_turbo_source(tf,td,640,480);
+                const auto elapsed=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-before).count();
+                auto binding=point_scale_binding(turbo,Filter::point,Address::clamp,Address::clamp);
+                check(turbo&&binding.root==root&&observed==0&&!turbo->cpu_resident(),
+                    "M81 dependent graph replaced by lazy scene source and no pixel observations");
+                if(turbo){
+                    uint32_t rw81=0,rh81=0;
+                    auto reduced81=postprocess_preview(tf,td,640,480,8,rw81,rh81);
+                    before=std::chrono::steady_clock::now();
+                    if(reduced81)(void)reference_draw(*reduced81,rw81,rh81);
+                    auto preview81=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-before).count();
+                    std::printf("BENCH M81 dependent graph: 200 forwards=%lld us (%.2f us mean); Preview8 CPU fixture=%lld us, different work\n",
+                        (long long)elapsed,double(elapsed)/200,(long long)preview81);
+                    const TargetSpec large{0,1808,640,640,480,0},ms{0,1808,320,320,240,2};
+                    EdramBacking projected;
+                    // Compose swizzle before AND after integer expansion.
+                    auto tiny=std::make_shared<const Texture>(Texture{160,120,RenderPixels(160*120,0x7f123456)});
+                    auto view=channel_texture_view(point_scaled_texture(channel_texture_view(tiny,0x60a),320,240),0xa88);
+                    auto logical=point_scaled_texture(view,640,480);
+                    auto direct=point_scale_binding(logical,Filter::point,Address::clamp,Address::clamp);
+                    check(direct.root==tiny&&direct.factor==4&&direct.swizzle==0xa0a&&
+                        !logical->cpu_resident(),"M81 exact composition of interleaved channels and integer scales");
+                    bool all=false;
+                    check(projected.publish_color(large,logical),"M81 physical plane publication");
+                    auto grid=projected.prepare_color(ms,&all);
+                    auto grid_binding=point_scale_binding(grid,Filter::point,Address::clamp,Address::clamp);
+                    check(grid_binding.root==tiny&&grid_binding.factor==2&&grid_binding.swizzle==direct.swizzle&&!all&&
+                        !logical->cpu_resident(),"M81 compose physical grid with compact channel root");
+                    if(grid)check(grid->pixels().front()==swizzle_rgba8(tiny->pixels().front(),0xa0a),"M81 composed pixel oracle");
+                    if(argc>1){
+                        auto exact=reference_draw(tf,640,480);
+                        auto save=[&](const char* suffix,const RenderPixels& px){
+                            std::ofstream out(std::string(argv[1])+suffix,std::ios::binary);
+                            out<<"P6\n640 480\n255\n"; for(auto c:px){char rgb[]={char(c),char(c>>8),char(c>>16)};out.write(rgb,3);}
+                        };
+                        save(".m81-dependent-exact.ppm",exact);save(".m81-turbo-source.ppm",turbo->pixels());
+                    }
+                }
+                td.depth_write=true;check(!postprocess_turbo_source(tf,td,640,480),"M81 reject depth-dependent draw");
+                td.depth_write=false;td.scissor=Scissor{1,0,640,480};
+                check(!postprocess_turbo_source(tf,td,640,480),"M81 reject partial coverage");
+                td.scissor.reset();
+                auto split=std::make_shared<ShaderProgram>(*dependent);
+                split->ops[8]=make_fetch(1,10,9);
+                split->texture_mask=3;dp->pixel=split;
+                dp->samplers[1].texture=std::make_shared<const Texture>(Texture{320,240,RenderPixels(320*240,0xff112233)});
+                check(!postprocess_turbo_source(tf,td,640,480),"M81 reject multiple independent sources");
                 // Authoritative all-sample publication without making a
                 // color/depth dense copy or changing the original depth.
                 if(forwarded){

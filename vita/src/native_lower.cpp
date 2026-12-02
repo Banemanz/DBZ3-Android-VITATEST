@@ -579,29 +579,38 @@ std::optional<Frame> fixed_color_preview(const Frame& source,uint32_t w,uint32_t
     rw=w/factor;rh=h/factor;
     return out;
 }
-std::optional<Frame> postprocess_preview(const Frame& source,const Draw& d,uint32_t w,uint32_t h,
-                                         unsigned factor,uint32_t& rw,uint32_t& rh){
-    if((factor!=2&&factor!=4&&factor!=8)||!d.programmable||!d.programmable->pixel||
+namespace {
+bool postprocess_coverage(const Frame& source,const Draw& d,uint32_t w,uint32_t h,Frame& coverage){
+    if(!d.programmable||!d.programmable->pixel||
        d.programmable->pixel->may_discard||d.alpha_test||d.count!=6||d.color_mask!=15||
        native_needs_depth(d)||d.cull!=Cull::none||
-       effective_blend_word(d)!=0x00010001||w<factor||h<factor||
-       uint64_t(d.first)+d.count>source.indices.size())return {};
-    const auto& p=*d.programmable;auto graph=prepare_draw_fragment(p,false);
-    if(!graph||graph->may_discard||graph->color_mask!=15||graph->fetches.empty())return {};
+       effective_blend_word(d)!=0x00010001||!w||!h||
+       uint64_t(d.first)+d.count>source.indices.size())return false;
+    const auto& p=*d.programmable;
     // Prove the real guest positions cover the full target. Never rely on
     // a bounding box or on a shader signature. No depth/coverage effects.
-    Frame coverage;Draw c=d;c.programmable.reset();c.material=Material::color;c.transform=identity;
+    Draw c=d;c.programmable.reset();c.material=Material::color;c.transform=identity;
     c.first=0;c.texture_slot=0;c.depth_clamp=false;c.clip_position=false;c.float_color=false;
     coverage.draws.push_back(c);
     for(unsigned i=0;i<6;++i){
         auto ix=source.indices[d.first+i];
-        if(ix<p.first_vertex||size_t(ix-p.first_vertex)>=p.vertices.size())return {};
+        if(ix<p.first_vertex||size_t(ix-p.first_vertex)>=p.vertices.size())return false;
         const auto& q=p.vertices[ix-p.first_vertex].position;
-        if(!(q[3]>=1e-5f)||q[2]<0||q[2]>q[3])return {};
+        if(!(q[3]>=1e-5f)||q[2]<0||q[2]>q[3])return false;
         coverage.indices.push_back(uint16_t(coverage.vertices.size()));
         coverage.vertices.push_back(Vertex{q[0]/q[3],q[1]/q[3],q[2]/q[3],0xffffffff,0,0,1});
     }
-    if(!fully_overwrites_target(coverage,w,h))return {};
+    if(!fully_overwrites_target(coverage,w,h))return false;
+    return true;
+}
+}
+std::optional<Frame> postprocess_preview(const Frame& source,const Draw& d,uint32_t w,uint32_t h,
+                                         unsigned factor,uint32_t& rw,uint32_t& rh){
+    if((factor!=2&&factor!=4&&factor!=8)||w<factor||h<factor)return {};
+    Frame coverage;
+    if(!postprocess_coverage(source,d,w,h,coverage))return {};
+    auto graph=prepare_draw_fragment(*d.programmable,false);
+    if(!graph||graph->may_discard||graph->color_mask!=15||graph->fetches.empty())return {};
     uint32_t a=(w+factor-1)/factor,b=(h+factor-1)/factor;
     Frame result=source;result.draws={d};auto& out=result.draws.front();
     // Reduced preview deliberately uses its own full viewport; coverage
@@ -611,6 +620,87 @@ std::optional<Frame> postprocess_preview(const Frame& source,const Draw& d,uint3
     coverage.draws.front().viewport=out.viewport;coverage.draws.front().scissor=out.scissor;
     if(!fully_overwrites_target(coverage,a,b))return {};
     rw=a;rh=b;return result;
+}
+std::shared_ptr<const Texture> postprocess_turbo_source(const Frame& frame,const Draw& d,uint32_t w,uint32_t h){
+    // No coordinate equivalence claim: a dependent screen effect is removed
+    // completely. It must still be a full overwrite, not overlay/mesh/mask.
+    if(w<160||h<120)return {};
+    Frame coverage;
+    if(!postprocess_coverage(frame,d,w,h,coverage))return {};
+    const auto& p=*d.programmable;
+    auto graph=prepare_draw_fragment(p,false);
+    if(!graph||graph->may_discard||graph->color_mask!=15||graph->fetches.size()<4||graph->nodes.size()>4096)return {};
+    std::shared_ptr<const Texture> source;
+    for(const auto& fetch:graph->fetches){
+        if(fetch.slot>=p.samplers.size())return {};
+        const auto& t=p.samplers[fetch.slot].texture;
+        if(!t||t->depth24||!t->width||!t->height||t->pixel_count()!=size_t(t->width)*t->height||
+            (source&&source!=t))return {};
+        source=t;
+    }
+    // Screen-size texture only (same size or integer-scaled full extent).
+    // Excludes lookup/noise textures and narrow channel intermediates.
+    if(!source||source->width<80||source->height<60||w%source->width||h%source->height||
+       w/source->width!=h/source->height||w/source->width>8)return {};
+    // Require sampled data to drive all three exported RGB lanes. Traverse
+    // the typed DAG, including conditional values and dependent fetches,
+    // rather than relying on a title-specific shader hash.
+    using O=FragmentPlan::Op;
+    std::vector<bool> sampled(graph->nodes.size());
+    for(size_t i=0;i<graph->nodes.size();++i){
+        const auto& n=graph->nodes[i];
+        auto live=[&](uint16_t k){return k<i&&sampled[k];};
+        switch(n.op){
+        case O::sample:sampled[i]=true;break;
+        case O::literal:case O::input:break;
+        case O::sample_lane:case O::abs:case O::neg:case O::flush:case O::fract:case O::trunc:
+        case O::floor:case O::sat:case O::exp2:case O::log2:case O::log_clamp:case O::reciprocal:
+        case O::reciprocal_clamp:case O::reciprocal_zero:case O::rsqrt:case O::rsqrt_clamp:
+        case O::rsqrt_zero:case O::sqrt:case O::sin:case O::cos:
+            sampled[i]=live(n.a);break;
+        case O::add:case O::mul:case O::max:case O::min:case O::eq:case O::gt:case O::ge:case O::ne:case O::sub:
+            sampled[i]=live(n.a)||live(n.b);break;
+        case O::select_eq:case O::select_ge:case O::select_gt:case O::mul_prev_guard:
+            sampled[i]=live(n.a)||live(n.b)||live(n.c);break;
+        case O::kill_if:return {};
+        }
+    }
+    for(unsigned k=0;k<3;++k)if(graph->color[k]>=sampled.size()||!sampled[graph->color[k]])return {};
+    // Preserve explicit constant alpha; otherwise forward source alpha.
+    const auto& alpha=graph->nodes.at(graph->color[3]);
+    if(alpha.op==O::literal&&(alpha.value==0||alpha.value==1)){
+        const uint16_t swizzle=uint16_t(0x088|((alpha.value==1?5:4)<<9));
+        // Scale first, then channel view, so native root binding and
+        // scanout can resolve the operation without allocating texels.
+        source=point_scaled_texture(std::move(source),w,h);
+        return channel_texture_view(source,swizzle);
+    }
+    return point_scaled_texture(std::move(source),w,h);
+}
+std::optional<Frame> turbo_color_batch(const Frame& source,uint32_t w,uint32_t h,
+                                       unsigned factor,uint32_t& rw,uint32_t& rh){
+    if((factor!=2&&factor!=4)||w<160||h<120||w%factor||h%factor||source.draws.empty())return {};
+    if(!detach_unconditional_depth(source))return {};
+    // The original depth/stencil packet is preserved elsewhere; the
+    // small packet cannot read or write either of those planes.
+    for(const auto& d:source.draws){
+        if(d.programmable||native_needs_depth(d)||!d.color_mask||d.depth_clamp)return {};
+        const auto vp=d.viewport.value_or(default_viewport(w,h));
+        if(!std::isfinite(vp.xs)||!std::isfinite(vp.ys)||!std::isfinite(vp.xo)||!std::isfinite(vp.yo))return {};
+        if(d.scissor&&(d.scissor->left>d.scissor->right||d.scissor->top>d.scissor->bottom||
+                       d.scissor->right>w||d.scissor->bottom>h))return {};
+    }
+    Frame out=source;rw=w/factor;rh=h/factor;
+    for(auto& d:out.draws){
+        if(d.viewport){auto& vp=*d.viewport;vp.xs/=factor;vp.xo/=factor;vp.ys/=factor;vp.yo/=factor;}
+        // Intentional coarse coverage. Round outwards, not to an empty
+        // rectangle: thin UI clips remain visible at reduced resolution.
+        if(d.scissor){auto& sc=*d.scissor;
+            if(sc.left==sc.right||sc.top==sc.bottom){sc={0,0,0,0};continue;}
+            sc.left/=factor;sc.right=(sc.right+factor-1)/factor;
+            sc.top/=factor;sc.bottom=(sc.bottom+factor-1)/factor;}
+    }
+    return out;
 }
 std::shared_ptr<const Texture> postprocess_speed_source(const Frame& frame,const Draw& draw,uint32_t w,uint32_t h){
     using Op=FragmentPlan::Op;

@@ -424,14 +424,14 @@ std::shared_ptr<const Texture> EdramBacking::prepare_color(const TargetSpec& t,b
         // when the final scale is integral. Only full uncropped extents
         // can become a normalized root binding; channel/partial views
         // retain their ordinary address-exact materializer.
-        if(source->deferred&&source->deferred->point_scale()&&!source->cpu_resident()){
-            auto root=source->deferred->view_source();
-            if(root&&integer_point_scale(*source,*root)&&
-               (uint64_t(t.width)<<dest.x_log)==(uint64_t(source->width)<<src.x_log)&&
+        if(auto scale=point_scale_binding(source,Filter::point,Address::clamp,Address::clamp);scale.root){
+            auto root=scale.root;
+            if((uint64_t(t.width)<<dest.x_log)==(uint64_t(source->width)<<src.x_log)&&
                (uint64_t(t.height)<<dest.y_log)==(uint64_t(source->height)<<src.y_log)&&
                t.width>=root->width&&t.height>=root->height&&
                t.width%root->width==0&&t.height%root->height==0){
                 auto view=point_scaled_texture(std::move(root),t.width,t.height);
+                if(scale.swizzle!=0x688)view=channel_texture_view(view,scale.swizzle);
                 if(all_samples)*all_samples=all;
                 ++projection_hits_;++projection_grid_hits_;return view;
             }

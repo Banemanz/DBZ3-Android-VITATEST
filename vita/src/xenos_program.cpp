@@ -547,13 +547,13 @@ struct NativeVertexPlan {
     struct Source {
         ShaderVec constant{};
         uint8_t reg=64,swizzle=0,uniform=0;
-        bool absolute=false,negative=false,relative=false,constant_safe=false;
+        bool absolute=false,negative=false,relative=false,constant_safe=false,live_uniform=false;
 
         ShaderVec read(const std::array<ShaderVec,64>& r,const ShaderUniforms* u,int address) const {
-            if(reg==64&&!relative)return constant;
+            if(reg==64&&!relative&&!live_uniform)return constant;
             ShaderVec out,zero{};
-            const int idx=int(uniform)+address;
-            const auto& v=relative?(idx>=0&&idx<512?u->values[unsigned(idx)]:zero):r[reg];
+            const int idx=int(uniform)+(relative?address:0);
+            const auto& v=(relative||live_uniform)?(idx>=0&&idx<512?u->values[unsigned(idx)]:zero):r[reg];
             for(unsigned j=0;j<4;++j){
                 float x=v[comp(swizzle,j)];
                 if(absolute)x=std::abs(x);
@@ -567,7 +567,7 @@ struct NativeVertexPlan {
         // bounded-normal SIMD certificate, without scalar gathers.
         bool read_native_vector(const std::array<ShaderVec,64>& r,
                 decltype(VERTEX_INTRIN(vdupq_n_f32)(0.f))& out)const{
-            if(relative||swizzle)return false;
+            if(relative||swizzle||live_uniform)return false;
             if(reg==64){
                 if(!constant_safe)return false;
                 out=VERTEX_INTRIN(vld1q_f32)(constant.data());return true;
@@ -597,17 +597,18 @@ struct NativeVertexPlan {
         uint8_t reads=0,vdest=0,sdest=0,vm=0,sm=0,one=0,zero=0;
         bool is_fetch=false,export_value=false,clampv=false,clamps=false,pair=false,simd=false;
         uint8_t pair_lane=0,pair_reg=0;
-        bool pair_absolute=false,pair_negative=false,pair_relative=false;
+        bool pair_absolute=false,pair_negative=false,pair_relative=false,pair_live=false;
         uint8_t pair_uniform=0,pair_const_lane=0,address_mode=0;
         bool vector_address=false,predicated=false,condition=false;
         uint8_t vector_pred=0,scalar_pred=0;
         float pair_constant=0;
     };
-    struct Clause {uint16_t first,count;bool conditional,condition,end;};
+    struct Clause {uint16_t first,count;bool conditional,condition,end;bool boolean=false;uint8_t index=0;};
     std::vector<Step> steps;
     std::vector<Clause> clauses;
     std::unique_ptr<ShaderUniforms> palette;
     uint64_t initial=0;
+    bool live_uniforms=false;
 };
 namespace {
 template<unsigned Op>
@@ -784,21 +785,22 @@ constexpr NV::ScalarKernel native_scalars[]={
 };
 static_assert(sizeof(native_scalars)/sizeof(*native_scalars)==51);
 }
-std::shared_ptr<const NativeVertexPlan> prepare_native_vertex(const ShaderProgram& p,const ShaderUniforms& uniforms,bool vertex_simd){
+namespace {
+std::shared_ptr<const NativeVertexPlan> compile_vertex_plan(const ShaderProgram& p,const ShaderUniforms* uniforms,bool vertex_simd){
     if(!p.vertex||p.requires_vertex_patch||p.ops.empty()||p.ops.size()>512||
        p.decoded_issues.size()!=p.ops.size()||p.decoded_fetches.size()!=p.ops.size())return {};
     auto plan=std::make_shared<NativeVertexPlan>();
-    plan->initial=p.initial_register_mask;
+    plan->initial=p.initial_register_mask;plan->live_uniforms=!uniforms;
     plan->steps.reserve(p.ops.size());
     // Dynamic palette addressing is common in skinned meshes. Keep a
     // single immutable palette snapshot only if a0 can be modified.
-    bool dynamic_predicate=false;
+    bool dynamic_predicate=false,dynamic_address=false;
     for(size_t k=0;k<p.ops.size();++k)if(!p.ops[k].fetch){
         const auto& i=p.decoded_issues[k];
-        if(!plan->palette&&(i.vop==29||i.sop==23||i.sop==24))
-            plan->palette=std::make_unique<ShaderUniforms>(uniforms);
+        if(i.vop==29||i.sop==23||i.sop==24)dynamic_address=true;
         if((i.vop>=20&&i.vop<=23)||(i.sop>=27&&i.sop<=34))dynamic_predicate=true;
     }
+    if(dynamic_address&&uniforms)plan->palette=std::make_unique<ShaderUniforms>(*uniforms);
     bool have_full=false,ended=false;
     for(const auto& clause:p.clauses){
         if(size_t(clause.first)+clause.count>p.ops.size())return {};
@@ -806,10 +808,11 @@ std::shared_ptr<const NativeVertexPlan> prepare_native_vertex(const ShaderProgra
         const bool expect=bool(clause.kind&4);
         // Booleans are bound once. A dynamic predicate retains its
         // conditional clause and issue guard, including conditional end.
-        if(kind==1&&bool((uniforms.booleans[clause.condition>>5]>>(clause.condition&31))&1)!=expect)continue;
+        if(kind==1&&uniforms&&bool((uniforms->booleans[clause.condition>>5]>>(clause.condition&31))&1)!=expect)continue;
         if(kind==2&&!dynamic_predicate&&expect)continue;
         if(kind==3)return {};
         const bool conditional=kind==2&&dynamic_predicate;
+        const bool boolean=kind==1&&!uniforms;
         const auto first=plan->steps.size();
         for(unsigned n=0;n<clause.count;++n){
             auto k=clause.first+n;
@@ -849,13 +852,13 @@ std::shared_ptr<const NativeVertexPlan> prepare_native_vertex(const ShaderProgra
                 auto& v=step.source[j];
                 if(a.temporary){
                     v.reg=a.raw&63;v.swizzle=a.swizzle;v.absolute=a.absolute;v.negative=a.negative;
-                }else if(a.relative&&plan->palette){
-                    v.relative=true;v.uniform=a.raw;v.swizzle=a.swizzle;v.absolute=a.absolute;v.negative=a.negative;
+                }else if(!uniforms||(a.relative&&dynamic_address)){
+                    v.live_uniform=!uniforms;v.relative=a.relative&&dynamic_address;v.uniform=a.raw;v.swizzle=a.swizzle;v.absolute=a.absolute;v.negative=a.negative;
                 }else{
                     // a0 is statically zero or the operand is absolute. Modifiers and denormal flush
                     // are sign/bit operations, not draw-time arithmetic.
                     for(unsigned c=0;c<4;++c){
-                        float x=uniforms.values[a.raw][comp(a.swizzle,c)];
+                        float x=uniforms->values[a.raw][comp(a.swizzle,c)];
                         if(a.absolute)x=std::abs(x);
                         v.constant[c]=a.negative?-flush(x):flush(x);
                     }
@@ -875,21 +878,31 @@ std::shared_ptr<const NativeVertexPlan> prepare_native_vertex(const ShaderProgra
                 // ordinary source-3 temporary flag is set.
                 const auto& src=i.sources[2];
                 unsigned preceding=unsigned(!i.sources[0].temporary)+unsigned(!i.sources[1].temporary);
-                step.pair_relative=bool(plan->palette)&&(op.b&(1u<<29))&&((op.b>>(preceding?30:31))&1);
+                step.pair_relative=dynamic_address&&(op.b&(1u<<29))&&((op.b>>(preceding?30:31))&1);
                 step.pair_uniform=src.raw;step.pair_const_lane=comp(src.swizzle,3);
-                float x=uniforms.values[src.raw][step.pair_const_lane];
-                if(step.pair_absolute)x=std::abs(x);
-                step.pair_constant=flush(step.pair_negative?-x:x);
+                step.pair_live=!uniforms;
+                if(uniforms){
+                    float x=uniforms->values[src.raw][step.pair_const_lane];
+                    if(step.pair_absolute)x=std::abs(x);
+                    step.pair_constant=flush(step.pair_negative?-x:x);
+                }
             }
             if(step.vector&&!step.scalar&&!step.vector_address&&!step.vector_pred&&!step.sm)
                 step.pure=step.export_value?pure_kernels<true>[i.vop]:pure_kernels<false>[i.vop];
             if(step.vector||step.scalar||step.one||step.zero)plan->steps.push_back(step);
         }
-        plan->clauses.push_back({uint16_t(first),uint16_t(plan->steps.size()-first),conditional,expect,clause.end});
-        if(clause.end&&!conditional){ended=true;break;}
+        plan->clauses.push_back({uint16_t(first),uint16_t(plan->steps.size()-first),conditional,expect,clause.end,boolean,clause.condition});
+        if(clause.end&&!conditional&&!boolean){ended=true;break;}
     }
     if(!ended)return {};
     return plan;
+}
+}
+std::shared_ptr<const NativeVertexPlan> prepare_native_vertex(const ShaderProgram& p,const ShaderUniforms& u,bool simd){
+    return compile_vertex_plan(p,&u,simd);
+}
+std::shared_ptr<const NativeVertexPlan> prepare_native_vertex_template(const ShaderProgram& p,bool simd){
+    return compile_vertex_plan(p,nullptr,simd);
 }
 ShaderResult execute_native_vertex(const NativeVertexPlan& plan,const ShaderBindings& bindings,uint32_t vertex_index){
     std::array<ShaderVec,64> r;
@@ -904,9 +917,11 @@ ShaderResult execute_native_vertex(const NativeVertexPlan& plan,const ShaderBind
     float previous=0;
     int address=0;
     bool predicate=false,have_full=false;
-    const auto* palette=plan.palette.get();
+    const auto* palette=plan.live_uniforms?bindings.uniforms:plan.palette.get();
+    if(plan.live_uniforms&&!palette)throw std::invalid_argument("missing native vertex uniforms");
     uint32_t last_index=0,last_slot=0,last_stride=0;
     for(const auto& clause:plan.clauses){
+      if(clause.boolean&&bool((palette->booleans[clause.index>>5]>>(clause.index&31))&1)!=clause.condition)continue;
       if(clause.conditional&&predicate!=clause.condition)continue;
       for(unsigned k=0;k<clause.count;++k){
         const auto& step=plan.steps[clause.first+k];
@@ -942,8 +957,8 @@ ShaderResult execute_native_vertex(const NativeVertexPlan& plan,const ShaderBind
                 if(step.pair_absolute)y=std::abs(y);
                 if(step.pair_negative)y=-y;
                 float x=step.pair_constant;
-                if(step.pair_relative){
-                    const int idx=int(step.pair_uniform)+address;
+                if(step.pair_relative||step.pair_live){
+                    const int idx=int(step.pair_uniform)+(step.pair_relative?address:0);
                     x=idx>=0&&idx<512?palette->values[unsigned(idx)][step.pair_const_lane]:0.f;
                     if(step.pair_absolute)x=std::abs(x);
                     x=flush(step.pair_negative?-x:x);

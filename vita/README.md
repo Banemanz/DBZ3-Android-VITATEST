@@ -2412,3 +2412,15 @@ unverified. For compact builds use VITA_AOT_OPT=s.
 ### M63 mesh DMA, scan-resistant textures, ARMv7 and native depth restoration
 
 [Design, owner-log analysis and synthetic regression methodology](../new%20chat/M63_MESH_DMA_CACHE_AND_DEPTH_RESTORATION.md). U16 DMA alignment at all validation layers; extended whole-AOT checked memory transactions; bounded protected cache with admission history, exact validity unchanged; scalar liveness and masked/depth-only native lowering; hardware-gated nonuniform depth/stencil restoration and layered color oracle. No device speed or complete model-rendering claim.
+
+### M81 whole-render-path Turbo16 and live-uniform vertex templates
+
+[Handoff, evidence and verification](../new%20chat/M81_TURBO_COLOR_AND_NATIVE_VERTEX_TEMPLATES.md).
+The opt-in `VITA_LOCAL_POSTFX_PREVIEW=16` (or `fast_postfx.txt` override)
+omits single-source dependent screen effects and approximates detached
+color batches at reduced resolution; representative MSAA color avoids
+per-sample coverage replay. Exact mode retains original color semantics.
+Exact integer root/channel composition and live-uniform shader templates
+apply independently. Original M80 AOT object cache remains compatible.
+Device admission and performance remain unverified; the approximation
+can change appearance and sample-color observations.

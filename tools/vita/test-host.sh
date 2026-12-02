@@ -130,6 +130,9 @@ fi
 # AOT checked single-page windows and the independent completion state machine.
 "$CXX" "${FLAGS[@]}" vita/tests/test_aot_windows.cpp vita/src/guest_memory.cpp -o "$OUT/test-aot-windows"
 "$OUT/test-aot-windows"
+# Whole-AOT native memory loops and immutable movie read-ahead.
+"$CXX" "${FLAGS[@]}" vita/tests/test_aot_bulk.cpp vita/src/guest_memory.cpp vita/src/disc_io.cpp -o "$OUT/test-aot-bulk"
+"$OUT/test-aot-bulk" "$OUT/synthetic-read-ahead.tmp"
 # Bulk PM4 packet/mesh-index ingestion parity, with no title assets.
 "$CXX" "${FLAGS[@]}" vita/tests/test_pm4_ingest.cpp -o "$OUT/test-pm4-ingest"
 "$OUT/test-pm4-ingest"

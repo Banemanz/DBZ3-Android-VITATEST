@@ -395,8 +395,10 @@ uint32_t KernelObjects::open(const KernelArgs& a,bool create){
     }
     auto h=handle(obj);if(!h)return iosb(a[3],no_memory,0);
     memory_.store<uint32_t>(a[0],h);
-    if(movie_observer_&&obj->file&&path.size()>=4&&path.compare(path.size()-4,4,".sfd")==0){
-        try{movie_observer_(path,h,obj->file->size());}catch(...){}
+    obj->movie=obj->file&&path.size()>=4&&path.compare(path.size()-4,4,".sfd")==0;
+    if(obj->movie){
+        obj->file->enable_read_ahead();
+        if(movie_observer_)try{movie_observer_(path,h,obj->file->size());}catch(...){}
     }
     return iosb(a[3],success,1); // FILE_OPENED
 }
@@ -410,6 +412,11 @@ uint32_t KernelObjects::read_file(const KernelArgs& a,bool scatter,bool write){
     uint32_t routine=a[2]&~1u;
     if(routine&&(!apc_valid_||!apc_valid_(routine)))return iosb(a[4],unsupported,0);
     auto complete=[&](uint32_t status,uint32_t done){
+        if(f->movie&&!write){
+            ++f->movie_reads;f->movie_bytes+=done;
+            if(movie_io_observer_&&(f->movie_reads<=4||f->movie_reads%128==0||status!=success))
+                try{movie_io_observer_(a[0],f->movie_reads,f->movie_bytes,f->position,f->file->read_stats(),false);}catch(...){}
+        }
         iosb(a[4],status,done);
         if(ev)signal(*ev,1);
         if(routine&&!apc_queue_(routine,a[3],a[4],0))return uint32_t(unsupported);
@@ -579,7 +586,13 @@ bool KernelObjects::invoke(uint16_t id,const KernelArgs& a,Result& r){
             if(!h){r.value=no_memory;break;}
             if(!name.empty())names_[name]=obj;
             memory_.store<uint32_t>(a[0],h);r.value=existing?name_exists:success;break;}
-        case 0xcf:r.value=handles_.erase(a[0])?success:invalid_handle;break;
+        case 0xcf:{
+            auto obj=lookup(a[0]);
+            if(obj&&obj->movie&&movie_io_observer_)try{
+                movie_io_observer_(a[0],obj->movie_reads,obj->movie_bytes,obj->position,obj->file->read_stats(),true);
+            }catch(...){}
+            r.value=handles_.erase(a[0])?success:invalid_handle;break;
+        }
         case 0xda:{
             if(a[2]>1){r.value=invalid;break;}
             if(a[1])memory_.check_write(a[1],4,4);

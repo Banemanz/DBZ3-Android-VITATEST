@@ -1,3 +1,4 @@
+#include "vita_recomp/repeat_cadence.hpp"
 #include "vita_recomp/render_core.hpp"
 #include "vita_recomp/graphics_device.hpp"
 #include "vita_recomp/xenos_draw.hpp"
@@ -1698,7 +1699,8 @@ public:
     }
     unsigned scanout_count=0,scanout_timed=0;
     uint64_t scanout_scene_us=0,scanout_wait_us=0;
-    uint64_t scanout_blit_us=0;unsigned scanout_direct=0,scanout_repeat=0;
+    uint64_t scanout_blit_us=0;unsigned scanout_direct=0,scanout_repeat=0,scanout_repeat_elapsed=0;
+    RepeatCadence repeat_cadence;
     std::array<std::unique_ptr<Block>,2> direct_buffers{};
     std::weak_ptr<const Texture> last_presented;
     std::optional<NativePassKey> last_scanout_key;
@@ -2107,7 +2109,12 @@ public:
         std::optional<NativePassKey> key;
         try{key.emplace();key->texture(image);}catch(const std::bad_alloc&){key.reset();}
         if(direct_active&&(last_presented.lock()==image||(key&&last_scanout_key&&*key==*last_scanout_key))){
-            PerfTimer timer{scanout_wait_us};check(sceDisplayWaitVblankStart(),"repeat scanout");
+            PerfTimer timer{scanout_wait_us};
+            const auto now=uint64_t(sceKernelGetSystemTimeWide());
+            if(repeat_cadence.needs_wait(now)){
+                check(sceDisplayWaitVblankStart(),"repeat scanout");
+                repeat_cadence.completed(uint64_t(sceKernelGetSystemTimeWide()));
+            }else{++scanout_repeat_elapsed;repeat_cadence.completed(now);}
             ++scanout_repeat;++scanout_timed;++scanout_count;
         }else{
             try{
@@ -2169,6 +2176,7 @@ public:
                     }
                 }
                 {PerfTimer timer{scanout_wait_us};present_display(direct_buffers[next]->data);}
+                repeat_cadence.completed(uint64_t(sceKernelGetSystemTimeWide()));
                 direct_front=next;direct_active=true;last_presented=image;last_scanout_key=std::move(key);++scanout_direct;++scanout_count;++scanout_timed;
             }catch(const std::exception& e){
                 if(probe_log){std::fprintf(probe_log,"GPU DIRECT SCANOUT FALLBACK %s\n",e.what());std::fflush(probe_log);}
@@ -2176,9 +2184,9 @@ public:
             }
         }
         if(probe_log&&(scanout_count<=5||scanout_count%30==0)){
-            std::fprintf(probe_log,"GPU SCANOUT DIRECT %u presented=%u repeated=%u avg_blit_us=%llu avg_wait_us=%llu\n",
+            std::fprintf(probe_log,"GPU SCANOUT DIRECT %u presented=%u repeated=%u avg_blit_us=%llu avg_wait_us=%llu elapsed_repeats=%u\n",
                 scanout_count,scanout_direct,scanout_repeat,(unsigned long long)(scanout_blit_us/scanout_timed),
-                (unsigned long long)(scanout_wait_us/scanout_timed));std::fflush(probe_log);
+                (unsigned long long)(scanout_wait_us/scanout_timed),scanout_repeat_elapsed);std::fflush(probe_log);
             scanout_blit_us=scanout_wait_us=scanout_scene_us=0;scanout_timed=0;
         }
         return true;

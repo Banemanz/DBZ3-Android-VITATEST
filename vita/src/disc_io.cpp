@@ -193,11 +193,12 @@ ReadOnlyDisc::ReadOnlyDisc(const std::string& path) {
     size_=uint64_t(n);
 }
 ReadOnlyDisc::~ReadOnlyDisc(){if(fd_>=0)close_fd(fd_);}
-void ReadOnlyDisc::read(uint64_t at,void* data,size_t size) const {
+void ReadOnlyDisc::read_raw(uint64_t at,void* data,size_t size) const {
     if(at>size_ || size>size_-at) fail("READ OUTSIDE DISC");
     auto p=static_cast<uint8_t*>(data);
     while(size){
         auto count=std::min(size,chunk);
+        if(read_ahead_)++physical_reads_;
 #ifdef __vita__
         auto n=sceIoPread(fd_,p,count,static_cast<SceOff>(at));
 #else
@@ -206,6 +207,31 @@ void ReadOnlyDisc::read(uint64_t at,void* data,size_t size) const {
 #endif
         if(n<=0 || uint64_t(n)>count) fail("DISC READ FAILED");
         size-=size_t(n);at+=uint64_t(n);p+=size_t(n);
+    }
+}
+void ReadOnlyDisc::read(uint64_t at,void* data,size_t size) const {
+    if(at>size_||size>size_-at)fail("READ OUTSIDE DISC");
+    if(!size)return;
+    constexpr size_t window=256*1024;
+    // Large requests go directly to the device. A small read crossing
+    // a cache boundary follows the exact same error semantics as before.
+    if(!read_ahead_||size>window/2){read_raw(at,data,size);return;}
+    const uint64_t base=at&~uint64_t(window-1);
+    if(size>window-(at-base)){read_raw(at,data,size);return;}
+    if(cache_valid_&&at>=cache_start_&&at-cache_start_<=cache_valid_&&size<=cache_valid_-(at-cache_start_)){
+        ++cache_hits_;std::memcpy(data,cache_.data()+size_t(at-cache_start_),size);return;
+    }
+    ++cache_misses_;
+    try{
+        cache_valid_=0;
+        cache_.resize(window);
+        const auto n=size_t(std::min<uint64_t>(window,size_-base));
+        read_raw(base,cache_.data(),n);cache_start_=base;cache_valid_=n;
+        std::memcpy(data,cache_.data()+size_t(at-base),size);
+    }catch(const std::exception&){
+        // A failure outside the originally requested bytes must not
+        // prevent a valid guest read. Discard the speculative window.
+        cache_valid_=0;read_raw(at,data,size);
     }
 }
 std::vector<DiscEntry> read_xdvdfs(const ReadOnlyDisc& d) {

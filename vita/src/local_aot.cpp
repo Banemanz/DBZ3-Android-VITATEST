@@ -9,6 +9,7 @@
 #include "vita_recomp/d3d_fence.hpp"
 #include "vita_recomp/d3d_ring.hpp"
 #include "vita_recomp/d3d_kickoff.hpp"
+#include "vita_recomp/stack_witness.hpp"
 #include "vita_recomp/d3d_blocker.hpp"
 #include "vita_recomp/host_services.hpp"
 #include <memory>
@@ -20,6 +21,9 @@
 #include <psp2/kernel/sysmem.h>
 #endif
 extern const rex::PPCImageInfo PPCImageConfig;
+namespace {thread_local uint32_t file_stack_pointer=0;}
+void vita_file_stack_witness(uint32_t sp){file_stack_pointer=sp;}
+
 namespace vita_recomp {
 namespace {
 using HookExec=Execution<PPCContext>;
@@ -202,10 +206,24 @@ void run_local_aot(const std::string& root,const std::string& destination,render
     }
     PPCContext ctx{};kernel.bind(ctx);kernel.trace_imports(log!=nullptr);
     HookScope hook_scope(*exec);
+    auto log_movie_stack=[&]{
+        const auto w=stack_witness(exec->memory,kernel.thread().stack,file_stack_pointer,layout.image.base,layout.image.size);
+        std::fprintf(log,"MOVIE STACK sp=%08x candidates=",file_stack_pointer);
+        for(unsigned i=0;i<w.count;++i)std::fprintf(log,"%s%08x",i?",":"",w.addresses[i]);
+        std::fprintf(log,"\n");
+    };
     if(log)kernel.objects().movie_observer([&](const std::string& path,uint32_t h,uint64_t bytes){
         auto progress=kernel.progress_snapshot();
         std::fprintf(log,"MOVIE GUEST OPEN path=%s handle=%08x bytes=%llu pc=%08x lr=%08x thread=%08x\n",
             path.c_str(),h,(unsigned long long)bytes,progress.site,progress.lr,progress.thread);
+        log_movie_stack();
+    });
+    if(log)kernel.objects().movie_io_observer([&](uint32_t h,uint64_t reads,uint64_t bytes,uint64_t pos,ReadOnlyDisc::ReadStats io,bool close){
+        auto p=kernel.progress_snapshot();
+        std::fprintf(log,"MOVIE GUEST %s handle=%08x reads=%llu bytes=%llu position=%llu cache=%llu/%llu physical_reads=%llu lr=%08x thread=%08x\n",
+            close?"CLOSE":"READ",h,(unsigned long long)reads,(unsigned long long)bytes,(unsigned long long)pos,
+            (unsigned long long)io.hits,(unsigned long long)io.misses,(unsigned long long)io.reads,p.lr,p.thread);
+        if(close||reads<=4)log_movie_stack();
     });
     AotWatchdog watchdog(kernel,log);
     try{call_entry(*exec,layout.image,thread.stack,ctx);}
@@ -222,6 +240,7 @@ bool vita_d3d_entry(unsigned role,PPCContext& ctx,uint8_t* base){
     auto& exec=HookExec::from(base);
     if(role>=d3d_calls.size()||hook_owner.load(std::memory_order_acquire)!=&exec)return false;
     d3d_calls[role].fetch_add(1,std::memory_order_relaxed);
+    if(role==5&&native_clean_kickoff(exec,ctx)){d3d_fast[role].fetch_add(1,std::memory_order_relaxed);return true;}
     if(role>1&&role!=5&&role!=8&&role!=9&&role!=10)return false;
     try{
         if(role==10)return fast_blocker(exec,ctx);

@@ -31,6 +31,8 @@ public:
     void mount_read_only(const std::string& prefix,const std::string& root,
                          const std::vector<std::string>& relative_paths);
     void movie_observer(std::function<void(const std::string&,uint32_t,uint64_t)> cb){movie_observer_=std::move(cb);}
+    using MovieIoObserver=std::function<void(uint32_t,uint64_t,uint64_t,uint64_t,ReadOnlyDisc::ReadStats,bool)>;
+    void movie_io_observer(MovieIoObserver cb){movie_io_observer_=std::move(cb);}
     void mount_save(const std::string& prefix,const std::string& root);
     bool unmount_save(const std::string& prefix,const std::string& root);
     bool mount_available(const std::string& prefix)const;
@@ -50,6 +52,7 @@ public:
     bool invoke(uint16_t ordinal,const KernelArgs& a,Result& r);
 private:
     std::function<void(const std::string&,uint32_t,uint64_t)> movie_observer_;
+    MovieIoObserver movie_io_observer_;
     enum class Kind {event,semaphore,thread,file,timer,enumerator,listener};
     struct Object {
         Kind kind;
@@ -57,7 +60,8 @@ private:
         uint64_t position=0;
         std::string path,pattern="*";
         size_t dir_cursor=0;
-        bool directory=false;
+        bool directory=false,movie=false;
+        uint64_t movie_reads=0,movie_bytes=0;
         size_t record_size=0,record_cursor=0;
         uint32_t per_call=0,notify_version=0;
         uint64_t notify_mask=0;

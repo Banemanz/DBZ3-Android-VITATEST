@@ -1,6 +1,7 @@
 #pragma once
 
 #include "guest_memory.hpp"
+#include "aot_bulk.hpp"
 #include <algorithm>
 
 namespace vita_recomp {
@@ -98,6 +99,15 @@ public:
             if(site_checkpoint_)site_checkpoint_(*kernel,site);
             else checkpoint_(*kernel);
         }
+    }
+    // Called immediately after the original loop header checkpoint. The
+    // current iteration is already accounted for. Never batch across the
+    // next scheduling boundary; the following header performs it normally.
+    unsigned bulk_checkpoint_budget(uint32_t remaining) const noexcept {
+        return std::min(remaining,checkpoint_?quantum-calls_:quantum);
+    }
+    void account_bulk_checkpoints(unsigned n) noexcept {
+        if(checkpoint_&&n>1)calls_+=n-1;
     }
     void call(uint32_t a, Context& ctx) {
         auto f = lookup(a);

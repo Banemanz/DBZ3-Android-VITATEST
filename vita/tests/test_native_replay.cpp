@@ -57,6 +57,43 @@ void kickoff(){
     check(!fast_d3d_kickoff(m,d)&&get(d+13940)==ring+0xffc&&get(d+15332)==command,"packet capacity fallback unchanged");
     m.store<uint8_t>(d+11069,0x20);check(fast_d3d_kickoff(m,d)==command+124&&get(d+13940)==ring+0xffc,"disabled recording advances frontier without packet");
     m.store<uint8_t>(d+11068,0);check(!fast_d3d_kickoff(m,d),"unsupported mode");
+    for(unsigned mask=0;mask<16;++mask){
+        m.store<uint8_t>(d+11068,(mask&1)?0x80:0);
+        put(d+13600,(mask&2)?1:0);
+        m.store<uint64_t>(d+12248,(mask&4)?0:0xffffffffull);
+        m.store<uint8_t>(d+11070,(mask&8)?4:0);
+        put(d+12256,0);
+        auto expected=(mask&1)?KickoffPrelude::original:(mask&2)?KickoffPrelude::frontier:
+            (mask&12)?KickoffPrelude::original:KickoffPrelude::clean;
+        check(kickoff_prelude(m,d)==expected,"ordinary kickoff predicate parity");
+    }
+    m.store<uint8_t>(d+11068,0);put(d+13600,0);m.store<uint64_t>(d+12248,0xffffffffull);m.store<uint8_t>(d+11070,0);
+    put(d+12256,1);check(kickoff_prelude(m,d)==KickoffPrelude::original,"dirty configuration falls back");put(d+12256,0);
+    struct Reg{union {uint64_t u64=0;uint32_t u32;};};
+    struct Context{Reg r1,r3,r4,r5,r6,r7,r12,r30,r31;uint64_t lr=0;};
+    struct Fixture {
+        GuestMemory& memory;unsigned submits=0,waits=0;
+        bool lookup(uint32_t a){return a==0x822321B0u||a==0x82231110u;}
+        void call(uint32_t a,Context& c){
+            if(a==0x822321B0u){
+                check(c.lr==0x82232588u&&c.r1.u32==d+0x3f000-112&&c.r31.u32==d&&c.r3.u32==d,"guest-compatible submit frame");
+                ++submits;memory.store<uint32_t>(d+48,0xabcdef00);
+            }else{
+                check(c.lr==0x822325CCu&&c.r4.u32==42&&c.r5.u64==0&&c.r6.u64==0&&c.r7.u64==0,"optional fence args");
+                ++waits;
+            }
+        }
+    } fixture{m};
+    check(m.commit(0x8251d000,4096),"SDK control page");
+    for(unsigned test=0;test<4;++test){
+        put(d+13600,(test&1)?1:0);m.store<uint8_t>(d+11069,0);put(0x8251dd88,(test&2)?1:0);put(d+11036,44);
+        Context c;c.r1.u64=d+0x3f000;c.r3.u64=d;c.r30.u64=0x1111222233334444ull;c.r31.u64=0xaaaabbbbccccddddull;c.lr=0x12345678;
+        check(native_clean_kickoff(fixture,c),"native ordinary kickoff admitted");
+        check(c.r1.u64==d+0x3f000&&c.r30.u64==0x1111222233334444ull&&c.r31.u64==0xaaaabbbbccccddddull&&
+            c.lr==0x12345678&&c.r3.u32==0xabcdef00,"guest caller frame restored");
+        check(bool(m.load<uint8_t>(d+11069)&2)==bool(test&2),"wait state");
+    }
+    check(fixture.submits==4&&fixture.waits==2,"real submit and wait callback counts");
 }
 void scaled_color(){
     auto src=std::make_shared<const Texture>(3,2,RenderPixels{0xff010203,0x04050607,0x08090a0b,0x0c0d0e0f,0x10111213,0x14151617});

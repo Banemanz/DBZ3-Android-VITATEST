@@ -322,3 +322,5 @@ counter deltas; exact native device parity and FPS still unmeasured.
 **M71:** [M71_NATIVE_COLOR_AND_AVC_HANDOFF.md](M71_NATIVE_COLOR_AND_AVC_HANDOFF.md) — parity-gated GPU point expansion or lazy full-plane logical color lease, integer-scale fused scanout, vertex direct-uniform dependency cache, hot import and SDK blocker windows, local AVC/AAC conversion and native NV12 playback route, owner-local lifecycle candidate analysis. Longer M70 trace exposes large color handoff traffic and a late unresolved GPU memory-equality wait. Actual guest cinematic lifecycle and player-model correctness remain open.
 
 - [M72 Virtual preview color and automatic movies](M72_VIRTUAL_COLOR_AND_AUTOMATIC_MOVIES.md)
+
+- [M73 Batch ARMv7 memory and cinema I/O](M73_BATCH_MEMORY_AND_CINEMA_IO.md) — full generated memory-loop rewrite; ordinary clean/frontier KickOff wrapper; bounded SFD read-ahead and stack witnesses; duplicate scanout cadence.

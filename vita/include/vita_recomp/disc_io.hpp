@@ -8,12 +8,24 @@ namespace vita_recomp {
 class ReadOnlyDisc {
     int fd_ = -1;
     uint64_t size_ = 0;
+    mutable std::vector<uint8_t> cache_;
+    mutable uint64_t cache_start_=0;
+    mutable size_t cache_valid_=0;
+    mutable uint64_t cache_hits_=0,cache_misses_=0,physical_reads_=0;
+    bool read_ahead_=false;
+    void read_raw(uint64_t offset,void* data,size_t length) const;
 public:
     explicit ReadOnlyDisc(const std::string& path);
     ~ReadOnlyDisc();
     ReadOnlyDisc(const ReadOnlyDisc&) = delete;
     ReadOnlyDisc& operator=(const ReadOnlyDisc&) = delete;
     uint64_t size() const { return size_; }
+    // Immutable mounted movie files only; keep ordinary ISO hashing and
+    // archive reads on the unbuffered path.
+    void enable_read_ahead() noexcept {read_ahead_=true;}
+    struct ReadStats {uint64_t hits,misses,reads;};
+    ReadStats read_stats()const noexcept{return {cache_hits_,cache_misses_,physical_reads_};}
+
     void read(uint64_t offset, void* data, size_t length) const;
 };
 struct DiscEntry { std::string path; uint64_t offset; uint32_t size; };

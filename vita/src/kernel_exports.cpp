@@ -1,16 +1,24 @@
 #include <rex/ppc/context.h>
 #include "vita_recomp/kernel_exports.hpp"
+#ifdef VITA_RECOMP_LOCAL_AOT
+extern void vita_file_stack_witness(uint32_t);
+#define VITA_FILE_STACK(ordinal) if constexpr(ordinal==0xcf||ordinal==0xd2||ordinal==0xdf||ordinal==0xf0||ordinal==0xf1) vita_file_stack_witness(ctx.r1.u32);
+#else
+#define VITA_FILE_STACK(ordinal)
+#endif
 
 #define VITA_KERNEL_IMPORT(ordinal,name) \
 extern "C" void __imp__##name(PPCContext& ctx,uint8_t* token){ \
     auto& exec=vita_recomp::Execution<PPCContext>::from(token); \
     if(!exec.kernel)throw std::runtime_error("kernel import not initialized: " #name); \
+    VITA_FILE_STACK(ordinal) \
     auto ticket=exec.kernel->trace_begin(#name,uint32_t(ctx.lr),{ctx.r3.u32,ctx.r4.u32,ctx.r5.u32,ctx.r6.u32,ctx.r7.u32}); \
     if(!exec.kernel->dispatch(ordinal,ctx,ordinal==0x1d4?std::optional<double>(ctx.f1.f64):std::nullopt))throw std::runtime_error("kernel import not initialized: " #name); \
     exec.kernel->trace_end(ticket,ctx.r3.u32); \
 }
 #include "vita_recomp/kernel_imports.def"
 #undef VITA_KERNEL_IMPORT
+#undef VITA_FILE_STACK
 
 vita_recomp::Execution<PPCContext>::Function vita_recomp::kernel_export(uint16_t ordinal) noexcept {
     switch(ordinal){

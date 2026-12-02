@@ -20,7 +20,9 @@ opt=${VITA_AOT_OPT:-2}
 mkdir -p "$(dirname "$out")"
 work=$(mktemp -d "$(dirname "$out")/.armv7-aot-XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-python3 tools/vita/optimize_armv7_aot.py "$src" "$work/source" "${overlay[@]}" --report "$work/report.json"
+python3 tools/vita/optimize_armv7_aot.py "$src" "$work/pre-bulk-source" "${overlay[@]}" --report "$work/report.json"
+python3 tools/vita/batch_armv7_loops.py "$work/pre-bulk-source" "$work/source" --report "$work/bulk-report.json"
+rm -rf "$work/pre-bulk-source"
 python3 tools/vita/prepare_sdk_headers.py "$VITA_REXSDK" "$work/sdk-headers"
 mkdir "$work/objects"
 export AOT_CXX="$VITASDK/bin/arm-vita-eabi-g++" AOT_NM="$VITASDK/bin/arm-vita-eabi-nm" AOT_SIZE="$VITASDK/bin/arm-vita-eabi-size"

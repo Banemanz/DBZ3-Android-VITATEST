@@ -572,7 +572,7 @@ class Renderer {
             if(current&&(current==restore||std::find(frame.textures.begin(),frame.textures.end(),current)!=frame.textures.end()))item.touched=frame_number;
         }
         for(size_t i=0;i<count;++i){
-            const auto& image=i<frame.textures.size()?frame.textures[i]:restore;
+            auto image=i<frame.textures.size()?frame.textures[i]:restore;
             auto scale=point_scale_binding(image,Filter::point,Address::clamp,Address::clamp);
             if(scale.root&&(preview_virtual_mask&scale.factor)){
                 // The original logical descriptor remains the cache key;
@@ -597,7 +597,13 @@ class Renderer {
                         }
                     }
                 }
-                ++virtual_misses;
+                if(turbo_color&&scale.root->cpu_resident()){
+                    // Normal native texture upload of a compact CPU producer;
+                    // do not inflate a logical guest-sized RGBA texture.
+                    virtual_avoided_bytes+=(image->pixel_count()-scale.root->pixel_count())*4;
+                    ++virtual_bindings;
+                    image=scale.swizzle==0x688?scale.root:channel_texture_view(scale.root,scale.swizzle);
+                }else ++virtual_misses;
             }
             bool bound_view=false;
             if(image->deferred){
@@ -637,7 +643,7 @@ class Renderer {
             const bool point_clamp=i>=frame.textures.size()||(i<point.size()&&point[i]);
             if(bind_compact(image,descriptors[i+1],point_clamp)||pooled_texture(image,descriptors[i+1]))continue;
             auto found=std::find_if(cache.begin(),cache.end(),[&](const auto& t){return t.source.lock()==image;});
-            if(found!=cache.end()){descriptors[i+1]=found->texture;scene_texture_leases.push_back(image);continue;}
+            if(found!=cache.end()){found->touched=frame_number;descriptors[i+1]=found->texture;scene_texture_leases.push_back(image);continue;}
             size_t bytes=allocation_size(*image);
             // Uploads own immutable mapped storage. The prior scene has
             // completed, so expired weak owners can safely reuse allocations
@@ -3180,6 +3186,7 @@ public:
         if(!image)return false;
         if(find_alias(image))return true;
         auto scale=point_scale_binding(image,Filter::point,Address::clamp,Address::clamp);
+        if(turbo_color&&scale.root&&(preview_virtual_mask&scale.factor)&&scale.root->cpu_resident())return true;
         if(scale.root&&(preview_virtual_mask&scale.factor)&&find_alias(scale.root)){
             if(scale.swizzle==0x688)return true;
             if(turbo_color)for(unsigned j=0;j<view_swizzles.size();++j)
@@ -3407,6 +3414,9 @@ struct GxmBackend::Impl {
     size_t compact_fixed_attempts=0,compact_fixed_draws=0,compact_fixed_seeds=0;
     size_t speed_source_attempts=0,speed_source_forwards=0,compact_msaa_forwards=0;
     size_t turbo_attempts=0,turbo_forwards=0,turbo_compact_batches=0,turbo_compact_rejects=0,turbo_sample_planes=0;
+    size_t cpu_compact_attempts=0,cpu_compact_batches=0,cpu_compact_rejects=0,cpu_compact_pixels=0,uniform_depth_specializations=0;
+    uint64_t cpu_compact_us=0;
+    bool cpu_compact_enabled=true;
     uint64_t compact_fixed_pixels=0;
     size_t depth_seed_passes=0,depth_seed_rectangles=0,depth_seed_rejects=0;
     size_t native_draws=0,cpu_draws=0,transfers=0,uniform_seeds=0,frames=0,dual_draws=0,triple_draws=0,cpu_lowered=0,fast_clears=0,clip_draws=0,alpha_draws=0,msaa_draws=0;
@@ -3518,6 +3528,9 @@ struct GxmBackend::Impl {
             std::fprintf(log,"GPU COMPACT FIXED attempts=%u draws=%u seeds=%u pixels_avoided=%llu\n",
                 unsigned(compact_fixed_attempts),unsigned(compact_fixed_draws),unsigned(compact_fixed_seeds),
                 (unsigned long long)compact_fixed_pixels);
+            std::fprintf(log,"GPU CPU COMPOSITOR attempts=%u batches=%u rejects=%u pixels=%u us=%llu uniform_depth=%u\n",
+                unsigned(cpu_compact_attempts),unsigned(cpu_compact_batches),unsigned(cpu_compact_rejects),unsigned(cpu_compact_pixels),
+                (unsigned long long)cpu_compact_us,unsigned(uniform_depth_specializations));
             renderer.report_texture_cache(log);std::fflush(log);
         }
     }
@@ -3530,6 +3543,10 @@ struct GxmBackend::Impl {
         renderer.init(log,movie_only);
         // Run exact device certification before allowing lossy Turbo bindings.
         renderer.enable_turbo_color(preview_factor==16);
+        if(auto* f=std::fopen("ux0:data/vita-recomp-probe/turbo_cpu_compact.txt","r")){
+            unsigned enabled=1;if(std::fscanf(f,"%u",&enabled)==1)cpu_compact_enabled=enabled!=0;
+            std::fclose(f);
+        }
     }
     ~Impl(){if(restore){try{renderer.finish_display();present_display(restore);}catch(...){}}}
 };
@@ -3676,6 +3693,11 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
     std::vector<Draw> lowered(frame.draws.size());
     std::vector<NativeLower> plans,executable;plans.reserve(frame.draws.size());executable.reserve(frame.draws.size());
     auto caps=b.renderer.capabilities();
+    // Before any ordered depth write in this submitted packet, a uniform
+    // single-sample depth plane may prove a small screen draw always passes.
+    // Keep depth/stencil side effects; only simplify the redundant test.
+    bool earlier_depth_write=false,depth_checked=false;
+    std::optional<std::pair<float,uint8_t>> uniform_depth;
     {PerfTimer timer{b.lower_us};
     for(size_t i=0;i<frame.draws.size();++i){
         // Proven fixed-function equivalents remain valuable on the CPU
@@ -3683,6 +3705,15 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
         auto plan=lower_native_draw(frame,frame.draws[i],native,lowered[i],{true,true,true,true,true,true,30,true,true,30},&b.texture_views);
         plans.push_back(plan);
         auto& d=lowered[i];
+        if(b.preview_factor==16&&b.cpu_compact_enabled&&!spec.samples_log2&&!earlier_depth_write&&
+           plan==NativeLower::supported&&d.depth!=Depth::always&&d.depth!=Depth::never&&d.count<=12&&
+           d.stencil_front.test==Depth::always&&d.stencil_back.test==Depth::always){
+            if(!depth_checked){uniform_depth=b.shadow.uniform_depth(spec);depth_checked=true;}
+            if(uniform_depth&&native_uniform_depth_pass(native,d,uniform_depth->first)){
+                d.depth=Depth::always;++b.uniform_depth_specializations;
+            }
+        }
+        earlier_depth_write|=plan==NativeLower::unsupported|| (plan==NativeLower::supported&&native_writes_depth(d));
         bool wide=false;
         if(d.affine_texture)for(unsigned k=0;k<4;++k)
             wide|=d.texture_bias[k]<0||d.texture_bias[k]>1||d.texture_bias[k]+d.tint[k]<0||d.texture_bias[k]+d.tint[k]>1;
@@ -3982,7 +4013,17 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
                     // a real seed available before publishing the result.
                     if(overwrite&&!native_color_independent(*compact,rw,rh))compact.reset();
                     if(compact&&(overwrite||clear||restore)){
-                        auto image=b.renderer.try_preview_fixed(spec,*compact,compact_factor,clear,restore);
+                        std::shared_ptr<const Texture> image;
+                        bool cpu_color=false;
+                        if(turbo&&b.cpu_compact_enabled){
+                            ++b.cpu_compact_attempts;
+                            {PerfTimer timer{b.cpu_compact_us};
+                                try{image=compact_color_submit(*compact,rw,rh,clear,restore);}catch(const std::bad_alloc&){} catch(const std::invalid_argument&){} }
+                            cpu_color=bool(image);
+                            b.cpu_compact_batches+=cpu_color;b.cpu_compact_rejects+=!cpu_color;
+                            if(cpu_color)b.cpu_compact_pixels+=size_t(rw)*rh;
+                        }
+                        if(!image)image=b.renderer.try_preview_fixed(spec,*compact,compact_factor,clear,restore);
                         if(image){
                             b.shadow.adopt_full_color_lease(spec,point_scaled_texture(image,spec.width,spec.height));
                             // Original full-resolution depth/stencil
@@ -3991,7 +4032,7 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
                             if(std::any_of(native.draws.begin(),native.draws.end(),native_writes_depth))
                                 b.shadow.defer_metadata(spec,native);
                             b.cpu_written(spec,true,true);
-                            b.renderer.note_virtual_lease();
+                            if(!cpu_color)b.renderer.note_virtual_lease();
                             ++b.compact_fixed_draws;b.turbo_compact_batches+=turbo;b.compact_fixed_seeds+=bool(restore);b.compact_msaa_forwards+=compact_msaa;
                             b.compact_fixed_pixels+=uint64_t(spec.width)*spec.height-uint64_t(rw)*rh;
                             b.native_draws+=batch.draws.size();b.detached_draws+=native.draws.size();++b.detached_batches;

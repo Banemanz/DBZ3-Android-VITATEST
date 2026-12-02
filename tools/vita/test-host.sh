@@ -75,6 +75,8 @@ drain
 "$CXX" "${FLAGS[@]}" "${OBJECTS[@]}" vita/tests/test_deferred_resolves.cpp "${CODEC_LIBS[@]}" -o "$OUT/test-deferred-resolves"
 "$OUT/test-deferred-resolves" "$OUT/projection.ppm"
 "$CXX" "${FLAGS[@]}" vita/tests/test_scanout_mailbox.cpp -o "$OUT/test-scanout-mailbox"
+"$CXX" "${FLAGS[@]}" "${OBJECTS[@]}" vita/tests/test_compact_compositor.cpp "${CODEC_LIBS[@]}" -o "$OUT/test-compact-compositor"
+"$OUT/test-compact-compositor" "$OUT/compact-compositor.ppm"
 "$OUT/test-scanout-mailbox"
 "$CXX" "${FLAGS[@]}" "${OBJECTS[@]}" vita/tests/test_d3d_ring.cpp "${CODEC_LIBS[@]}" -o "$OUT/test-d3d-ring"
 "$OUT/test-d3d-ring"

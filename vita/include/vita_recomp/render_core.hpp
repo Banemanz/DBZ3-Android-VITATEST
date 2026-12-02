@@ -333,6 +333,10 @@ std::optional<NativeDepthSeed> make_native_depth_seed(const ReferenceSurface&,ui
     size_t rectangle_limit=4096);
 bool prepend_native_depth_seed(Frame&,const NativeDepthSeed&);
 void reference_submit(const Frame&,ReferenceSurface&,uint32_t w,uint32_t h,bool preserve,bool track_writes=false,bool metadata_only=false,bool track_color=false,bool compile_fragments=true,unsigned raster_workers=3);
+// Bounded native color-only compositor. Unknown/GPU-only sources reject
+// rather than synchronously copying a large native backing.
+std::shared_ptr<const Texture> compact_color_submit(const Frame&,uint32_t,uint32_t,
+    std::optional<uint32_t>,const std::shared_ptr<const Texture>&);
 // Bounded exact memoization for expensive programmable draw packets. Cache
 // input planes only when consumed, and replay the independently rasterized
 // dirty planes, never a guessed color or a prior frame's framebuffer.
@@ -362,6 +366,7 @@ bool fully_overwrites_planes(const Frame&) noexcept;
 // The original draw list remains authoritative for CPU depth metadata.
 bool detach_unconditional_depth(const Frame&) noexcept;
 bool native_color_independent(const Frame&,uint32_t width,uint32_t height) noexcept;
+bool native_uniform_depth_pass(const Frame&,const Draw&,float old_z) noexcept;
 // A bounded shared three-lane worker pool. Callers supply immutable inputs
 // and disjoint outputs; completion (including exceptions) before return.
 void native_parallel_ranges(size_t count,size_t minimum,const std::function<void(size_t,size_t)>&);

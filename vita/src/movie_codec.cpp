@@ -2,13 +2,22 @@
 #include <new>
 #include <limits>
 #include <cerrno>
+#include <cstdio>
+#include <string>
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/pixfmt.h>
 #include <libavutil/samplefmt.h>
+#include <libavutil/error.h>
 }
 namespace {
+thread_local char movie_error[192]="no native movie attempted";
+bool fail_movie(const char* stage,int code=0){
+    char detail[AV_ERROR_MAX_STRING_SIZE]{};
+    if(code<0)av_strerror(code,detail,sizeof(detail));
+    std::snprintf(movie_error,sizeof(movie_error),"%s code=%d %s",stage,code,detail);return false;
+}
 struct Movie {
     AVFormatContext* format=nullptr;
     AVCodecContext* codec[2]{};
@@ -23,16 +32,22 @@ struct Movie {
         avformat_close_input(&format);
     }
     bool open(const char* path,unsigned workers){
-        if(!path||!*path)return false;
+        if(!path||!*path)return fail_movie("empty native path",AVERROR(EINVAL));
         auto* demux=av_find_input_format("mpeg");
-        if(!demux)return false;
-        format=avformat_alloc_context();if(!format)return false;
+        if(!demux)return fail_movie("missing MPEG demuxer");
+        format=avformat_alloc_context();if(!format)return fail_movie("format allocation",AVERROR(ENOMEM));
         format->probesize=1024*1024;format->max_analyze_duration=2000000;
         // Restrict input to local files; no URL access or arbitrary formats.
         AVDictionary* options=nullptr;av_dict_set(&options,"protocol_whitelist","file",0);
-        int status=avformat_open_input(&format,path,demux,&options);
+        // A Vita mount name such as ux0: is NOT an FFmpeg protocol.
+        // Force the local file protocol before the literal mount path.
+        // A colon-named relative file on Linux exercises the same ambiguity.
+        std::string local="file:";local+=path;
+        int status=avformat_open_input(&format,local.c_str(),demux,&options);
         av_dict_free(&options);
-        if(status<0||avformat_find_stream_info(format,nullptr)<0)return false;
+        if(status<0)return fail_movie("local file open",status);
+        status=avformat_find_stream_info(format,nullptr);
+        if(status<0)return fail_movie("MPEG stream probe",status);
         for(unsigned n=0;n<format->nb_streams;++n){
             auto* par=format->streams[n]->codecpar;
             int slot=-1;
@@ -41,9 +56,9 @@ struct Movie {
             if(slot<0||codec[slot])continue;
             auto* type=avcodec_find_decoder(par->codec_id);
             if(!type)continue;
-            codec[slot]=avcodec_alloc_context3(type);if(!codec[slot])return false;
+            codec[slot]=avcodec_alloc_context3(type);if(!codec[slot])return fail_movie("codec allocation",AVERROR(ENOMEM));
             auto* ctx=codec[slot];
-            if(avcodec_parameters_to_context(ctx,par)<0)return false;
+            status=avcodec_parameters_to_context(ctx,par);if(status<0)return fail_movie("codec parameters",status);
             ctx->max_pixels=1920*1088;
             // MPEG slices are independent. A native movie build with
             // FFmpeg pthread support can use two cores; keep frame-level
@@ -51,11 +66,13 @@ struct Movie {
             // FFmpeg compiled without threading retains the scalar path.
             ctx->thread_count=slot==0&&(type->capabilities&AV_CODEC_CAP_SLICE_THREADS)?int(workers):1;
             ctx->thread_type=FF_THREAD_SLICE;
-            if(avcodec_open2(ctx,type,nullptr)<0)return false;
+            status=avcodec_open2(ctx,type,nullptr);if(status<0)return fail_movie("codec open",status);
             index[slot]=int(n);
         }
         packet=av_packet_alloc();frame=av_frame_alloc();
-        return codec[0]&&packet&&frame;
+        if(!codec[0])return fail_movie("no supported MPEG video stream");
+        if(!packet||!frame)return fail_movie("packet/frame allocation",AVERROR(ENOMEM));
+        return true;
     }
     int output(VitaMovieFrame& out,int slot){
         auto* f=frame;
@@ -128,12 +145,16 @@ struct Movie {
 extern "C" void* vita_movie_open_workers(const char* path,unsigned workers){
     if(workers!=1&&workers!=2)return nullptr;
     auto* m=new(std::nothrow) Movie;
-    if(!m||!m->open(path,workers)){delete m;return nullptr;}return m;
+    if(!m){fail_movie("movie allocation",AVERROR(ENOMEM));return nullptr;}
+    try{if(!m->open(path,workers)){delete m;return nullptr;}}
+    catch(const std::bad_alloc&){fail_movie("path allocation",AVERROR(ENOMEM));delete m;return nullptr;}
+    return m;
 }
 extern "C" void* vita_movie_open(const char* path){
     auto* m=vita_movie_open_workers(path,2);
     return m?m:vita_movie_open_workers(path,1);
 }
+extern "C" const char* vita_movie_last_error(){return movie_error;}
 extern "C" void vita_movie_close(void* p){delete static_cast<Movie*>(p);}
 extern "C" int vita_movie_next(void* p,VitaMovieFrame* frame){
     auto* m=static_cast<Movie*>(p);

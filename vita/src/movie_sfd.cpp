@@ -45,7 +45,7 @@ bool wait_until(uint64_t start,int64_t pts,const std::atomic<bool>& stop){
 }
 bool run_native_sfd(const char* path,void* framebuffer,FILE* log){
     std::unique_ptr<void,decltype(&vita_movie_close)> decoder(vita_movie_open(path),vita_movie_close);
-    if(!decoder){if(log)std::fprintf(log,"SFD NATIVE open failed\n");return false;}
+    if(!decoder){if(log)std::fprintf(log,"SFD NATIVE open failed: %s\n",vita_movie_last_error());return false;}
     try{
         std::array<MovieVideo,3> video;
         render::GxmBackend graphics(framebuffer,false,log);

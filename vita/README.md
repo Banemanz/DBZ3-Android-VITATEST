@@ -6,6 +6,19 @@ contains no game binary, generated game code, game-derived shaders or assets.
 M15 additionally supports an explicit local link with an existing, user-supplied
 ARMv7 AOT object set; that build is for private owner testing, not CI or distribution.
 
+## M83 native compact color and local SFD opening
+
+See [M83 handoff](../new%20chat/M83_CPU_COMPACT_COMPOSITOR_AND_NATIVE_SFD.md).
+Turbo16 can replace eligible compact fixed color GXM scenes with a bounded
+native CPU compositor reading immutable logical, physical-grid and packed
+R8/RG8 views without full-size expansion. Depth side effects stay journaled;
+strictly proven trivial depth comparisons can be removed. GPU fallback is
+retained. `turbo_cpu_compact.txt` containing `0` disables those admissions.
+Native SFD uses explicit local file protocol for Vita mount paths and reports
+stage-specific errors. Native MPEG/ADX remains CPU; owner-local validated
+AVC/AAC cache uses hardware AvPlayer. Compare `GPU CPU COMPOSITOR` and frame
+wall/wait, not just GPU counters. No device FPS or player-model crash claim.
+
 ## M82 resident compact producers and native scanout
 
 See [M82 handoff](../new%20chat/M82_NATIVE_COMPACT_OWNERSHIP_AND_SCANOUT.md).

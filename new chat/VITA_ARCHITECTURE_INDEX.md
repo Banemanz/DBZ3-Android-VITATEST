@@ -1,8 +1,14 @@
-# Vita native architecture: source-of-truth index (M80)
+# Vita native architecture: source-of-truth index (M83)
 
 Read this before rediscovering the stack.
 
-**Owner priority (M80):** pursue major subsystem replacements rather than serial tiny speedups. Current M79 trace is 1,368 frames, 3,283/3,283 late D3D Begin hits, zero compact cinematic admissions, ~253 ms renderer wall in changing movie phase. Actual title remains intolerably slow; no model-crash fix proved. Do not ask for another lengthy title test. Exact and Speed8 are separate fidelity routes. Native CRI playback ABI, whole frame pipeline, hardware vertex/skin and crash analysis still open.
+**Owner priority (M83):** major native subsystem replacement. M82 trace through 1,142 frames: compact allocation 2/reuse 1,270, mailbox 1,140/3 stalls, late renderer GPU drain ~90 ms. Actual title remains slow; no model-crash fix. Do not request lengthy gameplay tests. Replace producers, not fence accounting. Native CRI, whole frame pipeline, native mesh/palette and crash analysis still open.
+
+**M83:** [M83_CPU_COMPACT_COMPOSITOR_AND_NATIVE_SFD.md](M83_CPU_COMPACT_COMPOSITOR_AND_NATIVE_SFD.md) — bounded native CPU compact compositor, exact logical/packed taps, proven uniform depth specialization, compact CPU root bindings, Vita colon-path SFD fix. 769 synthetic checks; no device performance claim.
+
+**M82:** [M82_NATIVE_COMPACT_OWNERSHIP_AND_SCANOUT.md](M82_NATIVE_COMPACT_OWNERSHIP_AND_SCANOUT.md) — compact arena, target reuse, scoped swap/coherence, fenced scanout mailbox and default native intro in Turbo16.
+
+**M81:** [M81_TURBO_COLOR_AND_NATIVE_VERTEX_TEMPLATES.md](M81_TURBO_COLOR_AND_NATIVE_VERTEX_TEMPLATES.md) — Turbo16 intentionally approximate screen effects/color and native vertex template specialization.
 
 **M80:** [M80_FLAT_MEMORY_AND_SPEED8.md](M80_FLAT_MEMORY_AND_SPEED8.md) — fresh Monster Hunter Tri / Wiitacompiled study, flat tagged 4-KiB VPN translation (45 AOT units rebuilt), Speed8 full-screen same-source neighborhood effect elimination, MSAA-aware compact cinematic producer, bounded native opening skip request/quick launch. 825/825 Linux loader; no actual title FPS claim.
 

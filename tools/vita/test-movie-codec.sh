@@ -9,6 +9,10 @@ ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=160x120:rate=30
 "${CXX:-g++}" -std=c++17 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations -I vita/include -isystem "$ff" -isystem "$ff/src" \
   vita/src/movie_codec.cpp vita/tests/test_movie_codec.cpp "$ff/libavformat/libavformat.a" "$ff/libavcodec/libavcodec.a" "$ff/libavutil/libavutil.a" -lm -pthread -o "$out/test-movie"
 VITA_MOVIE_FRAME_PPM="$out/movie-presentation.ppm" "$out/test-movie" "$out/synthetic.sfd"
+# Emulate the literal Vita mount syntax. Passing ux0: directly to FFmpeg
+# attempts to resolve an unknown URL protocol before opening a local file.
+cp "$out/synthetic.sfd" "$out/ux0:synthetic.sfd"
+(cd "$out" && ./test-movie 'ux0:synthetic.sfd')
 # Real cinematic-sized MPEG2 with B-frames: compare all three planes,
 # timestamps, drain order and independent 1/2 slice-worker runs.
 ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=960x720:rate=30 -t 3 -c:v mpeg2video -bf 2 -slices 8 -f mpeg "$out/slices.sfd"

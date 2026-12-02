@@ -1,5 +1,7 @@
 #include "vita_recomp/render_core.hpp"
 #include "vita_recomp/native_graph.hpp"
+#include "vita_recomp/compact_color_read.hpp"
+#include "vita_recomp/native_lower.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -631,7 +633,9 @@ int wrapped(int x,int n,Address mode){
     if((n&(n-1))==0)return int(unsigned(x)&unsigned(n-1));
     int q=x%n;return q<0?q+n:q;
 }
-Pixel sample(const Texture& t,float u,float v,Filter filter,Address address_u,Address address_v,uint32_t border=0){
+Pixel sample(const Texture& t,float u,float v,Filter filter,Address address_u,Address address_v,uint32_t border=0,const CompactReadView* view=nullptr){
+    const auto* pixels=view?nullptr:t.pixels().data();
+    auto fetch=[&](unsigned x,unsigned y){return view?view->word(x,y):pixels[size_t(y)*t.width+x];};
     // Xenos mirror-once modes reflect about zero, then apply the
     // non-mirrored edge rule. Halfway clamps texel centers at the
     // image boundary, allowing the edge tap to blend with border.
@@ -652,16 +656,13 @@ Pixel sample(const Texture& t,float u,float v,Filter filter,Address address_u,Ad
     auto floor_i=[](float q){auto n=int(q);return n-(q<float(n));};
     if(!t.depth24&&address_u<=Address::mirror&&address_v<=Address::mirror){
         if(filter==Filter::point){
-            return unpack(t.pixels()[size_t(wrapped(floor_i(y),int(t.height),address_v))*t.width+
-                                  wrapped(floor_i(x),int(t.width),address_u)]);
+            return unpack(fetch(wrapped(floor_i(x),int(t.width),address_u),wrapped(floor_i(y),int(t.height),address_v)));
         }
         x-=.5f;y-=.5f;const int a=floor_i(x),b=floor_i(y);
         float fx=x-a,fy=y-b;
-        const size_t row0=size_t(wrapped(b,int(t.height),address_v))*t.width,
-                     row1=size_t(wrapped(b+1,int(t.height),address_v))*t.width;
+        const int row0=wrapped(b,int(t.height),address_v),row1=wrapped(b+1,int(t.height),address_v);
         const int col0=wrapped(a,int(t.width),address_u),col1=wrapped(a+1,int(t.width),address_u);
-        const uint32_t p0=t.pixels()[row0+col0],q0=t.pixels()[row0+col1],
-                       r0=t.pixels()[row1+col0],s0=t.pixels()[row1+col1];
+        const uint32_t p0=fetch(col0,row0),q0=fetch(col1,row0),r0=fetch(col0,row1),s0=fetch(col1,row1);
         // A spatially constant footprint is exactly constant, including
         // the endpoints of fixed-point hardware interpolation.
         if(p0==q0&&p0==r0&&p0==s0)return unpack(p0);
@@ -684,7 +685,7 @@ Pixel sample(const Texture& t,float u,float v,Filter filter,Address address_u,Ad
     };
     auto tex=[&](int a,int b){
         if(border_axis(a,t.width,address_u)||border_axis(b,t.height,address_v))return depth_pixel(border,true);
-        return depth_pixel(t.pixels()[size_t(wrapped(b,int(t.height),address_v))*t.width+wrapped(a,int(t.width),address_u)],false);
+        return depth_pixel(fetch(wrapped(a,int(t.width),address_u),wrapped(b,int(t.height),address_v)),false);
     };
     if(filter==Filter::point){
         // At exactly the upper halfway boundary, nearest selects the
@@ -904,6 +905,28 @@ bool detach_unconditional_depth(const Frame& f) noexcept{
             d.stencil_front.test==Depth::always&&d.stencil_back.test==Depth::always;
     });
 }
+bool native_uniform_depth_pass(const Frame& f,const Draw& d,float old_z) noexcept{
+    if(d.programmable||d.depth_clamp||d.count>12||!d.count||uint64_t(d.first)+d.count>f.indices.size()||
+       !std::isfinite(old_z)||d.stencil_front.test!=Depth::always||d.stencil_back.test!=Depth::always)return false;
+    if(d.depth==Depth::always)return true;
+    float lo=INFINITY,hi=-INFINITY;
+    for(unsigned j=0;j<d.count;++j){
+        const auto index=f.indices[d.first+j];if(index>=f.vertices.size())return false;
+        auto p=transform(f.vertices[index],d.transform);
+        if(!std::isfinite(p.w)||p.w<1e-5f||!std::isfinite(p.z)||p.z<0||p.z>p.w)return false;
+        float z=p.z/p.w;if(d.viewport)z=z*d.viewport->zs+d.viewport->zo;
+        if(!std::isfinite(z)||z<0||z>1)return false;
+        lo=std::min(lo,z);hi=std::max(hi,z);
+    }
+    // Strict separated bounds avoid barycentric rounding on an equal
+    // depth boundary; equality/not-equal are intentionally not inferred.
+    constexpr float guard=1e-4f;
+    switch(d.depth){
+        case Depth::less:case Depth::less_equal:return hi+guard<old_z;
+        case Depth::greater:case Depth::greater_equal:return lo-guard>old_z;
+        default:return false;
+    }
+}
 bool native_color_independent(const Frame& f,uint32_t w,uint32_t h) noexcept{
     if(fully_overwrites_target(f,w,h))return true;
     // Colorless prefixes do not inspect or change destination color.
@@ -1002,12 +1025,13 @@ std::optional<UniformDepthWrite> uniform_metadata_depth(const Frame& f,uint32_t 
     if(!mask||!have_z||!have_stencil)return {};
     return UniformDepthWrite{value,mask};
 }
-void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32_t h,bool preserve,bool track_writes,bool metadata_only,bool track_color,bool compile_fragments,unsigned raster_workers){
-    validate(f);if(!bounded_surface(w,h))throw std::invalid_argument("invalid reference target");
+static void reference_submit_impl(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32_t h,bool preserve,bool track_writes,bool metadata_only,bool track_color,bool compile_fragments,unsigned raster_workers,const CompactReads* compact){
+    if(!compact)validate(f);
+    if(!bounded_surface(w,h))throw std::invalid_argument("invalid reference target");
     // Materialize only CPU-consumed immutable resources on the owning
     // render thread before launching raster workers. A depth-only
     // metadata pass without alpha never consumes texture pixels.
-    for(const auto& d:f.draws){
+    if(!compact)for(const auto& d:f.draws){
         if(metadata_only&&!d.alpha_test)continue;
         if(d.programmable&&d.programmable->pixel){
             const auto& p=*d.programmable;
@@ -1042,6 +1066,9 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
     // not screen position. It can be evaluated once, including discard.
     struct ConstantFragment {bool eligible=false,ready=false,discarded=false,simd=false;Pixel color{};ShaderVaryings input{};std::shared_ptr<const FragmentPlan> plan;std::vector<float> scratch;std::vector<ShaderVec> batch_scratch;};
     auto triangle=[&](P a,P b,P c,const Draw& d,const Texture* tex,const Texture* tex2,const Texture* tex3,ConstantFragment& constant,int top,int bottom){
+        const auto* view1=compact?compact->find(tex):nullptr;
+        const auto* view2=compact?compact->find(tex2):nullptr;
+        const auto* view3=compact?compact->find(tex3):nullptr;
         float area=edge(a,b,c.x,c.y);if(std::abs(area)<1e-6f)return;
         // Screen-space clockwise gives a negative edge area (Y down).
         if((d.cull==Cull::clockwise&&area<0)||(d.cull==Cull::counterclockwise&&area>0))return;
@@ -1107,7 +1134,7 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                 if(!stencil_keep)update_stencil(st.pass);
                 return true;
             };
-            if(early&&!tests())continue;
+            if(!compact&&early&&!tests())continue;
             if((metadata_only||!d.color_mask)&&early){
                 if(d.depth_write)depth[at]=z;
                 if(track_writes)writes[at]|=(d.depth_write?16u:0u)|(track_color?d.color_mask:0u);
@@ -1189,13 +1216,13 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                         if(constant.eligible){constant.ready=true;constant.color=src;}
                     }
                 }
-            }else if(tex)src=sample(*tex,wa*a.u+wb*b.u+wc*c.u,wa*a.v+wb*b.v+wc*c.v,d.filter,d.address_u,d.address_v);
+            }else if(tex)src=sample(*tex,wa*a.u+wb*b.u+wc*c.u,wa*a.v+wb*b.v+wc*c.v,d.filter,d.address_u,d.address_v,0,view1);
             else src={wa*a.c.r+wb*b.c.r+wc*c.c.r,wa*a.c.g+wb*b.c.g+wc*c.c.g,
                       wa*a.c.b+wb*b.c.b+wc*c.c.b,wa*a.c.a+wb*b.c.a+wc*c.c.a};
             if(tex2){
-                const auto rhs=sample(*tex2,wa*a.u2+wb*b.u2+wc*c.u2,wa*a.v2+wb*b.v2+wc*c.v2,d.second_filter,d.second_u,d.second_v);
+                const auto rhs=sample(*tex2,wa*a.u2+wb*b.u2+wc*c.u2,wa*a.v2+wb*b.v2+wc*c.v2,d.second_filter,d.second_u,d.second_v,0,view2);
                 if(tex3){
-                    const auto third=sample(*tex3,wa*a.u3+wb*b.u3+wc*c.u3,wa*a.v3+wb*b.v3+wc*c.v3,d.third_filter,d.third_u,d.third_v);
+                    const auto third=sample(*tex3,wa*a.u3+wb*b.u3+wc*c.u3,wa*a.v3+wb*b.v3+wc*c.v3,d.third_filter,d.third_u,d.third_v,0,view3);
                     auto poly=[&](float x,float y,float z,unsigned k){
                         x/=255.f;y/=255.f;z/=255.f;
                         const auto& p=d.texture_poly;
@@ -1217,7 +1244,7 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
                 src={apply(src.r,0),apply(src.g,1),apply(src.b,2),apply(src.a,3)};
             }else if(d.tinted){src.r*=d.tint[0];src.g*=d.tint[1];src.b*=d.tint[2];src.a*=d.tint[3];}
             if(d.alpha_test&&!alpha_passes(*d.alpha_test,src.a/255.f,d.alpha_ref))continue;
-            if(!early&&!tests())continue;
+            if(!compact&&!early&&!tests())continue;
             if(metadata_only||!d.color_mask){
                 if(d.depth_write)depth[at]=z;
                 if(track_writes)writes[at]|=(d.depth_write?16u:0u)|(track_color?d.color_mask:0u);
@@ -1397,7 +1424,9 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
             const size_t cost=d.programmable&&d.programmable->pixel?
                 (constant.plan?constant.plan->nodes.size():d.programmable->pixel->ops.size()*8):1;
             const float area=(maxx-minx)*(maxy-miny);
-            if((area>=65536.f||(cost>=32&&area>=4096.f))&&maxy-miny>=48.f){
+            if((area>=65536.f||(cost>=32&&area>=4096.f)||
+                (compact&&area>=4096.f&&d.texture_combine!=TextureCombine::none)||
+                (compact&&area>=16384.f))&&maxy-miny>=48.f){
                 if(auto* pool=raster_pool()){
                     const int split1=int(miny+(maxy-miny)/3),split2=int(miny+(maxy-miny)*2/3);
                     const int rows[]={int(sc.top),split1,split2,int(sc.bottom)};
@@ -1411,6 +1440,36 @@ void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32
         }
         if(!dispatched)raster_band(int(sc.top),int(sc.bottom),constant);
     }
+}
+void reference_submit(const Frame& f,ReferenceSurface& surface,uint32_t w,uint32_t h,bool preserve,bool track_writes,bool metadata_only,bool track_color,bool compile_fragments,unsigned raster_workers){
+    reference_submit_impl(f,surface,w,h,preserve,track_writes,metadata_only,track_color,compile_fragments,raster_workers,nullptr);
+}
+std::shared_ptr<const Texture> compact_color_submit(const Frame& f,uint32_t w,uint32_t h,
+        std::optional<uint32_t> clear,const std::shared_ptr<const Texture>& seed){
+    if(!bounded_surface(w,h)||uint64_t(w)*h>32768||f.draws.empty()||f.draws.size()>16||
+       !detach_unconditional_depth(f)||(!clear&&!seed&&!native_color_independent(f,w,h)))return {};
+    validate(f);
+    CompactReads reads;size_t indices=0;
+    for(const auto& d:f.draws){
+        indices+=d.count;
+        if(indices>192||d.programmable||native_needs_depth(d)||native_writes_depth(d)||d.depth_clamp)return {};
+        if(d.material==Material::texture){
+            if(!reads.add(texture_for(f,d.texture_slot)))return {};
+            if(d.texture_combine!=TextureCombine::none&&!reads.add(texture_for(f,d.second_texture_slot)))return {};
+            if(d.texture_combine==TextureCombine::triple_poly&&!reads.add(texture_for(f,d.third_texture_slot)))return {};
+        }
+    }
+    ReferenceSurface surface;
+    surface.color={w,h,RenderPixels(size_t(w)*h,clear.value_or(0xff000000))};
+    surface.depth.assign(size_t(w)*h,1.f);surface.stencil.assign(size_t(w)*h,0);
+    if(seed&&!clear){
+        CompactReadView view;if(!view.build(*seed))return {};
+        for(unsigned y=0;y<h;++y){const auto sy=unsigned((uint64_t(2*y+1)*seed->height)/(2*h));
+            for(unsigned x=0;x<w;++x){const auto sx=unsigned((uint64_t(2*x+1)*seed->width)/(2*w));
+                surface.color.rgba[size_t(y)*w+x]=view.word(sx,sy);}}
+    }
+    reference_submit_impl(f,surface,w,h,true,false,false,false,true,3,&reads);
+    return std::make_shared<const Texture>(std::move(surface.color));
 }
 namespace {
 // Read all possibly indexed uniforms, including dead ALU operands. Dynamic

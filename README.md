@@ -6,6 +6,8 @@
 
 # Dragon Fury
 
+**Vita experimental work:** see [Vita runtime and diagnostic probe](vita/README.md). This is not a playable port yet; the Android build is unchanged.
+
 **Dragon Fury** is a native Android port of *Dragon Ball Z: Budokai 3 HD* and *Budokai HD* (Budokai 1),
 from the *Budokai HD Collection* on Xbox 360. It is built on the PC recompilation by
 [novapowers0](https://github.com/novapowers0/DBZ-Budokai-3-HD-Collection) (ReXGlue SDK) and

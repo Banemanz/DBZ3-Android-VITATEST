@@ -1,0 +1,62 @@
+name: Vita runtime probe
+
+on:
+  push:
+    branches: ['vita/**']
+    paths: ['vita/**', 'tools/vita/**', '.github/workflows/vita-probe.yml']
+  pull_request:
+    paths: ['vita/**', 'tools/vita/**', '.github/workflows/vita-probe.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Native synthetic tests
+        run: bash tools/vita/test-host.sh
+      - name: Address and undefined-behavior sanitizers
+        run: SANITIZE=1 bash tools/vita/test-host.sh
+
+  vita-probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download pinned VitaSDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=https://github.com/vitasdk/autobuilds/releases/download/sdk-snapshot-20261128.981.1
+          name=vitasdk-bootstrap-x86_64-linux-gnu.tar.bz2
+          mkdir -p "$RUNNER_TEMP/vita-sdk"
+          cd "$RUNNER_TEMP/vita-sdk"
+          curl -fLsS "$base/$name" -o "$name"
+          echo "42f47e9905efb26a8bea1cc62aba7dbd33aa300ccd63906b2b3db1bce2534647  $name" | sha256sum -c -
+          tar -xjf "$name"
+          compiler=$(find "$PWD" -name arm-vita-eabi-g++ -print -quit)
+          test -n "$compiler"
+          echo "VITASDK=$(dirname "$(dirname "$compiler")")" >> "$GITHUB_ENV"
+      - name: Fetch the pinned ReXGlue instruction headers and SIMDe
+        run: |
+          git clone --depth 1 --branch v0.10.0 https://github.com/rexglue/rexglue-sdk.git "$RUNNER_TEMP/rexglue"
+          git -C "$RUNNER_TEMP/rexglue" submodule update --init --depth 1 thirdparty/simde thirdparty/libmspack
+          echo "VITA_REXSDK=$RUNNER_TEMP/rexglue" >> "$GITHUB_ENV"
+      - name: Host tests using actual ReXGlue context
+        run: bash tools/vita/test-host.sh
+      - name: Fetch pinned MIT generic GXM shader objects
+        run: |
+          git clone https://github.com/xerpi/libvita2d.git "$RUNNER_TEMP/libvita2d"
+          git -C "$RUNNER_TEMP/libvita2d" checkout --detach a8f15ab09d5233f0a4e4ad0e8f6ade0da888cbed
+          echo "VITA_GXM_SHADERS=$RUNNER_TEMP/libvita2d" >> "$GITHUB_ENV"
+      - name: Compile native GXM/runtime VPK with real PPCContext (no game files)
+        run: bash tools/vita/build-probe.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VitaRecompProbe
+          path: |
+            out/vita/VitaRecompProbe.vpk
+            out/vita/armv7-probe-elf.txt
+          if-no-files-found: error

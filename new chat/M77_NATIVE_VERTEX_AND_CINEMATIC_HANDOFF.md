@@ -31,3 +31,12 @@ Owner requires aggressive replacement of translated subsystems (M75 originally i
 - Replace more translated D3D SDK boundaries beyond KickOff/inline/blocker. The existing Renut hook map verifies DrawIndexed, ClearF, Resolve, Swap, BeginVertices and SDK device layout. Reuse semantics, do not blindly return success. Direct GXM producer/consumer and changing-scene waits are still the major renderer bottleneck. Native geometry shaders/skin and full preserved depth/stencil, actual player-model crash diagnosis remain priority.
 - Do not ask for another 45-minute owner reproduction merely to validate generic arithmetic, decoder, shader, resource or scheduling contracts. Preserve M76 trace facts and use native synthetic probes. No title-speed or player crash claim before evidence.
 - Source only PR #1; SDK dependencies recovered from offline source workflow artifact (commit 3dadcf9, run 46804584656, artifact 15567762107, verified SHA256 b8c3110021bb60765267a4eeb46bdf10118f2d435816f0df30c03386309b3516). M74 private AOT cache had pre-M75 ABI; recompile 45 owner-local units using current ABI and symbol audit. The audited M77 private build checkpoint contains all 45 ABI-compatible objects and both pinned ARM codec builds, with per-file SHA256 manifest and build instructions. Owner-local archive: B3HD-M77-private-build-cache.tar.gz, SHA256 110560c8b9d7b6060df245428f1f632a2978c9e4b34dc92562d69cbe488b413a. Keep this checkpoint for subsequent chats so rebuilding every turn is unnecessary.
+
+## Final build receipts (2026-12-02)
+
+- Source-only PR #1 M77 implementation: a4e73bb1927a17421e6f1b03264f7353279960c3 (tree 5571618145e788f584c5842a3bc7221aef818b59). Android unchanged.
+- Both private owner-local variants cross-compiled with the pinned VitaSDK, Cortex-A9 NEON, hard-float ABI, VITA_HOT_OPT=3, owner-local 45-object link set and GXM. ELF32 ARM EABI5 and ZIP integrity/required contents verified. No physical Vita or Vita3K title run performed in this milestone.
+- B3HD-M77-exact.vpk — 9,360,685 bytes; portable native codec; SHA256 e56e03f7f1cb64624ae46a79a156ed60018fe20bcfede52e33997813a5acc7df.
+- B3HD-M77-preview4.vpk — 9,383,022 bytes; existing Preview4 route + accelerated native codec profile; SHA256 833cfb956a130e2317a832b913f8c79ca786cbe4a0223760b1fd88ac082c14be.
+- B3HD-M77-private-build-cache.tar.gz — separately retained owner-local 45-object and dual ARM codec checkpoint; do not post to GitHub.
+- M77-native-palette-mesh.png and M77-native-MPEG-reference.png — original synthetic Linux reference fixture results, not game screenshots.

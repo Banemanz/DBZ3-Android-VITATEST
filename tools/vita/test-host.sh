@@ -114,6 +114,9 @@ fi
 # Bulk PM4 packet/mesh-index ingestion parity, with no title assets.
 "$CXX" "${FLAGS[@]}" vita/tests/test_pm4_ingest.cpp -o "$OUT/test-pm4-ingest"
 "$OUT/test-pm4-ingest"
+# Bounded independent fixed-flight allocation and admission policy.
+"$CXX" "${FLAGS[@]}" vita/tests/test_fixed_flight.cpp -o "$OUT/test-fixed-flight"
+"$OUT/test-fixed-flight"
 python3 -m unittest discover -s vita/tests -p 'test_*.py' -v
 
 "$CXX" "${FLAGS[@]}" -Droundevenf=vita_test_roundevenf -c vita/src/armv7_math.cpp -o "$OUT/armv7-math.o"

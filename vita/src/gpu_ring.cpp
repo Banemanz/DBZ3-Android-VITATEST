@@ -1,5 +1,6 @@
 #include "vita_recomp/gpu_ring.hpp"
 #include "vita_recomp/render_core.hpp"
+#include "vita_recomp/pm4_ingest.hpp"
 #include <algorithm>
 #include <stdexcept>
 #include <cstdio>
@@ -257,8 +258,8 @@ std::vector<uint32_t> GpuRing::indices(const DrawPacket& d)const{
     if(!d.count||d.count>65535||(d.index_bytes!=2&&d.index_bytes!=4)||d.endian>3)
         throw std::invalid_argument("GPU index descriptor");
     std::vector<uint32_t> out(d.count);
-    if(d.source==2){for(uint32_t i=0;i<d.count;++i)out[i]=i;}
-    else if(d.source==0){
+    const uint8_t* p=nullptr;
+    if(d.source==0){
         // U16 streams in a mesh may begin at either halfword of a dword.
         // Only the legacy cross-dword endian modes require dword alignment
         // and padding. Ordinary BE U16 (8-in-16) reads exactly count*2 bytes.
@@ -270,20 +271,14 @@ std::vector<uint32_t> GpuRing::indices(const DrawPacket& d)const{
         // Cross-word modes round up even for odd U16 index counts; byte
         // exchange can read the adjacent halfword of the final dword.
         const uint32_t alignment=cross_word?4u:d.index_bytes;
-        auto p=memory_.raw_read(mapped(d.address,size,false,alignment),size,alignment);
-        constexpr uint32_t xor_mask[]={0,1,3,2};
-        for(uint32_t i=0;i<d.count;++i){
-            uint32_t v=0;
-            for(uint32_t j=0;j<d.index_bytes;++j)v|=uint32_t(p[(i*d.index_bytes+j)^xor_mask[d.endian]])<<(8*j);
-            out[i]=v&0xffffff;
-        }
-    }else throw std::invalid_argument("GPU unsupported index source");
+        p=memory_.raw_read(mapped(d.address,size,false,alignment),size,alignment);
+    }else if(d.source!=2)throw std::invalid_argument("GPU unsupported index source");
     // Xenos index offset wraps at 24 bits, then clamps to hardware bounds.
     uint32_t offset=0,lo=0,hi=0xffffff;
     (void)read_register(0x2102,offset);(void)read_register(0x2101,lo);(void)read_register(0x2100,hi);
     lo&=0xffffff;hi&=0xffffff;
     if(lo>hi)throw std::invalid_argument("GPU invalid index clamp");
-    for(auto& v:out)v=std::clamp((v+offset)&0xffffff,lo,hi);
+    pm4_ingest::indices(p,out.data(),d.count,d.index_bytes,d.endian,offset,lo,hi);
     return out;
 }
 bool GpuRing::accept_draw(uint32_t op,uint32_t count){
@@ -398,14 +393,37 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
             writeback(true);wait_status_={header,0,available(),total,0,0,State::incomplete};return {State::incomplete,consumed,header};
         }
         if(total>budget-consumed){writeback(true);wait_status_={header,0,consumed,total,0,budget,State::budget};return {State::budget,consumed,header};}
+        // Bulk ingestion only for complete, validated packet payloads.
+        // Do not keep guest pointers across callbacks or synchronization.
+        auto copy_words=[&](uint32_t offset,uint32_t n,uint32_t* dst){
+            if(uint64_t(offset)+n>total)throw std::logic_error("GPU packet copy bounds");
+            if(!n)return;
+            auto copy=[&](uint32_t base,uint32_t index,uint32_t count,uint32_t* out){
+                const auto* raw=memory_.raw_read(base+index*4,count*4,4);
+                pm4_ingest::be_words(raw,out,count);
+            };
+            if(!indirect_.empty()){
+                const auto& stream=indirect_.back();
+                copy(stream.address,stream.cursor+offset,n,dst);
+            }else pm4_ingest::ring_words(capacity_,read_,offset,n,dst,[&](uint32_t i,uint32_t count,uint32_t* out){
+                copy(address_,i,count,out);
+            });
+        };
+        auto mark_bank=[&](uint32_t first,uint32_t n){
+            for(uint32_t i=0;i<n;++i)regs_->valid[first+i]=true;
+        };
         auto unsupported=[&]{writeback(false);wait_status_={header,0,0,0,0,0,State::unsupported};return Progress{State::unsupported,consumed,header};};
         auto blocked=[&]{writeback(true);wait_status_={header,0,0,0,0,0,State::blocked};return Progress{State::blocked,consumed,header};};
         if(!header){ /* zero padding */ }
         else if(type==0){
             uint32_t first=header&0x7fff;bool same=(header&0x8000)!=0;
-            auto state=register_writes(count,[&](uint32_t i){return first+(same?0:i);},[&](uint32_t i){return word(i+1);});
-            if(state==State::unsupported)return unsupported();
-            if(state==State::blocked)return blocked();
+            if(!same&&pm4_ingest::shader_bank(first,count)){
+                copy_words(1,count,regs_->value.data()+first);mark_bank(first,count);
+            }else{
+                auto state=register_writes(count,[&](uint32_t i){return first+(same?0:i);},[&](uint32_t i){return word(i+1);});
+                if(state==State::unsupported)return unsupported();
+                if(state==State::blocked)return blocked();
+            }
         }else if(type==1){
             uint32_t a=header&0x7ff,b=(header>>11)&0x7ff;
             auto state=register_writes(2,[&](uint32_t i){return i?b:a;},[&](uint32_t i){return word(i+1);});
@@ -461,7 +479,7 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
                 if(!sink_)return unsupported();
                 if(!sink_->synchronize()){return blocked();}
                 std::vector<uint32_t> init(count);
-                for(uint32_t i=0;i<count;++i)init[i]=word(i+1);
+                copy_words(1,count,init.data());
                 me_init_=std::move(init);
             }
             else if(op==0x3f||op==0x37){
@@ -484,14 +502,23 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
                     n=word(3)&0xfff;
                     if(!register_range(word(2),n,true,first))return unsupported();
                     auto p=mapped(word(1)&0x3fffffffu,n*4,false);
-                    auto state=register_writes(n,[&](uint32_t i){return first+i;},[&](uint32_t i){return memory_.load<uint32_t>(p+i*4);});
-                    if(state==State::unsupported)return unsupported();
-                    if(state==State::blocked)return blocked();
+                    if(pm4_ingest::shader_bank(first,n)){
+                        pm4_ingest::be_words(memory_.raw_read(p,n*4,4),regs_->value.data()+first,n);
+                        mark_bank(first,n);
+                    }else{
+                        auto state=register_writes(n,[&](uint32_t i){return first+i;},[&](uint32_t i){return memory_.load<uint32_t>(p+i*4);});
+                        if(state==State::unsupported)return unsupported();
+                        if(state==State::blocked)return blocked();
+                    }
                 }else{
                     if(!register_range(word(1),n,op==0x2d,first))return unsupported();
-                    auto state=register_writes(n,[&](uint32_t i){return first+i;},[&](uint32_t i){return word(i+2);});
-                    if(state==State::unsupported)return unsupported();
-                    if(state==State::blocked)return blocked();
+                    if(pm4_ingest::shader_bank(first,n)){
+                        copy_words(2,n,regs_->value.data()+first);mark_bank(first,n);
+                    }else{
+                        auto state=register_writes(n,[&](uint32_t i){return first+i;},[&](uint32_t i){return word(i+2);});
+                        if(state==State::unsupported)return unsupported();
+                        if(state==State::blocked)return blocked();
+                    }
                 }
             }else if(op==0x27||op==0x2b){
                 if(count<2)return unsupported();
@@ -502,8 +529,8 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
                 auto code=std::make_shared<std::vector<uint32_t>>(size);
                 if(op==0x27){
                     auto p=mapped(word(1)&~3u,size*4,false);
-                    for(uint32_t i=0;i<size;++i)(*code)[i]=memory_.load<uint32_t>(p+4*i);
-                }else for(uint32_t i=0;i<size;++i)(*code)[i]=word(3+i);
+                    pm4_ingest::be_words(memory_.raw_read(p,size*4,4),code->data(),size);
+                }else copy_words(3,size,code->data());
                 if(!shaders_[type]||*shaders_[type]!=*code){
                     auto& cache=shader_cache_[type];
                     auto it=std::find_if(cache.begin(),cache.end(),[&](const Shader& s){return *s==*code;});

@@ -121,10 +121,10 @@ bool run_hardware_movie(const char* path,void* menu,FILE* log){
         });
         struct Join {std::atomic<bool>& stop;std::thread& audio;~Join(){stop.store(true,std::memory_order_release);if(audio.joinable())audio.join();}} join{stop,audio};
         uint32_t previous=0;
-        unsigned video=0;uint64_t start=sceKernelGetSystemTimeWide(),last_frame=start,pts=0;
+        unsigned video=0;bool cancelled=false;uint64_t start=sceKernelGetSystemTimeWide(),last_frame=start,pts=0;
         for(;;){
             SceCtrlData pad{};sceCtrlPeekBufferPositive(0,&pad,1);
-            if((pad.buttons&~previous)&(SCE_CTRL_CIRCLE|SCE_CTRL_START))break;
+            if((pad.buttons&~previous)&(SCE_CTRL_CIRCLE|SCE_CTRL_START)){cancelled=true;break;}
             previous=pad.buttons;
             bool got=false,active=false;
             {
@@ -145,7 +145,7 @@ bool run_hardware_movie(const char* path,void* menu,FILE* log){
                 sceKernelDelayThread(2000);
             }
         }
-        success=video>0;
+        success=video>0||cancelled;
         if(log)std::fprintf(log,"AVPLAYER AVC/NV12 frames=%u pcm_blocks=%u audio_errors=%u pts_ms=%llu wall_us=%llu result=%u\n",video,audio_frames.load(),audio_errors.load(),
             (unsigned long long)pts,(unsigned long long)(sceKernelGetSystemTimeWide()-start),unsigned(success));
     }catch(const std::exception& e){if(log)std::fprintf(log,"AVPLAYER FAILED %s\n",e.what());}

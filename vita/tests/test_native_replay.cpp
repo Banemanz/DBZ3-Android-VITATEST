@@ -1,5 +1,6 @@
 #include "vita_recomp/native_replay.hpp"
 #include "vita_recomp/d3d_blocker.hpp"
+#include "vita_recomp/d3d_kickoff.hpp"
 #include <iostream>
 #include <fstream>
 #include <stdexcept>
@@ -35,12 +36,46 @@ void blocker(){
     bool fault=false;try{fast_d3d_blocker(m,a,0xffffff00,50);}catch(const Fault&){fault=true;}
     check(fault,"wrapped PCR rejected");
 }
+void kickoff(){
+    constexpr uint32_t d=0x30000000,ctx=d+0x10000,ring=d+0x20000,command=d+0x30000;
+    GuestMemory m(512*1024);check(m.commit(d,0x40000),"kickoff memory");
+    auto put=[&](uint32_t a,uint32_t v){m.store<uint32_t>(a,v);};
+    auto get=[&](uint32_t a){return m.load<uint32_t>(a);};
+    m.store<uint8_t>(d+11068,0x80);m.store<uint8_t>(d+11069,0);
+    put(d+13920,ctx);put(ctx+152,0);put(d+13940,ring);put(d+13944,ring+0x1000);
+    for(unsigned n=0;n<256;++n){
+        uint32_t start=command+(n%32)*32u, words=1+n%56u,end=start+words*4u, aligned=(end+31u)&~31u;
+        put(d+48,end-4);put(d+56,command+0x1000);put(d+15332,start);put(d+13940,ring);
+        auto result=fast_d3d_kickoff(m,d);
+        uint32_t addr=(start&0x1fffffffu)+(((start>>20)+512u)&0x1000u);
+        check(result==aligned-4&&get(d+48)==aligned-4&&get(d+15332)==aligned&&
+              get(ring)==(0x81000000u|words)&&get(ring+4)==addr&&get(d+13940)==ring+8,"recording kickoff writes");
+    }
+    put(d+48,command+31*4);put(d+15332,command);put(d+56,command+32);
+    check(!fast_d3d_kickoff(m,d)&&get(d+48)==command+31*4&&get(d+15332)==command,"rollover fallback unchanged");
+    put(d+56,command+0x1000);put(d+13940,ring+0xffc);
+    check(!fast_d3d_kickoff(m,d)&&get(d+13940)==ring+0xffc&&get(d+15332)==command,"packet capacity fallback unchanged");
+    m.store<uint8_t>(d+11069,0x20);check(fast_d3d_kickoff(m,d)==command+124&&get(d+13940)==ring+0xffc,"disabled recording advances frontier without packet");
+    m.store<uint8_t>(d+11068,0);check(!fast_d3d_kickoff(m,d),"unsupported mode");
+}
 void scaled_color(){
     auto src=std::make_shared<const Texture>(3,2,RenderPixels{0xff010203,0x04050607,0x08090a0b,0x0c0d0e0f,0x10111213,0x14151617});
     for(unsigned f:{2u,4u,8u}){
         auto a=point_scaled_texture(src,3*f,2*f),b=point_scaled_texture(src,3*f,2*f);
         NativePassKey ka,kb;ka.texture(a);kb.texture(b);
         check(ka==kb&&!a->cpu_resident()&&!b->cpu_resident(),"lazy scaled exact replay key");
+        auto bind=point_scale_binding(b,Filter::point,Address::clamp,Address::clamp);
+        check(bind.root==src&&bind.factor==f&&bind.swizzle==0x688,"native point view root");
+        auto view=channel_texture_view(b,0x60a);
+        bind=point_scale_binding(view,Filter::point,Address::clamp,Address::clamp);
+        check(bind.root==src&&bind.factor==f&&bind.swizzle==0x60a,"channel view survives integer scale");
+        check(!point_scale_binding(view,Filter::linear,Address::clamp,Address::clamp).root&&
+              !point_scale_binding(view,Filter::point,Address::repeat,Address::clamp).root,
+              "reject noncertified sampler use");
+        for(unsigned i=0;i<4096;++i){
+            const uint64_t u=i*101u%4096;
+            check((u*(3*f)/4096)/f==u*3/4096,"normalized point coordinate composition");
+        }
         // Every final arbitrary extent matches a fused scanout from the root.
         for(unsigned w=1;w<=31;++w)for(unsigned h=1;h<=23;++h){
             RenderPixels left(w*h),right(w*h);
@@ -198,4 +233,4 @@ void parallel_ranges(){
     }
     check(exact,"odd-sized parallel scanout and padding parity");
 }
-int main(int argc,char** argv){blocker();scaled_color();parallel_ranges();replay(argc>1?argv[1]:nullptr);std::cout<<count<<" native replay/blocker checks passed\n";}
+int main(int argc,char** argv){blocker();kickoff();scaled_color();parallel_ranges();replay(argc>1?argv[1]:nullptr);std::cout<<count<<" native replay/blocker checks passed\n";}

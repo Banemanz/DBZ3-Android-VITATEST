@@ -317,7 +317,8 @@ class Renderer {
     using PassCache=std::vector<PassReplay>;
     PassCache graph_replay,fixed_replay;
     NativePassHistory graph_history,preview_history;
-    unsigned preview_scale_mask=0;
+    unsigned preview_scale_mask=0,preview_virtual_mask=0;
+    size_t virtual_leases=0,virtual_bindings=0,virtual_misses=0,virtual_avoided_bytes=0;
     size_t preview_scale_draws=0,preview_scale_replays=0,preview_scanout_fused=0;
     uint64_t pass_clock=0;
     size_t graph_replays=0,fixed_replays=0,pass_captures=0;
@@ -510,8 +511,35 @@ class Renderer {
         }
         check(sceGxmTextureInitLinear(&t,b.data,SCE_GXM_TEXTURE_FORMAT_A8B8G8R8,image.width,image.height,0),"texture init");
     }
+    // All uses of a slot must be point/clamp. A shared slot used by
+    // even one linear consumer retains the old full-image semantics.
+    static std::vector<bool> point_slots(const Frame& f){
+        std::vector<bool> good(f.textures.size(),true),seen(f.textures.size(),false);
+        auto use=[&](unsigned slot,Filter filter,Address u,Address v){
+            if(!slot||slot>good.size())return;
+            seen[slot-1]=true;
+            good[slot-1]=good[slot-1]&&filter==Filter::point&&u==Address::clamp&&v==Address::clamp;
+        };
+        for(const auto& d:f.draws)if(d.material==Material::texture){
+            use(d.texture_slot,d.filter,d.address_u,d.address_v);
+            if(d.texture_combine!=TextureCombine::none)use(d.second_texture_slot,d.second_filter,d.second_u,d.second_v);
+            if(d.texture_combine==TextureCombine::triple_poly)use(d.third_texture_slot,d.third_filter,d.third_u,d.third_v);
+        }
+        for(unsigned i=0;i<good.size();++i)good[i]=good[i]&&seen[i];
+        return good;
+    }
+    bool can_virtual_preview(const TargetSpec& out,const std::shared_ptr<const Texture>& image){
+        if(!image||!image->width||!image->height||out.width%image->width||out.height%image->height||!find_alias(image))return false;
+        unsigned f=out.width/image->width;
+        // Fail back to the certified native scaler if most consumers
+        // need full-size textures. Counters are per runtime, not title.
+        return f==out.height/image->height&&(preview_virtual_mask&f)&&
+               (virtual_leases<12||virtual_misses*2<virtual_leases);
+    }
     void prepare_textures(const Frame& frame,std::vector<SceGxmTexture>& descriptors,
-                          const std::shared_ptr<const Texture>& restore={},int feedback_profile=-1){
+                          const std::shared_ptr<const Texture>& restore={},int feedback_profile=-1,
+                          const std::vector<bool>* graph_point=nullptr){
+        const auto point=graph_point?*graph_point:point_slots(frame);
         const size_t count=frame.textures.size()+bool(restore);
         ++frame_number;prune_aliases();clear_scene_leases();
         descriptors.resize(count+1);
@@ -524,6 +552,32 @@ class Renderer {
         }
         for(size_t i=0;i<count;++i){
             const auto& image=i<frame.textures.size()?frame.textures[i]:restore;
+            auto scale=point_scale_binding(image,Filter::point,Address::clamp,Address::clamp);
+            if(scale.root&&(preview_virtual_mask&scale.factor)){
+                // The original logical descriptor remains the cache key;
+                // only the certified point/clamp sampler sees the small root.
+                const bool point_ok=i>=frame.textures.size()||(i<point.size()&&point[i]);
+                if(point_ok)if(auto* native=find_alias(scale.root)){
+                    int profile=-1;
+                    if(scale.swizzle!=0x688)for(unsigned j=0;j<view_swizzles.size();++j)
+                        if((view_mask&(1u<<j))&&scale.swizzle==view_swizzles[j])profile=int(j);
+                    if(scale.swizzle==0x688||profile>=0){
+                        if(auto* producer=producing(native->storage->data)){
+                            if(!observe_completed(*producer)){++graph_hazard_waits;finish_pending();}
+                        }
+                        bool ok=true;
+                        if(profile<0)descriptors[i+1]=native->texture;
+                        else ok=sceGxmTextureInitLinear(&descriptors[i+1],native->storage->data,
+                            view_formats[unsigned(profile)],scale.root->width,scale.root->height,0)>=0;
+                        if(ok){
+                            scene_texture_leases.push_back(image);scene_native_leases.push_back(native->storage);
+                            ++virtual_bindings;virtual_avoided_bytes+=(image->pixel_count()-scale.root->pixel_count())*4;
+                            continue;
+                        }
+                    }
+                }
+                ++virtual_misses;
+            }
             bool bound_view=false;
             if(image->deferred){
                 const auto swizzle=image->deferred->view_swizzle();
@@ -820,7 +874,7 @@ public:
         pending_scene=true;graph_flight=graph;flight_peak=std::max(flight_peak,flight_count);
         graph_queued+=graph&&flight_count>1;
     }
-    void init(FILE* log=nullptr){
+    void init(FILE* log=nullptr,bool movie_only=false){
         probe_log=log;
         SceGxmInitializeParams ip{};ip.displayQueueMaxPendingCount=1;ip.displayQueueCallback=display_callback;
         ip.displayQueueCallbackDataSize=sizeof(DisplayData);ip.parameterBufferSize=4*1024*1024;
@@ -871,6 +925,13 @@ public:
         check(sceGxmShaderPatcherCreate(&sp,&patcher),"shader patcher");
         make_pipeline(color,color_v_gxp_start,color_f_gxp_start,false);
         make_pipeline(tex,texture_v_gxp_start,texture_f_gxp_start,true);
+        // Cinematic presentation never executes guest shaders, targets or
+        // readback. Do not run the complete graphics capability suite.
+        if(movie_only){
+            vertices=&block(4*sizeof(Vertex));indices=&block(6*sizeof(uint16_t));
+            if(log)std::fprintf(log,"GPU MOVIE MINIMAL INIT\n");
+            return;
+        }
         make_pipeline(tinted,texture_v_gxp_start,texture_tint_f_gxp_start,true,&tex);
         // Optional generic GXP profiles. Registration and patching on the
         // actual GXM implementation are prerequisites, not assumptions.
@@ -985,6 +1046,7 @@ public:
         certify_detached_depth();
         certify_cross_target_replay();
         certify_preview_scale();
+        certify_preview_virtual();
         if(detached_depth_certified){
             graph_detach_trial=true;
             const bool independent=probe_graph_abi(false,Filter::point,false,32,32,nullptr,false,true);
@@ -1439,7 +1501,8 @@ public:
     void scene(const Frame* frame,SceGxmRenderTarget* rt,SceGxmColorSurface* output,
                SceGxmDepthStencilSurface* ds,SceGxmSyncObject* object,uint32_t w,uint32_t h,
                bool seed,const SceGxmTexture* previous,bool defer=false,uint32_t clear_color=0xff000000,
-               const std::shared_ptr<const Texture>& restore={},bool queue_fixed=false){
+               const std::shared_ptr<const Texture>& restore={},bool queue_fixed=false,
+               const std::optional<Viewport>& movie_view={}){
         if(!queue_fixed||graph_flight||flight_count==flight_limit||target_in_flight(rt))finish_pending();
         std::shared_ptr<const Texture> restore_binding=restore;
         std::optional<std::array<float,4>> restore_uv;
@@ -1539,6 +1602,18 @@ public:
             sceGxmSetCullMode(ctx,SCE_GXM_CULL_NONE);
             void* uniforms=nullptr;check(sceGxmReserveVertexDefaultUniformBuffer(ctx,&uniforms),"restore uniforms");
             check(sceGxmSetUniformDataF(uniforms,p.matrix,0,16,identity.data()),"restore transform");
+            if(movie_view&&previous){
+                // Clear letterbox/pillarbox regions before sampling the
+                // movie. Same scene, same immutable quad, no CPU surface.
+                sceGxmSetVertexProgram(ctx,color.vertex);sceGxmSetFragmentProgram(ctx,color.opaque);
+                check(sceGxmReserveVertexDefaultUniformBuffer(ctx,&uniforms),"movie clear uniforms");
+                check(sceGxmSetUniformDataF(uniforms,color.matrix,0,16,identity.data()),"movie clear transform");
+                check(sceGxmDraw(ctx,SCE_GXM_PRIMITIVE_TRIANGLES,SCE_GXM_INDEX_FORMAT_U16,quad_i,6),"movie clear quad");
+                const auto& v=*movie_view;sceGxmSetViewport(ctx,v.xo,v.xs,v.yo,v.ys,v.zo,v.zs);
+                sceGxmSetVertexProgram(ctx,p.vertex);sceGxmSetFragmentProgram(ctx,p.opaque);
+                check(sceGxmReserveVertexDefaultUniformBuffer(ctx,&uniforms),"movie texture uniforms");
+                check(sceGxmSetUniformDataF(uniforms,p.matrix,0,16,identity.data()),"movie texture transform");
+            }
             if(previous)check(sceGxmSetFragmentTexture(ctx,0,previous),"restore texture");
             check(sceGxmDraw(ctx,SCE_GXM_PRIMITIVE_TRIANGLES,SCE_GXM_INDEX_FORMAT_U16,quad_i,6),"restore quad");
         }
@@ -2006,16 +2081,21 @@ public:
     // image. Do not upload it, render a fullscreen quad, synchronously
     // download it and then scan out. Keep separate display allocations
     // so Vulkan surface caches cannot mistake CPU writes for GXM output.
-    void present_nv12(const void* data,unsigned w,unsigned h){
-        if(!data||w!=640||h!=480)throw std::invalid_argument("unexpected native movie frame extent");
+    void present_movie(const void* data,unsigned w,unsigned h,bool rgba){
+        if(!data||!w||!h||w>1920||h>1088||(!rgba&&((w&31u)||(h&1u))))
+            throw std::invalid_argument("unexpected native movie frame extent");
         SceGxmTexture image{};
-        check(sceGxmTextureInitLinear(&image,data,SCE_GXM_TEXTURE_FORMAT_YUV420P2_CSC1,w,h,0),"NV12 movie texture");
+        const auto format=rgba?SCE_GXM_TEXTURE_FORMAT_A8B8G8R8:SCE_GXM_TEXTURE_FORMAT_YUV420P2_CSC1;
+        check(sceGxmTextureInitLinear(&image,data,format,w,h,0),"movie texture");
         check(sceGxmTextureSetMinFilter(&image,SCE_GXM_TEXTURE_FILTER_LINEAR),"movie min filter");
         check(sceGxmTextureSetMagFilter(&image,SCE_GXM_TEXTURE_FILTER_LINEAR),"movie mag filter");
         check(sceGxmTextureSetUAddrMode(&image,SCE_GXM_TEXTURE_ADDR_CLAMP),"movie U");
         check(sceGxmTextureSetVAddrMode(&image,SCE_GXM_TEXTURE_ADDR_CLAMP),"movie V");
+        const float scale=std::min(float(width)/w,float(height)/h);
+        const Viewport vp{w*scale*.5f,width*.5f,-float(h)*scale*.5f,height*.5f,1.f,0.f};
         direct_active=false;last_presented.reset();
-        {PerfTimer timer{scanout_scene_us};scene(nullptr,target,&colors[back],&depth,sync[back],width,height,true,&image);}
+        {PerfTimer timer{scanout_scene_us};scene(nullptr,target,&colors[back],&depth,sync[back],width,height,true,&image,
+            false,0xff000000,{},false,vp);}
         flip();
     }
     bool present_image(const std::shared_ptr<const Texture>& image){
@@ -2283,13 +2363,14 @@ public:
             finish_pending();
         if(!graph_indices){graph_indices=&block(6*sizeof(uint16_t));
             constexpr uint16_t order[]={0,1,2,3,4,5};std::memcpy(graph_indices->data,order,sizeof(order));}
-        Frame resources;std::array<unsigned,native_graph_max_reads> slots{};
+        Frame resources;std::vector<bool> graph_point;std::array<unsigned,native_graph_max_reads> slots{};
         for(unsigned i=0;i<packet.reads.size();++i){
             const auto& read=packet.reads[i];
             if(read.source){++shader_view_bindings;shader_view_bytes+=read.texture->pixel_count()*4;}
             auto& tex=read.binding();auto f=std::find(resources.textures.begin(),resources.textures.end(),tex);
-            if(f==resources.textures.end()){resources.textures.push_back(tex);slots[i]=unsigned(resources.textures.size());}
-            else slots[i]=unsigned(f-resources.textures.begin()+1);
+            bool point=read.filter==Filter::point&&read.u==Address::clamp&&read.v==Address::clamp;
+            if(f==resources.textures.end()){resources.textures.push_back(tex);graph_point.push_back(point);slots[i]=unsigned(resources.textures.size());}
+            else {slots[i]=unsigned(f-resources.textures.begin()+1);graph_point[slots[i]-1]=graph_point[slots[i]-1]&&point;}
         }
         auto& t=ensure(spec,false);
         if(target_in_flight(t.rt)){++graph_hazard_waits;finish_pending();}
@@ -2299,7 +2380,7 @@ public:
         if(!t.storage[next]||t.storage[next].use_count()!=1)t.allocate_color(next);
         prime_color_slot(t,next);
         std::vector<SceGxmTexture> descriptors;
-        prepare_textures(resources,descriptors,{},!validate&&!mixed&&graph_queue_enabled?int(profile):-1);
+        prepare_textures(resources,descriptors,{},!validate&&!mixed&&graph_queue_enabled?int(profile):-1,&graph_point);
         // Priming, a dependency, or cache eviction may have drained the
         // earlier scenes. Choose the stream only after these operations.
         auto*& graph_vertices=graph_streams[flight_count];
@@ -2812,6 +2893,8 @@ public:
             return false;
         }
     }
+    bool virtual_preview_available(const TargetSpec& output,const std::shared_ptr<const Texture>& image){return can_virtual_preview(output,image);}
+    void note_virtual_lease(){++virtual_leases;}
     bool try_preview_scale(const TargetSpec& output,const std::shared_ptr<const Texture>& image){
         if(!image||!detached_depth_certified||!readback_certified||
            !image->width||!image->height||output.width%image->width||output.height%image->height||
@@ -2869,6 +2952,46 @@ public:
                 factor,unsigned(passed),unsigned(errors));
         }
         preview_scale_draws=preview_scale_replays=0;
+    }
+    void certify_preview_virtual(){
+        if(!preview_scale_mask)return;
+        for(unsigned f:{2u,4u,8u})if(preview_scale_mask&f){
+            // Independent GPU producer, then compare true full expansion
+            // with a small-root binding under nontrivial clamped UVs.
+            constexpr unsigned w=40,h=24,dw=93,dh=57;
+            TargetSpec a{0,0,w,w,h,0};a.depth_base=target_tiles(a);
+            TargetSpec b{1024,0,dw,dw,dh,0};b.depth_base=b.color_base+target_tiles(b);
+            bool ok=false;size_t mismatches=0;
+            try{
+                Texture pattern{w,h,RenderPixels(size_t(w)*h)};
+                for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x)
+                    pattern.rgba[size_t(y)*w+x]=(x*13+y*7)%256|((x*23+y*31)%256)<<8|
+                        ((x*37+y*11)%256)<<16|((x*41+y*17)%256)<<24;
+                submit(a,texture_frame(std::move(pattern)),false,{},true);
+                auto root=capture(a,true);
+                auto expanded=point_scaled_texture(root,w*f,h*f);
+                auto oracle=texture_frame(expanded->cpu_copy());
+                for(auto& v:oracle.vertices){v.u=v.u*1.31f-.13f;v.v=v.v*.83f+.09f;}
+                submit(b,oracle,false,{},true);auto expected=snapshot(b);
+                auto test=texture_frame(expanded);
+                // CPU copy above must not materialize the actual trial.
+                auto view=point_scaled_texture(root,w*f,h*f);
+                test.textures[0]=std::move(view);
+                test.vertices=oracle.vertices;
+                preview_virtual_mask|=f;
+                const auto n=virtual_bindings;
+                submit(b,test,false,{},true);auto actual=snapshot(b);
+                for(size_t i=0;i<actual.rgba.size();++i)mismatches+=actual.rgba[i]!=expected.rgba[i];
+                ok=!mismatches&&virtual_bindings>n;
+            }catch(const std::exception& e){
+                if(in_scene)throw;
+                if(probe_log)std::fprintf(probe_log,"GPU PREVIEW VIRTUAL PROBE REJECT %s\n",e.what());
+            }
+            finish_pending();if(find(a))discard(a);if(find(b))discard(b);clear_passes();
+            if(!ok)preview_virtual_mask&=~f;
+            if(probe_log)std::fprintf(probe_log,"GPU PREVIEW VIRTUAL PROBE factor=%u pass=%u mismatch=%u\n",f,unsigned(ok),unsigned(mismatches));
+        }
+        virtual_bindings=virtual_misses=virtual_avoided_bytes=0;
     }
     bool cached_graph_result(const NativeGraphPacket& packet){
         try{return bool(find_pass(graph_replay,graph_replay_key(packet)));}
@@ -3007,6 +3130,8 @@ public:
         std::fprintf(log,"GPU NOTIFY POLL tries=%u hits=%u cooldown=%u\n",unsigned(notification_poll_tries),unsigned(notification_poll_hits),notification_poll.cooldown());
         std::fprintf(log,"GPU PREVIEW SCALE mask=%x native=%u replay=%u scanout_fused=%u\n",preview_scale_mask,
             unsigned(preview_scale_draws),unsigned(preview_scale_replays),unsigned(preview_scanout_fused));
+        std::fprintf(log,"GPU PREVIEW VIRTUAL mask=%x leases=%u bindings=%u misses=%u avoided_bytes=%llu\n",preview_virtual_mask,
+            unsigned(virtual_leases),unsigned(virtual_bindings),unsigned(virtual_misses),(unsigned long long)virtual_avoided_bytes);
         std::fprintf(log,"GPU NATIVE GRID mask=%03x restores=%u bytes=%llu shader_views=%u shader_view_bytes=%llu\n",
             physical_grid_mask,unsigned(grid_restore_bindings),(unsigned long long)grid_restore_bytes,
             unsigned(shader_view_bindings),(unsigned long long)shader_view_bytes);
@@ -3163,7 +3288,7 @@ struct GxmBackend::Impl {
             renderer.report_texture_cache(log);std::fflush(log);
         }
     }
-    explicit Impl(void* p,FILE* log):restore(p){
+    explicit Impl(void* p,FILE* log,bool movie_only=false):restore(p){
         if(!p)throw std::invalid_argument("restore framebuffer required");
         // Explicit user-controlled test mode. An exact build defaults
         // to zero. A separately labeled private preview build may choose
@@ -3173,7 +3298,7 @@ struct GxmBackend::Impl {
             std::fclose(file);
         }
         if(log&&preview_factor){std::fprintf(log,"GPU APPROXIMATE POSTFX PREVIEW factor=%u (testing only)\n",preview_factor);std::fflush(log);}
-        renderer.init(log);
+        renderer.init(log,movie_only);
     }
     ~Impl(){if(restore){try{renderer.finish_display();present_display(restore);}catch(...){}}}
 };
@@ -3359,7 +3484,12 @@ void GxmBackend::submit(const TargetSpec& spec,const Frame& frame,bool preserve)
         // Keep the reduced producer on the GPU when its independently
         // certified exact point expansion can feed the full logical plane.
         // No software texture readback or full-size upload on this route.
-        if(gpu&&b.renderer.try_preview_scale(spec,preview_image)){
+        if(gpu&&b.renderer.virtual_preview_available(spec,preview_image)){
+            auto expanded=point_scaled_texture(preview_image,spec.width,spec.height);
+            b.shadow.adopt_full_color_lease(spec,std::move(expanded));
+            b.cpu_written(spec,true,false);
+            b.renderer.note_virtual_lease();
+        }else if(gpu&&b.renderer.try_preview_scale(spec,preview_image)){
             auto state=b.find(spec);
             if(state==b.native_targets.end())b.native_targets.push_back({{false,true,false},spec});
             else state->native_written(false);
@@ -3600,8 +3730,9 @@ bool GxmBackend::present(std::shared_ptr<const Texture> image){
     auto& b=ensure();if(!b.renderer.present_image(image))b.renderer.draw(texture_frame(std::move(image)));if(programmable_)b.report(log_);return true;
 }
 bool GxmBackend::present_frame(const Frame& frame){auto& b=ensure();b.renderer.draw(frame,true);if(programmable_)b.report(log_);return true;}
-void GxmBackend::prepare_native_movie(){(void)ensure();}
-void GxmBackend::present_native_movie(const void* pixels,unsigned w,unsigned h){ensure().renderer.present_nv12(pixels,w,h);}
+void GxmBackend::prepare_native_movie(){if(!impl_)impl_=std::make_unique<Impl>(restore_,log_,true);}
+void GxmBackend::present_native_movie(const void* pixels,unsigned w,unsigned h){ensure().renderer.present_movie(pixels,w,h,false);}
+void GxmBackend::present_native_movie_rgba(const void* pixels,unsigned w,unsigned h){ensure().renderer.present_movie(pixels,w,h,true);}
 void GxmBackend::present_target(const TargetSpec& spec){auto& b=ensure();if(programmable_&&!b.active(spec))present(b.shadow.capture(spec));else{b.renderer.present_target(spec);if(programmable_)b.report(log_);}}
 bool GxmBackend::software_mode()const noexcept{return impl_&&impl_->cpu_draws!=0;}
 size_t GxmBackend::native_resolve_samples()const noexcept{return impl_?impl_->renderer.native_resolve_samples():0;}

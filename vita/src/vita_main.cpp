@@ -1,6 +1,7 @@
 #include "self_test.hpp"
 #include "vita_recomp/screen.hpp"
 #include "vita_recomp/media_install.hpp"
+#include "vita_recomp/movie_install.hpp"
 #include "vita_recomp/owned_image.hpp"
 #include "vita_recomp/kernel_abi.hpp"
 #include "vita_recomp/local_aot.hpp"
@@ -22,7 +23,7 @@
 
 using namespace vita_recomp;
 #ifdef VITA_RECOMP_HARDWARE_MOVIE
-namespace vita_recomp { bool run_hardware_movie(const char*,void*,FILE*); }
+namespace vita_recomp { bool run_hardware_movie(const char*,void*,FILE*); bool run_native_sfd(const char*,void*,FILE*); }
 #endif
 #ifdef VITA_RECOMP_NATIVE_MOVIE
 namespace vita_recomp { void run_movie_probe(const char*,const SceDisplayFrameBuf&,FILE*); }
@@ -91,6 +92,10 @@ int main() {
     auto refresh=[&]{
         ready=installed_media_ready(destination,detail);
         if(log){std::fprintf(log,"MEDIA %s\n",detail.c_str());std::fflush(log);}
+        if(ready){
+            const auto m=installed_movie(destination,"opening");
+            if(log)std::fprintf(log,"MOVIE INSTALL state=%u (0 missing,1 original SFD/no preparation needed,2 AVC cache candidate)\n",unsigned(m.state));
+        }
         if(failed)screen.message("RUNTIME FAILURE",summary,"SEE PROBE.LOG FOR THE FIRST FAILED CHECK","START TO EXIT");
         else if(ready) {
 #ifdef VITA_RECOMP_LOCAL_AOT
@@ -154,17 +159,27 @@ int main() {
         if(!failed&&ready&&(pressed&SCE_CTRL_LTRIGGER)){
             screen.message("NATIVE MOVIE BENCHMARK","UNPACED VIDEO / AUDIO DECODE ONLY","CIRCLE OR START RETURNS","SEE PROBE.LOG");
             present_status();
-            const auto path=std::string(destination)+"/us/opening.sfd";
+            const auto movie=installed_movie(destination,"opening",true);
 #ifdef VITA_RECOMP_HARDWARE_MOVIE
-            const auto mp4=std::string(root)+"/opening-native.mp4";
-            SceIoStat st{};
-            if(sceIoGetstat(mp4.c_str(),&st)>=0){
-                screen.message("NATIVE AVC/AAC PLAYBACK","HARDWARE DECODER / NATIVE YUV GPU PRESENT","CIRCLE OR START RETURNS","SEE PROBE.LOG");
+            bool played=false;
+            if(movie.state==MovieInstallState::cache_verified){
+                screen.message("NATIVE AVC/AAC PLAYBACK","VERIFIED OWNER-LOCAL CACHE","CIRCLE OR START RETURNS","SEE PROBE.LOG");
                 present_status();
-                run_hardware_movie(mp4.c_str(),address,log);
-            }else
+                played=run_hardware_movie(movie.prepared.c_str(),address,log);
+            }
+            // Unpacked/older installs do not require manual preprocessing
+            // or reimport. Play original MPEG/ADX through the native
+            // decoder and GXM instead of the guest decoder diagnostic.
+            if(!played&&movie.state!=MovieInstallState::missing){
+                screen.message("NATIVE SFD PLAYBACK","ORIGINAL MEDIA - NO PREPARATION NEEDED","CIRCLE OR START RETURNS","SEE PROBE.LOG");
+                present_status();
+                played=run_native_sfd(movie.original.c_str(),address,log);
+            }
+            if(!played&&movie.state!=MovieInstallState::missing)
+#else
+            if(movie.state!=MovieInstallState::missing)
 #endif
-            run_movie_probe(path.c_str(),fb,log);
+            run_movie_probe(movie.original.c_str(),fb,log);
             refresh();
         }
 #endif

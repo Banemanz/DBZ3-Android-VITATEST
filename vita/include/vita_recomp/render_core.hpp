@@ -209,6 +209,33 @@ inline bool integer_point_scale(const Texture& view,const Texture& source) noexc
     return source.width&&source.height&&view.width>=source.width&&view.height>=source.height&&
         view.width%source.width==0&&view.height%source.height==0;
 }
+// A logical integer point expansion and one optional channel-only view
+// can be represented by its small root. Never collapse physical-grid
+// views, fractional ratios, a materialized view, or linear filtering.
+struct PointScaleBinding {
+    std::shared_ptr<const Texture> root;
+    uint16_t swizzle=0x688;
+    unsigned factor=0;
+};
+inline PointScaleBinding point_scale_binding(const std::shared_ptr<const Texture>& image,
+        Filter filter,Address u,Address v) noexcept {
+    if(!image||filter!=Filter::point||u!=Address::clamp||v!=Address::clamp||
+       image->cpu_resident()||!image->deferred||image->deferred->physical_view())return {};
+    auto scaled=image;
+    uint16_t swizzle=0x688;
+    if(!scaled->deferred->point_scale()){
+        auto source=scaled->deferred->view_source();
+        if(!source||source->width!=scaled->width||source->height!=scaled->height||
+           !source->deferred||source->cpu_resident())return {};
+        swizzle=scaled->deferred->view_swizzle();scaled=std::move(source);
+    }
+    if(!scaled->deferred->point_scale()||scaled->deferred->physical_view())return {};
+    auto root=scaled->deferred->view_source();
+    if(!root||!integer_point_scale(*scaled,*root))return {};
+    const unsigned f=scaled->width/root->width;
+    if((f!=2&&f!=4&&f!=8)||scaled->height/root->height!=f)return {};
+    return {std::move(root),swizzle,f};
+}
 // UV endpoints for a point-sampled restore quad. For downsampling select
 // the first physical sample, not the center of the sample group.
 inline std::array<float,2> physical_grid_uv(unsigned dest,unsigned source,unsigned dest_log,unsigned source_log) noexcept {
@@ -373,6 +400,7 @@ public:
     void benchmark_native(FILE*);
     void prepare_native_movie();
     void present_native_movie(const void*,unsigned,unsigned);
+    void present_native_movie_rgba(const void*,unsigned,unsigned);
     void trim_optional_caches() noexcept override;
     void submit(const TargetSpec&,const Frame&,bool preserve) override;
     void discard(const TargetSpec&) override;

@@ -8,6 +8,7 @@
 #include "vita_recomp/edram.hpp"
 #include "vita_recomp/d3d_fence.hpp"
 #include "vita_recomp/d3d_ring.hpp"
+#include "vita_recomp/d3d_kickoff.hpp"
 #include "vita_recomp/d3d_blocker.hpp"
 #include "vita_recomp/host_services.hpp"
 #include <memory>
@@ -118,9 +119,9 @@ public:
                 std::fprintf(log_,"AUDIO BATCH blocks=%u native_batches=%u callbacks=%u writes=%u idle_skips=%u\n",AudioTransport::output_batch,audio.batches,audio.callbacks,audio.native_writes,audio.idle_skips);
                 const auto xma=XmaDevice::stats();
                 std::fprintf(log_,"XMA NATIVE work=%u decode=%u decode_us32=%u work_us32=%u\n",xma.work_calls,xma.decode_calls,xma.decode_us,xma.work_us);
-                std::fprintf(log_,"D3D HOOK block=%u/%u query=%u/%u draw=%u swap=%u resolve=%u kickoff=%u sync=%u begin=%u ring=%u/%u inline=%u/%u blocker=%u clear=%u\n",
+                std::fprintf(log_,"D3D HOOK block=%u/%u query=%u/%u draw=%u swap=%u resolve=%u kickoff=%u/%u sync=%u begin=%u ring=%u/%u inline=%u/%u blocker=%u clear=%u\n",
                     d3d_fast[0].load(),d3d_calls[0].load(),d3d_fast[1].load(),d3d_calls[1].load(),
-                    d3d_calls[2].load(),d3d_calls[3].load(),d3d_calls[4].load(),d3d_calls[5].load(),
+                    d3d_calls[2].load(),d3d_calls[3].load(),d3d_calls[4].load(),d3d_fast[5].load(),d3d_calls[5].load(),
                     d3d_calls[6].load(),d3d_calls[7].load(),d3d_fast[8].load(),d3d_calls[8].load(),d3d_fast[9].load(),d3d_calls[9].load(),d3d_calls[10].load(),d3d_calls[11].load());
                 std::fprintf(log_,"D3D BLOCKER native=%u waits=%u wakes=%u fallback=%u sites=%u,%u,%u,%u,%u,%u,other:%u\n",
                     blocker_fast.load(),blocker_waits.load(),blocker_wakes.load(),blocker_fallback.load(),
@@ -201,6 +202,11 @@ void run_local_aot(const std::string& root,const std::string& destination,render
     }
     PPCContext ctx{};kernel.bind(ctx);kernel.trace_imports(log!=nullptr);
     HookScope hook_scope(*exec);
+    if(log)kernel.objects().movie_observer([&](const std::string& path,uint32_t h,uint64_t bytes){
+        auto progress=kernel.progress_snapshot();
+        std::fprintf(log,"MOVIE GUEST OPEN path=%s handle=%08x bytes=%llu pc=%08x lr=%08x thread=%08x\n",
+            path.c_str(),h,(unsigned long long)bytes,progress.site,progress.lr,progress.thread);
+    });
     AotWatchdog watchdog(kernel,log);
     try{call_entry(*exec,layout.image,thread.stack,ctx);}
     catch(const KernelAbi::TitleExit&){if(log){std::fprintf(log,"AOT TITLE REQUESTED EXIT\n");std::fflush(log);}return;}
@@ -216,9 +222,14 @@ bool vita_d3d_entry(unsigned role,PPCContext& ctx,uint8_t* base){
     auto& exec=HookExec::from(base);
     if(role>=d3d_calls.size()||hook_owner.load(std::memory_order_acquire)!=&exec)return false;
     d3d_calls[role].fetch_add(1,std::memory_order_relaxed);
-    if(role>1&&role!=8&&role!=9&&role!=10)return false;
+    if(role>1&&role!=5&&role!=8&&role!=9&&role!=10)return false;
     try{
         if(role==10)return fast_blocker(exec,ctx);
+        if(role==5){
+            auto result=fast_d3d_kickoff(exec.memory,ctx.r3.u32);
+            if(!result)return false;
+            ctx.r3.u64=*result;d3d_fast[role].fetch_add(1,std::memory_order_relaxed);return true;
+        }
         if(role==8||role==9){
             auto result=role==8?fast_d3d_ring_allocate(exec.memory,ctx.r3.u32,ctx.r4.u32,ctx.r5.u32,ctx.r6.u32):
                                 fast_d3d_inline_allocate(exec.memory,ctx.r3.u32,ctx.r4.u32,ctx.r5.u32);

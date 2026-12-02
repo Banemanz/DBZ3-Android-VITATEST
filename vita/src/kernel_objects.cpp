@@ -395,6 +395,9 @@ uint32_t KernelObjects::open(const KernelArgs& a,bool create){
     }
     auto h=handle(obj);if(!h)return iosb(a[3],no_memory,0);
     memory_.store<uint32_t>(a[0],h);
+    if(movie_observer_&&obj->file&&path.size()>=4&&path.compare(path.size()-4,4,".sfd")==0){
+        try{movie_observer_(path,h,obj->file->size());}catch(...){}
+    }
     return iosb(a[3],success,1); // FILE_OPENED
 }
 uint32_t KernelObjects::read_file(const KernelArgs& a,bool scatter,bool write){

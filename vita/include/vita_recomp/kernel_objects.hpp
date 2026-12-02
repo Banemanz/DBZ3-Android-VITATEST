@@ -30,6 +30,7 @@ public:
     // host path, and changing a guest symbolic link cannot escape this mount.
     void mount_read_only(const std::string& prefix,const std::string& root,
                          const std::vector<std::string>& relative_paths);
+    void movie_observer(std::function<void(const std::string&,uint32_t,uint64_t)> cb){movie_observer_=std::move(cb);}
     void mount_save(const std::string& prefix,const std::string& root);
     bool unmount_save(const std::string& prefix,const std::string& root);
     bool mount_available(const std::string& prefix)const;
@@ -48,6 +49,7 @@ public:
     struct Result {uint32_t value=0;bool writes_r3=true;};
     bool invoke(uint16_t ordinal,const KernelArgs& a,Result& r);
 private:
+    std::function<void(const std::string&,uint32_t,uint64_t)> movie_observer_;
     enum class Kind {event,semaphore,thread,file,timer,enumerator,listener};
     struct Object {
         Kind kind;

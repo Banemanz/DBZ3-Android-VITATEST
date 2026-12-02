@@ -57,6 +57,11 @@ struct Movie {
         out={};out.kind=uint32_t(slot+1);
         auto stamp=f->best_effort_timestamp;
         out.pts_us=stamp==AV_NOPTS_VALUE?INT64_MIN:av_rescale_q(stamp,format->streams[index[slot]]->time_base,AVRational{1,1000000});
+        if(f->pkt_duration>0)out.duration_us=av_rescale_q(f->pkt_duration,format->streams[index[slot]]->time_base,AVRational{1,1000000});
+        if(slot==0&&out.duration_us<=0){
+            auto rate=av_guess_frame_rate(format,format->streams[index[slot]],f);
+            if(rate.num>0&&rate.den>0)out.duration_us=av_rescale_q(1,av_inv_q(rate),AVRational{1,1000000});
+        }
         if(slot==0){
             if(f->width<=0||f->height<=0||f->width>1920||f->height>1088||
                (f->format!=AV_PIX_FMT_YUV420P&&f->format!=AV_PIX_FMT_YUVJ420P))return -1;

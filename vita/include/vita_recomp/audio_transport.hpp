@@ -5,6 +5,7 @@
 #include <map>
 #include <mutex>
 #include <thread>
+#include <condition_variable>
 
 namespace vita_recomp {
 // 256 samples per channel, 48 kHz, BE planar 5.1 float -> native stereo S16.
@@ -48,6 +49,7 @@ public:
     Stats stats()const noexcept{return {submitted_.load(),nonzero_.load(),mixed_.load(),underruns_.load(),output_errors_.load(),batches_.load(),callbacks_.load(),native_writes_.load(),idle_skips_.load()};}
 private:
     mutable std::mutex mutex_;
+    std::condition_variable submitted_event_;
     // Fixed-size FIFO: no allocator traffic while streaming, no copies
     // between deque blocks. The guest and sink still share a short lock.
     struct Queue {

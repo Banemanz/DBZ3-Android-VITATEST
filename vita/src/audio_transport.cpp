@@ -45,6 +45,16 @@ AudioTransport::Frame AudioTransport::decode(const GuestMemory& m,uint32_t p){
     m.check_read(p,sizeof(raw),4);
     m.read(p,raw.data(),sizeof(raw));
     Frame out{};
+    // A large fraction of startup/movie blocks contain signed zeros.
+    // The guest stores float bits big-endian; only the five mixed planes
+    // matter. Preserve the independent oracle for all other values.
+    bool silent=true;
+    for(unsigned ch:{0u,1u,2u,4u,5u}){
+        const auto* p=raw.data()+ch*samples;
+        for(unsigned i=0;i<samples;++i)if(__builtin_bswap32(p[i])&0x7fffffffu){silent=false;break;}
+        if(!silent)break;
+    }
+    if(silent)return out;
 #if defined(__ARM_NEON)
     for(unsigned i=0;i<samples;i+=4){
         auto center=vmulq_n_f32(plane(raw.data()+2*samples+i),0.70710678f);
@@ -91,7 +101,11 @@ bool AudioTransport::start(){
 #endif
 }
 void AudioTransport::stop() noexcept {
-    running_.store(false);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        running_.store(false);
+    }
+    submitted_event_.notify_all();
     if(output_.joinable())output_.join();
 #ifdef __vita__
     if(port_>=0)sceAudioOutReleasePort(port_);
@@ -141,6 +155,7 @@ AudioTransport::Submit AudioTransport::submit(uint32_t h,const GuestMemory& m,ui
     if(!running_.load())return Submit::unavailable;
     if(i->second.size()>=queue_limit)return Submit::full;
     i->second.push(frame);
+    submitted_event_.notify_one();
     submitted_.fetch_add(1,std::memory_order_relaxed);
     if(std::any_of(frame.begin(),frame.end(),[](int16_t s){return s!=0;}))nonzero_.fetch_add(1,std::memory_order_relaxed);
     return Submit::ok;
@@ -204,7 +219,18 @@ void AudioTransport::output_loop() noexcept {
         if(cadence.submit(filled)){
             if(sceAudioOutOutput(port_,frame.front().data())<0){++output_errors_;running_.store(false);break;}
             ++native_writes_;
-        }else ++idle_skips_;
+        }else{
+            ++idle_skips_;
+            // After one actual silent batch completed, park until the
+            // guest adds work. No 47 Hz empty mix/port polling loop.
+            std::unique_lock<std::mutex> lock(mutex_);
+            submitted_event_.wait(lock,[&]{
+                if(!running_.load())return true;
+                for(const auto& [handle,queue]:clients_){(void)handle;if(!queue.empty())return true;}
+                return false;
+            });
+            continue;
+        }
         // Vita3K may accept buffers faster than real hardware. Do not
         // spin and drain the queues unpaced when output returns immediately.
         std::this_thread::sleep_until(start+std::chrono::microseconds(21333));

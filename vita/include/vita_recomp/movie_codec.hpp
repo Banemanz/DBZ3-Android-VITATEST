@@ -9,6 +9,7 @@ extern "C" {
 struct VitaMovieFrame {
     uint32_t kind; // 1 = planar YUV420 video; 2 = signed 16-bit planar audio
     uint32_t width,height,samples,rate,channels;
+    int64_t duration_us; // 0 if unknown
     int64_t pts_us; // INT64_MIN if not present
     const uint8_t* plane[3];
     int32_t stride[3];

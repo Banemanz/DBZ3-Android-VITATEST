@@ -57,7 +57,7 @@ if [[ -n "${VITA_XMA_FFMPEG:-}" ]]; then
         EXTRA_SOURCES+=("$OUT/movie-codec.o" vita/src/movie_probe.cpp)
         if [[ -n "${VITA_GXM_SHADERS:-}" ]]; then
             FLAGS+=(-DVITA_RECOMP_HARDWARE_MOVIE)
-            EXTRA_SOURCES+=(vita/src/movie_hardware.cpp)
+            EXTRA_SOURCES+=(vita/src/movie_hardware.cpp vita/src/movie_sfd.cpp)
             EXTRA_LIBS+=(-lSceAvPlayer_stub -lSceSysmodule_stub)
         fi
         EXTRA_LIBS+=("$ff/libavformat/libavformat.a")
@@ -83,7 +83,7 @@ if [[ -n "${VITA_LOCAL_AOT_OBJECT_DIR:-}" ]]; then
 fi
 CXX_FLAGS=("${FLAGS[@]}" -O2 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard
   -pthread -ffp-contract=off -Wall -Wextra -Werror -I vita/include -I vita/tests)
-SOURCES=(vita/src/guest_memory.cpp vita/src/kernel_memory.cpp vita/src/gpu_ring.cpp vita/src/guest_scheduler.cpp vita/src/kernel_deferred.cpp vita/src/audio_transport.cpp vita/src/xma_device.cpp vita/src/kernel_hash.cpp vita/src/kernel_abi.cpp vita/src/kernel_objects.cpp vita/src/save_file.cpp vita/src/kernel_pool.cpp vita/src/platform_abi.cpp vita/src/kernel_content.cpp vita/src/kernel_module.cpp vita/src/kernel_rtl.cpp vita/src/kernel_format.cpp vita/src/disc_io.cpp vita/src/image_loader.cpp vita/src/xex_layout.cpp vita/src/data_check.cpp vita/src/media_install.cpp vita/src/screen.cpp vita/tests/self_test.cpp "${EXTRA_SOURCES[@]}" vita/src/vita_main.cpp)
+SOURCES=(vita/src/guest_memory.cpp vita/src/kernel_memory.cpp vita/src/gpu_ring.cpp vita/src/guest_scheduler.cpp vita/src/kernel_deferred.cpp vita/src/audio_transport.cpp vita/src/xma_device.cpp vita/src/kernel_hash.cpp vita/src/kernel_abi.cpp vita/src/kernel_objects.cpp vita/src/save_file.cpp vita/src/kernel_pool.cpp vita/src/platform_abi.cpp vita/src/kernel_content.cpp vita/src/kernel_module.cpp vita/src/kernel_rtl.cpp vita/src/kernel_format.cpp vita/src/disc_io.cpp vita/src/image_loader.cpp vita/src/xex_layout.cpp vita/src/data_check.cpp vita/src/media_install.cpp vita/src/movie_install.cpp vita/src/screen.cpp vita/tests/self_test.cpp "${EXTRA_SOURCES[@]}" vita/src/vita_main.cpp)
 if [[ -n "${VITA_GPU_BENCHMARK:-}" ]]; then
     [[ -n "${VITA_GXM_SHADERS:-}" && -z "${VITA_LOCAL_AOT_OBJECT_DIR:-}" && -z "${VITA_XMA_FFMPEG:-}" ]] ||
         { echo "Benchmark requires GXM and forbids private AOT/codec inputs" >&2; exit 1; }

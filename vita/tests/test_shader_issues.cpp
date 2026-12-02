@@ -100,6 +100,7 @@ void witness_cases(){
         (2u<<12)|(1u<<19),0x688u|(38u<<16)|(1u<<30),4u<<8,
         62u|0x8000u|(15u<<16)|(50u<<26),0,(2u<<16)|(2u<<8)|(2u<<24)|(3u<<30)});
     std::string reason;auto shader=decode_program(words,true,reason);check(bool(shader));
+    check(shader->initial_register_mask==1);
     std::vector<uint8_t> bytes(2*1024*1024);
     std::vector<uint32_t> indices{1,17,49,64};
     ShaderUniforms uniforms;
@@ -127,7 +128,38 @@ void witness_cases(){
             check(std::memcmp(&v,&(*got)[i],sizeof(ShaderVertex))==0);
         }
     }
-    bytes[indices[1]*32+16]^=1;check(!cache.lookup(key));
+    bytes[indices[1]*32+16]^=1;check(!cache.lookup(key));bytes[indices[1]*32+16]^=1;
+    // Model-size worker partition, noncontiguous fetches, same actual
+    // shader execution as the title/UI witness. Independently compare
+    // full scalar output for every replay and every mutated region.
+    cache.clear();indices.resize(384);
+    expected.resize(indices.size());
+    for(unsigned i=0;i<indices.size();++i){
+        indices[i]=i*3+2;
+        for(unsigned w=0;w<8;++w){float v=float(i+w+1)/16;std::memcpy(bytes.data()+indices[i]*32+w*4,&v,4);}
+    }
+    std::array<NativeVertexCache::Witness,3> partial;
+    native_parallel_ranges_indexed(indices.size(),96,[&](unsigned lane,size_t first,size_t last){
+        State local{desc,bytes.data(),&partial[lane]};
+        for(size_t i=first;i<last;++i)
+            expected[i]=execute_program(*shader,ShaderBindings{&uniforms,&local,fetch},indices[i]).vertex;
+    });
+    for(unsigned i=1;i<3;++i)partial[0].merge(std::move(partial[i]));
+    check(partial[0].valid&&partial[0].reads.size()==indices.size()*2);
+    cache.remember_witness(key,expected,std::move(partial[0]));
+    check(cache.lookup(key));
+    for(unsigned n=0;n<64;++n){
+        bytes[100000+n]^=1;
+        auto got=cache.lookup(key);check(got);
+        for(unsigned i=0;i<indices.size();++i){
+            const auto v=execute_program(*shader,ShaderBindings{&uniforms,&state,fetch},indices[i]).vertex;
+            check(std::memcmp(&v,&(*got)[i],sizeof(v))==0);
+        }
+    }
+    for(unsigned index:{0u,127u,128u,255u,256u,383u}){
+        bytes[indices[index]*32+16]^=1;check(!cache.lookup(key));bytes[indices[index]*32+16]^=1;
+    }
+    std::puts("M76 worker witness: 384 vertices, 64 exact replays and 24576 independent shader executions; every worker-boundary mutation rejected");
     std::puts("M75 real shader witness: 256 changing unrelated writes, 1024 independent executions and visible mutation rejection PASS");
 }
 void scalar_liveness_cases(){
@@ -227,6 +259,7 @@ int main(){
             std::string error;auto p=decode_program(words,vertex,error);
             check(bool(p)&&p->decoded_issues.size()==p->ops.size());
             ShaderProgram original=*p;original.decoded_issues.clear();
+            ShaderProgram dense=*p;dense.initial_register_mask=UINT64_MAX;
             // Independently check the cached operand bit fields using
             // the original renderer's shift formulas.
             for(size_t k=0;k<p->ops.size();++k){
@@ -250,6 +283,7 @@ int main(){
                 auto first=execute_program(*p,binding,trial,&in);
                 auto second=execute_program(original,binding,trial,&in);
                 check(equal(first,second));
+                check(equal(first,execute_program(dense,binding,trial,&in)));
                 if(vertex)check(equal(first,execute_program(*p,binding,trial,&in,true)));
                 ++cases;
             }

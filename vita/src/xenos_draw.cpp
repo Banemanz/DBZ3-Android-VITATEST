@@ -236,7 +236,8 @@ std::shared_ptr<const Texture> XenosDrawBridge::cached_texture(const GpuRing& r,
     // it is sampled and guest padding may differ without changing pixels.
     for(size_t i=textures_.size();i!=0;--i){
         const auto& entry=textures_[i-1];
-        if(same_texture(entry.desc,desc)&&(entry.canonical?linear_rgba_matches(desc,bytes,extent,*entry.texture):
+        if(same_texture(entry.desc,desc)&&(entry.canonical?(linear_rgba_cacheable(desc)?linear_rgba_matches(desc,bytes,extent,*entry.texture):
+           linear_plane_matches(desc,bytes,extent,*entry.texture)):
            entry.bytes.size()==extent&&texture_bytes_equal(desc,bytes,entry.bytes.data(),extent))){
             if(entry.resolved)++resolve_hits_;
             if(entry.canonical)++canonical_hits_;
@@ -248,7 +249,7 @@ std::shared_ptr<const Texture> XenosDrawBridge::cached_texture(const GpuRing& r,
     // This is especially important when the CDRAM arena is nearly full:
     // decode-first otherwise momentarily duplicates the working set.
     const auto pool=render_storage_stats();
-    const bool canonical=linear_rgba_cacheable(desc);
+    const bool canonical=linear_rgba_cacheable(desc)||linear_plane_cacheable(desc);
     const size_t charge=(canonical?0:extent)+size_t(texture_pitch(desc.width))*desc.height*4u;
     const size_t budget=pool.capacity>=24*1024*1024?20*1024*1024:12*1024*1024;
     if(charge<=budget)evict_for(charge,budget);
@@ -275,7 +276,7 @@ std::shared_ptr<const Texture> XenosDrawBridge::cached_texture(const GpuRing& r,
 }
 void XenosDrawBridge::cache_texture(const TextureFetch& desc,const uint8_t* bytes,uint32_t extent,
                                   std::shared_ptr<const Texture> tex,bool resolved){
-    const bool canonical=!resolved&&linear_rgba_cacheable(desc)&&tex->cpu_resident();
+    const bool canonical=!resolved&&((linear_rgba_cacheable(desc)&&tex->cpu_resident())||linear_plane_cacheable(desc));
     size_t add=(canonical?0:extent)+texture_storage(*tex);
     const size_t cache_budget=render_storage_stats().capacity>=24*1024*1024?20*1024*1024:12*1024*1024;
     if(add>cache_budget)return; // do not reject a valid texture solely for an optional cache
@@ -383,17 +384,18 @@ bool XenosDrawBridge::draw_programmable(const GpuRing& ring,const GpuRing::DrawP
         prog->first_vertex=uint32_t(frame_.vertices.size());
         struct Stream{VertexFetch desc{};const uint8_t* bytes=nullptr;};
         struct StreamSet {
-            std::array<Stream,96> slots{};
+            const std::array<Stream,96>* slots=nullptr;
             NativeVertexCache::Witness* witness=nullptr;
-        } streamset;
-        auto& streams=streamset.slots;
+        };
+        std::array<Stream,96> streams{};
+        const StreamSet streamset{&streams,nullptr};
         for(unsigned j=0;j<96;++j)if(vs->vertex_slots.test(j)){
             auto f=vertex_fetch(ring,j);streams[j]={f,ring.physical_read(f.physical,f.bytes)};
         }
         auto uniforms=shader_uniforms(ring,true);
         ShaderBindings bindings{&uniforms,&streamset,[](const void* ctx,unsigned slot,uint32_t idx,uint32_t stride,int32_t offset,uint32_t format,uint8_t conv,int8_t exp){
             const auto& all=*static_cast<const StreamSet*>(ctx);
-            const auto& stream=all.slots.at(slot);
+            const auto& stream=all.slots->at(slot);
             if(!stream.bytes)throw std::invalid_argument("unbound programmable vertex stream");
             VertexFetchSpan observed;
             auto result=read_vertex_fetch_bytes(stream.bytes,stream.desc,idx,stride,offset,format,0x688,conv,exp,
@@ -432,9 +434,11 @@ bool XenosDrawBridge::draw_programmable(const GpuRing& ring,const GpuRing::DrawP
         }
         verts.resize(unique.size());
         const bool simd=std::fegetround()==FE_TONEAREST;
-        auto run_vertices=[&](size_t first,size_t last){
+        auto run_vertices=[&](size_t first,size_t last,NativeVertexCache::Witness* witness){
+            const StreamSet local{&streams,witness};
+            auto bound=bindings;bound.context=&local;
             for(size_t i=first;i<last;++i){
-                auto r=execute_program(*vs,bindings,unique[i],nullptr,simd);
+                auto r=execute_program(*vs,bound,unique[i],nullptr,simd);
                 if(r.position_mask!=15)throw std::invalid_argument("incomplete vertex position export");
                 auto v=r.vertex;
                 v.position=viewport.lower(v.position,width_,height_);
@@ -456,14 +460,18 @@ bool XenosDrawBridge::draw_programmable(const GpuRing& ring,const GpuRing::DrawP
         const auto* cached=env_valid?vertex_cache_.lookup(key):nullptr;
         if(cached)verts=*cached;
         else{
-            // Capture a bounded witness only on the calling thread. Larger
-            // batches retain the existing independent worker partition and
-            // whole-stream admission. Never mutate a shared witness from
-            // multiple vertex workers.
-            NativeVertexCache::Witness witness;
-            const bool trace=env_valid&&vertex_cache_.witness_admissible(key)&&unique.size()<threshold;
-            if(trace){streamset.witness=&witness;run_vertices(0,unique.size());streamset.witness=nullptr;}
-            else native_parallel_ranges(unique.size(),threshold,run_vertices);
+            // Each native worker captures only its own fetches. Join
+            // before constructing the immutable exact witness. Bound the
+            // potential event count before allocating any optional scratch.
+            std::array<NativeVertexCache::Witness,3> witnesses;
+            const size_t fetches=std::count_if(vs->ops.begin(),vs->ops.end(),[](const auto& op){return op.fetch;});
+            const bool trace=env_valid&&vertex_cache_.witness_admissible(key)&&
+                fetches<=NativeVertexCache::max_reads/unique.size();
+            native_parallel_ranges_indexed(unique.size(),threshold,[&](unsigned lane,size_t first,size_t last){
+                run_vertices(first,last,trace?&witnesses[lane]:nullptr);
+            });
+            auto witness=std::move(witnesses[0]);
+            if(trace){witness.merge(std::move(witnesses[1]));witness.merge(std::move(witnesses[2]));}
             // Do not elide observable host FP-environment changes.
             std::fenv_t after{};
             if(env_valid&&std::fegetenv(&after)==0&&!std::memcmp(&after,&key.environment,sizeof(after)))try{

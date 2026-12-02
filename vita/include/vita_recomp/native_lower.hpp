@@ -56,4 +56,9 @@ std::optional<Frame> postprocess_preview(const Frame&,const Draw&,uint32_t width
 // expansion instead of allocating/submitting another color generation.
 std::shared_ptr<const Texture> native_full_color_copy(const Frame&,uint32_t width,uint32_t height,bool single_sample=false);
 bool native_writes_depth(const Draw&) noexcept;
+// Combine only contiguous, ordered triangle lists with identical fixed
+// state and no depth/stencil observer. Backend certification is separate.
+bool native_mergeable_draws(const Draw&,const Draw&) noexcept;
+struct NativeDrawRun {size_t draw;uint32_t count;};
+std::vector<NativeDrawRun> native_draw_runs(const Frame&,bool enabled);
 }

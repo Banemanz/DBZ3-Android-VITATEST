@@ -388,6 +388,46 @@ bool native_needs_depth(const Draw& d) noexcept{
     return native_writes_depth(d)||d.depth!=Depth::always||
            d.stencil_front.test!=Depth::always||d.stencil_back.test!=Depth::always;
 }
+bool native_mergeable_draws(const Draw& a,const Draw& b) noexcept{
+    if(a.programmable||b.programmable||native_needs_depth(a)||native_needs_depth(b)||
+       a.scissor||b.scissor||a.viewport.has_value()!=b.viewport.has_value())return false;
+    auto exact=[](const auto& x,const auto& y){return std::memcmp(&x,&y,sizeof(x))==0;};
+    if(a.viewport){
+        const auto& x=*a.viewport;const auto& y=*b.viewport;
+        if(!exact(x.xs,y.xs)||!exact(x.xo,y.xo)||!exact(x.ys,y.ys)||!exact(x.yo,y.yo)||
+           !exact(x.zs,y.zs)||!exact(x.zo,y.zo))return false;
+    }
+    return a.material==b.material&&a.blend==b.blend&&a.depth_write==b.depth_write&&
+        a.texture_slot==b.texture_slot&&a.depth==b.depth&&a.cull==b.cull&&a.filter==b.filter&&
+        a.address_u==b.address_u&&a.address_v==b.address_v&&exact(a.tint,b.tint)&&
+        a.tinted==b.tinted&&exact(a.transform,b.transform)&&a.blend_word==b.blend_word&&
+        a.stencil_front==b.stencil_front&&a.stencil_back==b.stencil_back&&a.color_mask==b.color_mask&&
+        a.alpha_test==b.alpha_test&&exact(a.alpha_ref,b.alpha_ref)&&a.clip_position==b.clip_position&&
+        exact(a.texture_bias,b.texture_bias)&&a.affine_texture==b.affine_texture&&
+        a.float_color==b.float_color&&a.depth_clamp==b.depth_clamp&&a.texture_combine==b.texture_combine&&
+        a.second_texture_slot==b.second_texture_slot&&a.second_filter==b.second_filter&&
+        a.second_u==b.second_u&&a.second_v==b.second_v&&a.third_texture_slot==b.third_texture_slot&&
+        a.third_filter==b.third_filter&&a.third_u==b.third_u&&a.third_v==b.third_v&&exact(a.texture_poly,b.texture_poly);
+}
+std::vector<NativeDrawRun> native_draw_runs(const Frame& f,bool enabled){
+    std::vector<NativeDrawRun> runs;runs.reserve(f.draws.size());
+    for(size_t i=0;i<f.draws.size();++i){
+        const auto& d=f.draws[i];
+        if(enabled&&!runs.empty()&&d.count&&d.count%3==0){
+            auto& last=runs.back();
+            const auto& base=f.draws[last.draw];
+            // No wrap, noncontiguous draw, primitive splitting, oversized
+            // SDK request or different shader/material/texture binding.
+            if(last.count&&last.count%3==0&&uint64_t(base.first)+last.count==d.first&&
+                uint64_t(last.count)+d.count<=65532&&uint64_t(d.first)+d.count<=f.indices.size()&&
+                native_mergeable_draws(base,d)){
+                last.count+=d.count;continue;
+            }
+        }
+        runs.push_back({i,d.count});
+    }
+    return runs;
+}
 bool native_point_lattice(const Frame& f,Draw& d,uint32_t width,uint32_t height) noexcept {
     if(!width||!height||d.programmable||d.texture_combine==TextureCombine::none||
        !d.clip_position||d.transform!=identity||d.count%3||!d.count||

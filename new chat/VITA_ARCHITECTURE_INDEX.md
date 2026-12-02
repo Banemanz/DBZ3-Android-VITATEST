@@ -1,6 +1,8 @@
-# Vita native architecture: source-of-truth index (M75)
+# Vita native architecture: source-of-truth index (M76)
 
 Read this before rediscovering the stack.
+
+**M76:** [M76_PARALLEL_VERTEX_PLANE_REUSE_AND_DRAW_RUNS.md](M76_PARALLEL_VERTEX_PLANE_REUSE_AND_DRAW_RUNS.md) — exact linear plane identity, sparse shader live-in initialization, bounded per-worker vertex witnesses and GXM device-gated ordered draw runs.
 
 **M75:** [M75_HOT_AOT_VERTEX_WITNESS_AND_MOVIE_PLANES.md](M75_HOT_AOT_VERTEX_WITNESS_AND_MOVIE_PLANES.md) — Cortex-A9 checkpoint ABI, cached dispatch, native recursive lock, exact vertex-fetch witnesses, real movie plane NEON and split sampler device gates.
 

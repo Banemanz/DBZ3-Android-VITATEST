@@ -203,6 +203,8 @@ class Renderer {
     uint8_t fixed_graph_queue_mask=0;
     size_t fixed_graph_queued=0;
     bool fixed_queue_enabled=false,fixed_queue_preserve_enabled=false,detached_depth_certified=false;
+    bool draw_runs_certified=false;
+    size_t draw_runs_saved=0;
     bool cross_target_replay_certified=false,graph_detach_certified=false,graph_detach_trial=false;
     size_t cross_target_replays=0,graph_detached=0,graph_admission_bypass=0,graph_key_hits=0;
     size_t fixed_queued=0,fixed_queue_oversize=0,fixed_queue_alloc_fail=0;
@@ -1048,6 +1050,7 @@ public:
         certify_notifications();
         certify_fixed_queue();
         certify_fixed_preserve_queue();
+        certify_draw_runs();
         certify_detached_depth();
         certify_cross_target_replay();
         certify_preview_scale();
@@ -1548,12 +1551,21 @@ public:
             else frame=&*clipped;
         }
         std::vector<SceGxmFragmentProgram*> fragments;
+        std::vector<NativeDrawRun> runs;
         if(frame){
             validate(*frame);
             for(auto p:{&color,&tex,&tinted,&clip_tex,&clip_tinted,&alpha_tex,&clip_alpha_tex,&float_color,&affine_tex,&clip_affine_tex})if(p->variants.size()>32){finish_pending();clear_variants(*p);}
             for(auto& p:dual)if(p.variants.size()>32){finish_pending();clear_variants(p);}
-            fragments.reserve(frame->draws.size());
-            for(const auto& d:frame->draws)fragments.push_back(fragment(pipeline(d),d));
+            if(draw_runs_certified&&frame->draws.size()>1){
+                runs=native_draw_runs(*frame,true);
+                draw_runs_saved+=frame->draws.size()-runs.size();
+            }
+            const size_t run_count=runs.empty()?frame->draws.size():runs.size();
+            fragments.reserve(run_count);
+            for(size_t i=0;i<run_count;++i){
+                const auto& d=frame->draws[runs.empty()?i:runs[i].draw];
+                fragments.push_back(fragment(pipeline(d),d));
+            }
             if(!frame->texture.rgba.empty())finish_pending();
             prepare_textures(*frame,descriptors,restore_binding);
             if(restore){
@@ -1641,7 +1653,9 @@ public:
         StencilFace last_front{},last_back{};
         auto last_viewport=default_viewport(w,h);
         size_t draw_index=0;
-        if(frame)for(const auto& call:frame->draws){
+        if(frame)for(size_t i=0,n=runs.empty()?frame->draws.size():runs.size();i<n;++i){
+            const auto& call=frame->draws[runs.empty()?i:runs[i].draw];
+            const auto run_count=runs.empty()?call.count:runs[i].count;
             auto vp=call.viewport.value_or(default_viewport(w,h));
             if(!(vp==last_viewport)){
                 sceGxmSetViewport(ctx,vp.xo,vp.xs,vp.yo,vp.ys,vp.zo,vp.zs);
@@ -1709,7 +1723,7 @@ public:
                     bind(2,call.third_texture_slot,call.third_filter,call.third_u,call.third_v);
             }
             check(sceGxmDraw(ctx,SCE_GXM_PRIMITIVE_TRIANGLES,SCE_GXM_INDEX_FORMAT_U16,
-                static_cast<uint16_t*>(index_buffer->data)+call.first,call.count),"indexed draw");
+                static_cast<uint16_t*>(index_buffer->data)+call.first,run_count),"indexed draw");
         }
         end_native_scene("end scene");
         mark_pending(rt,output);
@@ -2013,6 +2027,49 @@ public:
         for(auto& spec:specs)if(find(spec))discard(spec);
         fixed_queue_preserve_enabled=pass&&checked==3&&queued==2;
         if(probe_log)std::fprintf(probe_log,"GPU FIXED PRESERVE QUEUE PROBE pass=%u checked=%u queued=%u\n",unsigned(fixed_queue_preserve_enabled),checked,queued);
+    }
+    void certify_draw_runs(){
+        if(!readback_certified)return;
+        bool pass=true;unsigned checked=0;const auto saved=draw_runs_saved;
+        for(unsigned mode=0;mode<4;++mode){
+            const unsigned w=mode&1?65:32,h=mode&1?49:32;
+            const TargetSpec spec{0,target_tiles(TargetSpec{0,0,w,w,h,0}),w,w,h,0};
+            try{
+                // Overlapping, distinct triangles exercise deterministic
+                // draw order. Two share state; the final differently
+                // masked draw must never join the run.
+                Frame f=clear_frame(0xff304060);
+                Frame a=clear_frame(0xa0b040d0),b=clear_frame(0x7070d020);
+                if(mode&2){
+                    auto image=std::make_shared<const Texture>(Texture{2,2,{0x903030f0,0xc0f02040,0x508040d0,0x60a0c030}});
+                    a=texture_frame(image);b=texture_frame(image);f.textures=a.textures;
+                }
+                auto append=[&](Frame& part,float shift,bool last){
+                    auto d=part.draws.front();d.first=uint32_t(f.indices.size());
+                    d.blend=mode&1?Blend::alpha:Blend::opaque;d.depth=Depth::always;d.depth_write=false;
+                    if(last)d.color_mask=7;
+                    for(auto& v:part.vertices){v.x=v.x*.65f+shift;v.y*=.65f;if(shift>0)v.u=1-v.u;}
+                    for(auto index:part.indices)f.indices.push_back(uint16_t(index+f.vertices.size()));
+                    f.vertices.insert(f.vertices.end(),part.vertices.begin(),part.vertices.end());f.draws.push_back(d);
+                };
+                append(a,-.18f,false);append(b,.18f,false);append(a,0.f,true);
+                draw_runs_certified=false;clear_passes();submit(spec,f,false);auto expected=snapshot(spec);
+                // Reject flat/no-output probes and require a real merged
+                // submission. No relaxed pixel tolerance.
+                pass&=std::any_of(expected.rgba.begin(),expected.rgba.end(),[&](auto v){return v!=expected.rgba.front();});
+                const auto before=draw_runs_saved;
+                draw_runs_certified=true;clear_passes();submit(spec,f,false);auto actual=snapshot(spec);
+                pass&=draw_runs_saved>before&&expected.rgba==actual.rgba;++checked;
+            }catch(const std::exception& e){
+                if(in_scene)throw;
+                pass=false;
+                if(probe_log)std::fprintf(probe_log,"GPU DRAW RUN REJECT %s\n",e.what());
+            }
+            finish_pending();clear_passes();if(find(spec))discard(spec);
+            if(!pass)break;
+        }
+        draw_runs_certified=pass&&checked==4;draw_runs_saved=saved;
+        if(probe_log)std::fprintf(probe_log,"GPU DRAW RUN PROBE pass=%u checked=%u\n",unsigned(draw_runs_certified),checked);
     }
     bool can_detach_depth()const noexcept{return detached_depth_certified;}
     void certify_detached_depth(){
@@ -3166,6 +3223,7 @@ public:
         std::fprintf(log,"GPU GRAPH QUEUE enabled=%u peak=%u queued=%u hazard_waits=%u replay_waits_avoided=%u\n",
             unsigned(graph_queue_enabled),flight_peak,unsigned(graph_queued),unsigned(graph_hazard_waits),unsigned(graph_saved_replay_waits));
         std::fprintf(log,"GPU INDEPENDENT FIXED GRAPH mask=%x queued=%u\n",unsigned(fixed_graph_queue_mask),unsigned(fixed_graph_queued));
+        std::fprintf(log,"GPU DRAW RUNS enabled=%u saved=%u\n",unsigned(draw_runs_certified),unsigned(draw_runs_saved));
         std::fprintf(log,"GPU FIXED QUEUE enabled=%u preserve=%u queued=%u oversize=%u alloc_fail=%u\n",unsigned(fixed_queue_enabled),unsigned(fixed_queue_preserve_enabled),unsigned(fixed_queued),unsigned(fixed_queue_oversize),unsigned(fixed_queue_alloc_fail));
         std::fprintf(log,"GPU FEEDBACK QUEUE graph=%x,%x,%x,%x fixed=%x,%x,%x,%x edges=%u\n",
             feedback_masks[0],feedback_masks[1],feedback_masks[2],feedback_masks[3],

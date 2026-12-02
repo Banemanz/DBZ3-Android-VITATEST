@@ -236,6 +236,34 @@ std::shared_ptr<const ShaderProgram> decode_program(const GpuRing::Shader& words
         }
         if(ci->kind&3)previous_live|=skip_live;
     }
+    // The ALU reads complete source vectors (including NEON input
+    // lanes), so track only guaranteed FULL register writes. Conditional
+    // clauses/instructions never establish a definition on all paths.
+    // Relative constants do not index the temporary register file.
+    uint64_t defined=0,initial=0;
+    auto read=[&](unsigned r){initial|=(uint64_t(1)<<r)&~defined;};
+    for(const auto& clause:p->clauses)for(unsigned j=0;j<clause.count;++j){
+        const auto at=clause.first+j;
+        const auto& op=p->ops[at];
+        const bool unconditional=(clause.kind&3)==0;
+        if(op.fetch){
+            const auto& f=p->decoded_fetches[at];
+            if(!f.vertex||!f.mini)read(f.source);
+            bool complete=true;
+            for(unsigned c=0;c<4;++c)complete&=((f.swizzle>>(3*c))&7)<6;
+            if(unconditional&&!f.predicated&&complete)defined|=uint64_t(1)<<f.dest;
+        }else{
+            const auto& i=p->decoded_issues[at];
+            for(const auto& src:i.sources)if(src.temporary)read(src.raw&63);
+            if(i.sop>=42&&i.sop<=47)read((i.sop&1)|((op.c>>28)&2)|(i.sources[2].swizzle&0x3c));
+            if(unconditional&&!(op.b&(1u<<28))&&!i.export_value){
+                unsigned a=op.a&63,b=(op.a>>8)&63;
+                if(i.maskv==15||(a==b&&(i.maskv|i.masks)==15))defined|=uint64_t(1)<<a;
+                if(i.masks==15)defined|=uint64_t(1)<<b;
+            }
+        }
+    }
+    p->initial_register_mask=initial;
     return p;
 }
 uint32_t active_texture_mask(const ShaderProgram& p,const ShaderUniforms& u) noexcept{
@@ -266,7 +294,18 @@ ShaderResult execute_program(const ShaderProgram& p,const ShaderBindings& bindin
     if(p.requires_vertex_patch)throw std::invalid_argument("offline vertex shader needs runtime fetch patching");
     if(!bindings.uniforms)throw std::invalid_argument("shader uniforms missing");
     const auto& u=*bindings.uniforms;
-    std::array<ShaderVec,64> r{};
+    const bool prepared_issue=p.decoded_issues.size()==p.ops.size()&&!p.decoded_issues.empty();
+    const bool prepared_fetch=p.decoded_fetches.size()==p.ops.size()&&!p.decoded_fetches.empty();
+    std::array<ShaderVec,64> r;
+    const uint64_t initial=prepared_issue&&prepared_fetch?p.initial_register_mask:UINT64_MAX;
+    // Dense/hand-written programs retain the original bulk zero path.
+    // Sparse decoded shaders initialize only possible live-in registers.
+    if(initial==UINT64_MAX)r={};
+    else {
+        uint32_t low=uint32_t(initial),high=uint32_t(initial>>32);
+        while(low){const auto bit=unsigned(__builtin_ctz(low));r[bit]={};low&=low-1;}
+        while(high){const auto bit=unsigned(__builtin_ctz(high));r[bit+32]={};high&=high-1;}
+    }
     if(p.vertex)r[0][0]=float(vertex_index);
     else if(in)for(unsigned j=0;j<16;++j)if(p.input_read_mask&(1u<<j))r[j]=(*in)[j];
     ShaderResult result;
@@ -274,8 +313,6 @@ ShaderResult execute_program(const ShaderProgram& p,const ShaderBindings& bindin
     int address=0;
     uint32_t last_index=0,last_slot=0,last_stride=0;
     float previous=0;
-    const bool prepared_issue=p.decoded_issues.size()==p.ops.size()&&!p.decoded_issues.empty();
-    const bool prepared_fetch=p.decoded_fetches.size()==p.ops.size()&&!p.decoded_fetches.empty();
     auto constant=[&](int n,unsigned c){return n>=0&&n<512?u.values[unsigned(n)][c]:0.f;};
     for(const auto& clause:p.clauses){
         unsigned kind=clause.kind&3;bool cond=(clause.kind&4)!=0;

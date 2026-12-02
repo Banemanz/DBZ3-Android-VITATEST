@@ -96,17 +96,101 @@ void plane_parity(){
                 }
                 check(t.rgba[size_t(y)*w+x]==want,"R8/RG8 plane oracle");++pixels;
             }
+            check(linear_plane_cacheable(f)&&linear_plane_matches(f,raw,extent,t),"canonical plane initial equality");
+            check(!linear_plane_matches(f,raw,extent-1,t),"canonical plane extent guard");
             auto p=compact_profile(f);
+            std::shared_ptr<const Texture> compact;
             if(p){
-                certify_compact_profiles(1u<<unsigned(*p));auto compact=read_texture_for_gpu(ring,f);
+                certify_compact_profiles(1u<<unsigned(*p));compact=read_texture_for_gpu(ring,f);
                 check(!compact->cpu_resident(),"compact delayed CPU storage");
-                check(compact->pixels()==t.pixels(),"compact full materialization parity");
+                check(linear_plane_matches(f,raw,extent,*compact)&&!compact->cpu_resident(),"packed canonical no materialization");
                 certify_compact_profiles(0);
+            }
+            auto match=[&](bool want){
+                check(linear_plane_matches(f,raw,extent,t)==want,"canonical plane mutation parity");
+                if(compact)check(linear_plane_matches(f,raw,extent,*compact)==want,"compact canonical mutation parity");
+            };
+            constexpr unsigned xors[]={0,1,3,2};
+            for(unsigned j=0;j<unit;++j){
+                bool visible=false;
+                for(unsigned c=0;c<4;++c){
+                    const unsigned lane=(swizzle>>(3*c))&7;
+                    visible|=lane<4&&(unit==2&&lane!=0?1u:0u)==j;
+                }
+                const auto at=((h+oy-1)*stride+(w+ox-1)*unit+j)^xors[endian];
+                raw[at]^=1;match(!visible);raw[at]^=1;
+            }
+            if(h>1){
+                // A full aligned padding word is not any logical plane lane.
+                const auto pad=((w+ox)*unit+3)&~3u;
+                if(pad<stride){raw[oy*stride+pad]^=1;match(true);raw[oy*stride+pad]^=1;}
+            }
+            if(compact){
+                check(!compact->cpu_resident(),"canonical checks preserved compact owner");
+                check(compact->pixels()==t.pixels(),"compact full materialization parity");
+                check(linear_plane_matches(f,raw,extent,*compact),"materialized compact canonical equality");
+            }
+            // Compare raw content using the new row path against an
+            // independently enumerated endian-byte oracle.
+            std::vector<uint8_t> copy(raw,raw+extent);
+            check(texture_bytes_equal(f,raw,copy.data(),extent),"linear raw equality");
+            for(unsigned j=0;j<unit;++j){
+                const auto at=((h+oy-1)*stride+(w+ox-1)*unit+j)^xors[endian];
+                copy[at]^=1;check(!texture_bytes_equal(f,raw,copy.data(),extent),"linear raw visible mutation");copy[at]^=1;
+            }
+            if(h>1){
+                const auto pad=((w+ox)*unit+3)&~3u;
+                if(pad<stride){copy[oy*stride+pad]^=1;check(texture_bytes_equal(f,raw,copy.data(),extent),"linear raw padding");}
             }
             ++tests;
         }
     }
     std::printf("M75 planar transport: %u layouts, %zu independently checked pixels, packed compact materialization PASS\n",tests,pixels);
+}
+void plane_cache_pressure(){
+    constexpr unsigned frames=24,requests=4;
+    for(bool packed:{false,true}){
+        GuestMemory mem(8*1024*1024);PhysicalArena arena(mem);GpuRing ring(mem,arena);
+        auto base=arena.allocate(2*1024*1024,0x20000004,0,0x1fffffff,4096);
+        check(base!=0,"movie cache arena");
+        XenosDrawBridge bridge;
+        std::array<TextureFetch,3> planes{};
+        std::array<uint32_t,3> extents{};
+        auto physical=arena.physical_address(base);
+        for(unsigned i=0;i<3;++i){
+            auto& f=planes[i];f.width=i?480:960;f.height=i?360:720;f.pitch=f.width;
+            f.physical=physical;f.format=TextureFormat::r8;f.swizzle=0xa00;
+            extents[i]=texture_extent(f);physical+=(extents[i]+4095)&~4095u;
+        }
+        auto profile=compact_profile(planes[0]);check(bool(profile),"movie compact profile");
+        certify_compact_profiles(packed?1u<<unsigned(*profile):0);
+        std::array<std::shared_ptr<const Texture>,3> first;
+        size_t saved=0;
+        for(unsigned frame=0;frame<frames;++frame)for(unsigned i=0;i<3;++i){
+            auto* raw=ring.physical_write(planes[i].physical,extents[i]);
+            std::memset(raw,frame*7+i,extents[i]);
+            auto image=bridge.scanout(ring,planes[i]);
+            if(!frame)first[i]=image;
+            check(image->cpu_resident()!=packed,"movie cache native representation");
+            for(unsigned n=1;n<requests;++n){
+                // Real guest pitch has unused bytes to the right of each row.
+                raw[planes[i].width]^=uint8_t(n);
+                check(bridge.scanout(ring,planes[i])==image,"changing movie frame repeated binds remain exact");
+            }
+            const uint32_t v=frame*7+i,want=0xff000000u|v|(v<<8)|(v<<16);
+            if(!packed)check(image->pixels().back()==want,"movie cache final pixel");
+            saved+=extents[i];
+        }
+        check(bridge.texture_decodes()==frames*3&&bridge.canonical_texture_hits()==frames*3*(requests-1),"movie frame decode count");
+        check(bridge.canonical_texture_bytes_saved()==saved,"movie duplicate bytes eliminated");
+        for(unsigned i=0;i<3;++i){
+            const uint32_t want=0xff000000u|i|(i<<8)|(i<<16);
+            check(first[i]->pixels().front()==want&&first[i]->pixels().back()==want,"retained movie generation immutable");
+        }
+        certify_compact_profiles(0);
+        std::printf("M76 MOVIE CACHE %s: %u decodes / %u exact repeat hits, %zu duplicate guest bytes not copied\n",
+            packed?"packed":"expanded",frames*3,frames*3*(requests-1),saved);
+    }
 }
 void pressure(){
     // 24 x 512x256 32-bit textures: 12 MiB decoded, 24 MiB with raw
@@ -163,4 +247,4 @@ void pressure(){
         frames,count,baseline.first,count,count*(frames-1),size_t(count)*bytes,bridge.canonical_texture_bytes_saved(),(long long)baseline.second,(long long)elapsed);
 }
 }
-int main(){parity();plane_parity();pressure();}
+int main(){parity();plane_parity();plane_cache_pressure();pressure();}

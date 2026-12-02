@@ -353,6 +353,8 @@ bool native_color_independent(const Frame&,uint32_t width,uint32_t height) noexc
 // A bounded shared three-lane worker pool. Callers supply immutable inputs
 // and disjoint outputs; completion (including exceptions) before return.
 void native_parallel_ranges(size_t count,size_t minimum,const std::function<void(size_t,size_t)>&);
+// Stable lane 0..2 allows per-worker private scratch; fallback is lane 0.
+void native_parallel_ranges_indexed(size_t count,size_t minimum,const std::function<void(unsigned,size_t,size_t)>&);
 // Independent proof that old depth AND stencil cannot affect the result.
 bool fully_overwrites_depth_stencil(const Frame&) noexcept;
 struct PlaneClear {uint32_t rgba;float depth;uint8_t stencil;};

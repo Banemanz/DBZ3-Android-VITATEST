@@ -338,4 +338,39 @@ void parallel_ranges(){
     }
     check(exact,"odd-sized parallel scanout and padding parity");
 }
-int main(int argc,char** argv){blocker();kickoff();scaled_color();immutable_copy_and_seed();parallel_ranges();replay(argc>1?argv[1]:nullptr);std::cout<<count<<" native replay/blocker checks passed\n";}
+void draw_runs(){
+    // Same ordered triangles with overlapping alpha layers, independent
+    // reference rendering before and after coalescing.
+    constexpr unsigned w=96,h=64;
+    Frame f=clear_frame(0xff375178);
+    for(unsigned i=0;i<64;++i){
+        auto layer=clear_frame(0x40312416u+i*0x00030102u);
+        for(auto& v:layer.vertices){v.x=v.x*.58f+float(i%7)*.05f;v.y=v.y*.48f+float(i%5)*.05f;}
+        auto d=layer.draws.front();d.first=f.indices.size();d.blend=Blend::alpha;
+        for(auto index:layer.indices)f.indices.push_back(uint16_t(index+f.vertices.size()));
+        f.vertices.insert(f.vertices.end(),layer.vertices.begin(),layer.vertices.end());f.draws.push_back(d);
+    }
+    auto runs=native_draw_runs(f,true);
+    check(runs.size()==2&&runs[1].count==384,"64 ordered draw calls -> one run");
+    Frame merged=f;merged.draws.clear();
+    for(const auto& run:runs){auto d=f.draws[run.draw];d.count=run.count;merged.draws.push_back(d);}
+    ReferenceSurface before,after;reference_submit(f,before,w,h,false);reference_submit(merged,after,w,h,false);
+    check(before.color.rgba==after.color.rgba,"draw-run overlapping color exactness");
+    check(native_draw_runs(f,false).size()==f.draws.size(),"disabled GPU gate no merging");
+    const auto base=f.draws[1];
+    auto reject=[&](Draw d){check(!native_mergeable_draws(base,d),"incompatible draw state rejected");};
+    auto d=base;d.depth_write=true;reject(d);d=base;d.depth=Depth::less;reject(d);
+    d=base;d.color_mask=7;reject(d);d=base;d.filter=Filter::linear;reject(d);
+    d=base;d.texture_slot=1;reject(d);d=base;d.transform[1]=-0.f;reject(d);
+    d=base;d.blend=Blend::opaque;reject(d);d=base;d.scissor=Scissor{0,0,w,h};reject(d);
+    d=base;d.stencil_front.reference=1;reject(d);d=base;d.viewport=default_viewport(w,h);reject(d);
+    d=base;d.texture_poly[3][1]=.5f;reject(d);d=base;d.alpha_test=Depth::greater;reject(d);
+    d=base;d.programmable=std::make_shared<ProgrammableDraw>();reject(d);
+    Frame long_run;long_run.indices.resize(65538);d=base;d.first=0;d.count=65532;
+    long_run.draws.push_back(d);d.first=d.count;d.count=6;long_run.draws.push_back(d);
+    check(native_draw_runs(long_run,true).size()==2,"bounded SDK call count");
+    long_run.indices.resize(24);d=base;d.first=0;d.count=6;long_run.draws={d};d.first=12;
+    long_run.draws.push_back(d);check(native_draw_runs(long_run,true).size()==2,"no merge across disjoint ranges");
+    std::cout<<"M76 FIXED DRAW RUNS: 64 adjacent overlapping alpha draws -> 1 run, exact reference pixels and state/range rejection passed\n";
+}
+int main(int argc,char** argv){blocker();kickoff();scaled_color();immutable_copy_and_seed();parallel_ranges();draw_runs();replay(argc>1?argv[1]:nullptr);std::cout<<count<<" native replay/blocker checks passed\n";}

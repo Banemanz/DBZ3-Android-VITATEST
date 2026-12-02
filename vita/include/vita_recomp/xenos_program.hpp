@@ -57,6 +57,9 @@ struct ShaderProgram {
     uint16_t varying_mask=0;
     // Conservative mask of interpolators possibly read before a guaranteed full overwrite.
     uint16_t input_read_mask=0xffff;
+    // Registers whose original zero/interpolator contents can be read.
+    // Hand-built programs default to the complete initialized bank.
+    uint64_t initial_register_mask=UINT64_MAX;
     std::bitset<96> vertex_slots;
     uint32_t texture_mask=0;
     // Conservative dependencies for fragment-plan specialization. Full

@@ -58,6 +58,12 @@ bool texture_bytes_equal(const TextureFetch&,const uint8_t*,const uint8_t*,size_
 // as the exact cache key, eliminating the duplicate guest-byte snapshot.
 bool linear_rgba_cacheable(const TextureFetch&) noexcept;
 bool linear_rgba_matches(const TextureFetch&,const uint8_t*,size_t extent,const Texture&);
+// R8/RG8 snapshots reuse either the packed immutable payload or its
+// exact expanded pixels. Neither representation needs a second raw copy.
+// The image MUST be an immutable result of decoding this same descriptor;
+// representative output lanes are sufficient only under that provenance.
+bool linear_plane_cacheable(const TextureFetch&) noexcept;
+bool linear_plane_matches(const TextureFetch&,const uint8_t*,size_t extent,const Texture&);
 // Texture ingestion profiles represent only exact, directly sampleable GXM
 // layouts. A renderer certifies each profile independently before guest use.
 enum class CompactProfile:uint8_t {

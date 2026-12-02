@@ -382,6 +382,24 @@ bool texture_bytes_equal(const TextureFetch& f,const uint8_t* a,const uint8_t* b
     if(!a||!b)return false;
     const auto [cols,rows,unit,pitch_blocks,row_bytes,span,ox,oy]=layout(f);
     if(extent!=span)return false;
+    // Linear rows begin on word boundaries. Compare full endian words
+    // directly, then only the addressed lanes in the final partial word.
+    // This avoids rereading a whole changing movie plane and millions of
+    // tiny memcmp calls when an otherwise identical texture has padding.
+    if(!f.tiled){
+        const size_t count=size_t(cols)*unit;
+        const unsigned lane=endian_xor[f.endian];
+        for(unsigned y=0;y<rows;++y){
+            const size_t at=size_t(y+oy)*row_bytes+size_t(ox)*unit;
+            if(!lane){if(std::memcmp(a+at,b+at,count))return false;continue;}
+            size_t i=0;
+            for(;i<count&&((at+i)&3);++i)if(a[(at+i)^lane]!=b[(at+i)^lane])return false;
+            const size_t whole=(count-i)&~size_t(3);
+            if(whole&&std::memcmp(a+at+i,b+at+i,whole))return false;
+            for(i+=whole;i<count;++i)if(a[(at+i)^lane]!=b[(at+i)^lane])return false;
+        }
+        return true;
+    }
     if(!std::memcmp(a,b,extent))return true;
     // An unrelated guest write to alignment padding must not cause
     // another untile, decode, allocation, and GPU upload. Endian lanes
@@ -472,6 +490,64 @@ std::shared_ptr<const CompactTexture> compact_texture(const Texture& t) noexcept
     std::lock_guard lock(compact_mutex);
     for(const auto& i:compact_registry)if(i.owner.lock()==t.deferred)return i.data.lock();
     return {};
+}
+bool linear_plane_cacheable(const TextureFetch& f) noexcept{
+    if(f.unbound||f.tiled||(f.format!=TextureFormat::r8&&f.format!=TextureFormat::rg8)||f.endian>3)return false;
+    for(unsigned c=0;c<4;++c)if(((f.swizzle>>(3*c))&7)>5)return false;
+    return true;
+}
+bool linear_plane_matches(const TextureFetch& f,const uint8_t* raw,size_t extent,const Texture& image){
+    if(!raw||!linear_plane_cacheable(f)||image.depth24||
+       image.width!=f.width||image.height!=f.height||image.pixel_count()!=size_t(f.width)*f.height)return false;
+    const auto [cols,rows,unit,pitch_blocks,row_bytes,span,ox,oy]=layout(f);
+    if(extent!=span)return false;
+    // Determine a representative output lane for each sampled channel.
+    // If a channel is invisible (swizzle constant/other channel), its
+    // guest bytes cannot change this immutable image's sampled pixels.
+    unsigned output[2]={4,4};
+    for(unsigned c=0;c<4;++c){
+        const unsigned v=(f.swizzle>>(3*c))&7;
+        if(v<4)output[unit==2&&v!=0?1:0]=c;
+    }
+    const unsigned lane=endian_xor[f.endian];
+    auto packed=compact_texture(image);
+    if(packed){
+        if(packed->format!=f.format||packed->width!=f.width||packed->height!=f.height||
+           packed->force_alpha||packed->swizzle!=f.swizzle||packed->pitch<size_t(cols)*unit||
+           uint64_t(packed->pitch)*(rows-1)+size_t(cols)*unit>packed->bytes.size())return false;
+    }else if(!image.cpu_resident())return false;
+    const uint32_t* pixels=packed?nullptr:image.pixels().data();
+    for(unsigned y=0;y<rows;++y){
+        const size_t at=size_t(y+oy)*row_bytes+size_t(ox)*unit;
+        const uint8_t* src=raw+at;
+        const uint8_t* expected=packed?packed->bytes.data()+size_t(y)*packed->pitch:nullptr;
+        const uint32_t* rgba=pixels?pixels+size_t(y)*cols:nullptr;
+        if(output[0]==4&&(unit==1||output[1]==4))continue;
+        if(expected&&!lane&&output[0]!=4&&(unit==1||output[1]!=4)){
+            if(std::memcmp(src,expected,size_t(cols)*unit))return false;
+            continue;
+        }
+        size_t x=0;
+#if VITA_RGBA_NEON && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        if(!lane&&!expected)for(;x+16<=cols;x+=16){
+            const auto dst=VITA_NEON(vld4q_u8)(reinterpret_cast<const uint8_t*>(rgba+x));
+            auto matching=VITA_NEON(vdupq_n_u8)(255);
+            if(unit==1)matching=VITA_NEON(vceqq_u8)(VITA_NEON(vld1q_u8)(src+x),dst.val[output[0]]);
+            else{
+                const auto rg=VITA_NEON(vld2q_u8)(src+x*2);
+                for(unsigned j=0;j<2;++j)if(output[j]!=4)
+                    matching=VITA_NEON(vandq_u8)(matching,VITA_NEON(vceqq_u8)(rg.val[j],dst.val[output[j]]));
+            }
+            const auto bits=VITA_NEON(vreinterpretq_u64_u8)(matching);
+            if(VITA_NEON(vgetq_lane_u64)(bits,0)!=UINT64_MAX||VITA_NEON(vgetq_lane_u64)(bits,1)!=UINT64_MAX)return false;
+        }
+#endif
+        for(;x<cols;++x)for(unsigned j=0;j<unit;++j)if(output[j]!=4){
+            const uint8_t b=expected?expected[x*unit+j]:uint8_t(rgba[x]>>(8*output[j]));
+            if(raw[(at+x*unit+j)^lane]!=b)return false;
+        }
+    }
+    return true;
 }
 std::shared_ptr<const Texture> read_texture_for_gpu(const GpuRing& ring,const TextureFetch& f){
     auto profile=compact_profile(f);

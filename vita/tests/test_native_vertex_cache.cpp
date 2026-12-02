@@ -55,7 +55,7 @@ int main(){
     NativeVertexCache::Witness invalid;invalid.record(0,{uint32_t(large.size()),4});
     c.remember_witness(key,vertices,std::move(invalid));assert(!c.lookup(key));
     NativeVertexCache::Witness excessive;
-    for(unsigned i=0;i<2049;++i)excessive.record(0,{64,4});
+    for(unsigned i=0;i<=NativeVertexCache::max_reads;++i)excessive.record(0,{64,4});
     assert(!excessive.valid);c.remember_witness(key,vertices,std::move(excessive));assert(!c.lookup(key));
     std::puts("VERTEX WITNESS: 20 exact merged bytes of a 2 MiB stream; referenced mutation, descriptor, uniform and overflow rejection PASS");
     MovieBufferQueue<3> q;std::array<unsigned,3> frame{};

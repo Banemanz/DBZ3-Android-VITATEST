@@ -194,18 +194,21 @@ void quad(Frame& f,float x,float y,float w,float h,float z,uint32_t c,Material m
     f.draws.push_back({first,6,m,b,depth});
 }
 }
-void native_parallel_ranges(size_t count,size_t minimum,const std::function<void(size_t,size_t)>& job){
+void native_parallel_ranges_indexed(size_t count,size_t minimum,const std::function<void(unsigned,size_t,size_t)>& job){
     if(!count)return;
     if(count>=minimum&&count>=3)if(auto* pool=raster_pool()){
         pool->run([&](unsigned lane){
             const auto q=count/3,r=count%3;
             const auto first=q*lane+std::min<size_t>(lane,r);
             const auto last=first+q+(lane<r);
-            job(first,last);
+            job(lane,first,last);
         });
         return;
     }
-    job(0,count);
+    job(0,0,count);
+}
+void native_parallel_ranges(size_t count,size_t minimum,const std::function<void(size_t,size_t)>& job){
+    native_parallel_ranges_indexed(count,minimum,[&](unsigned,size_t first,size_t last){job(first,last);});
 }
 unsigned choose_color_slot(const std::array<ColorSlot,3>& slots,unsigned current,bool restore){
     if(current>=slots.size()||slots[current]==ColorSlot::vacant)

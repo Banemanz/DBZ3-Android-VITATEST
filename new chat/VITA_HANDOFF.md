@@ -2429,3 +2429,8 @@ Read [M62_AOT_WINDOWS_GXM_COMPLETION_AND_SHADER_PACKING.md](M62_AOT_WINDOWS_GXM_
 ## M63 continuation (2026-12-01)
 
 Read [M63_MESH_DMA_CACHE_AND_DEPTH_RESTORATION.md](M63_MESH_DMA_CACHE_AND_DEPTH_RESTORATION.md) first. Corrected logged model DMA rejection at U16 halfword alignment; broadened whole-AOT memory windows; protected exact texture cache and bounded eviction history; native depth-only shader lowering, masked blends and gated sparse rectangle depth restoration; synthetic destination-layer probe. M62's later phase is native, not CPU raster: 40 decodes/present and repeated full GXM waits. No M63 device FPS or actual model/UI claim. Private binaries never committed.
+
+
+## M67 continuation (2026-12-02)
+
+Read [M67_FIXED_FLIGHTS_AND_PRIVATE_RECOVERY.md](M67_FIXED_FLIGHTS_AND_PRIVATE_RECOVERY.md). Source-only CI recovery restored pinned dependencies; private owner-local AOT rebuild uses the same generated inventory and M63 whole-corpus optimizations. Independent bounded fixed-to-fixed GXM flight streams and separate attachment-preservation startup gate. Host policy fixture and ARM compile check pass; no actual title FPS claim. Keep private AOT/SDK caches out of git.

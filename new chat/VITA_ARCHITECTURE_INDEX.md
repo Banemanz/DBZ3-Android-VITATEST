@@ -1,6 +1,8 @@
-# Vita native architecture: source-of-truth index (M74)
+# Vita native architecture: source-of-truth index (M75)
 
 Read this before rediscovering the stack.
+
+**M75:** [M75_HOT_AOT_VERTEX_WITNESS_AND_MOVIE_PLANES.md](M75_HOT_AOT_VERTEX_WITNESS_AND_MOVIE_PLANES.md) — Cortex-A9 checkpoint ABI, cached dispatch, native recursive lock, exact vertex-fetch witnesses, real movie plane NEON and split sampler device gates.
 
 **M74:** [M74_PACKED_MEMORY_NATIVE_COPY_AND_REPLAY.md](M74_PACKED_MEMORY_NATIVE_COPY_AND_REPLAY.md) — compact ARMv7 page ABI, update-address stream lowering, broader native D3D submission, full-plane copy forwarding, exact seeded pass reuse and cinematic gate.
 

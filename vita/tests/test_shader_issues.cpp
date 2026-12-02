@@ -1,5 +1,6 @@
 #include "vita_recomp/xenos_program.hpp"
 #include "vita_recomp/xenos_fetch.hpp"
+#include "vita_recomp/native_vertex_cache.hpp"
 #include "vita_recomp/render_core.hpp"
 #include <cmath>
 #include <cstring>
@@ -90,6 +91,45 @@ void fetch_cases(){
     }
     std::printf("M61 shader fetch: %u full/mini/fragment execution and independent operand checks PASS\n",cases);
 }
+void witness_cases(){
+    // Real decoded full + mini vertex fetch, two nonoverlapping
+    // portions of a large backing stream; not a mock fetch witness.
+    const auto words=std::make_shared<const std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+        1u|(3u<<12)|(5u<<16),0x2000u,0u,
+        (1u<<12)|(1u<<19),0x688u|(57u<<16),8u,
+        (2u<<12)|(1u<<19),0x688u|(38u<<16)|(1u<<30),4u<<8,
+        62u|0x8000u|(15u<<16)|(50u<<26),0,(2u<<16)|(2u<<8)|(2u<<24)|(3u<<30)});
+    std::string reason;auto shader=decode_program(words,true,reason);check(bool(shader));
+    std::vector<uint8_t> bytes(2*1024*1024);
+    std::vector<uint32_t> indices{1,17,49,64};
+    ShaderUniforms uniforms;
+    VertexFetch desc{0x100000,uint32_t(bytes.size()),0};
+    std::vector<NativeVertexCache::Stream> streams{{0,desc,bytes.data()}};
+    NativeVertexCache cache;NativeVertexCache::Witness witness;
+    struct State {VertexFetch desc;const uint8_t* data;NativeVertexCache::Witness* witness;};
+    State state{desc,bytes.data(),&witness};
+    auto fetch=+[](const void* opaque,unsigned slot,uint32_t index,uint32_t stride,int32_t off,uint32_t fmt,uint8_t conv,int8_t exp){
+        auto& s=*static_cast<const State*>(opaque);VertexFetchSpan span;
+        auto v=read_vertex_fetch_bytes(s.data,s.desc,index,stride,off,fmt,0x688,conv,exp,&span);
+        if(s.witness)s.witness->record(slot,span);
+        return v;
+    };
+    for(unsigned idx:indices)for(unsigned w=0;w<8;++w){float x=float(idx+w+1);std::memcpy(bytes.data()+idx*32+w*4,&x,4);}
+    NativeVertexCache::Key key{shader,uniforms,indices,streams,{},{}};
+    std::vector<ShaderVertex> expected;
+    for(auto idx:indices)expected.push_back(execute_program(*shader,ShaderBindings{&uniforms,&state,fetch},idx).vertex);
+    check(witness.reads.size()==8);cache.remember_witness(key,expected,std::move(witness));state.witness=nullptr;
+    check(cache.witness_entries==1&&cache.witness_bytes>0&&cache.witness_bytes<=128);
+    for(unsigned n=0;n<256;++n){
+        bytes[100000+n]^=1;auto got=cache.lookup(key);check(got&&got->size()==expected.size());
+        for(unsigned i=0;i<indices.size();++i){
+            const auto v=execute_program(*shader,ShaderBindings{&uniforms,&state,fetch},indices[i]).vertex;
+            check(std::memcmp(&v,&(*got)[i],sizeof(ShaderVertex))==0);
+        }
+    }
+    bytes[indices[1]*32+16]^=1;check(!cache.lookup(key));
+    std::puts("M75 real shader witness: 256 changing unrelated writes, 1024 independent executions and visible mutation rejection PASS");
+}
 void scalar_liveness_cases(){
     // PS defined unconditionally, optionally overwritten under a guest
     // boolean and per-instruction predicate, then used in an export.
@@ -162,7 +202,7 @@ void float_fetch_cases(){
 }
 }
 int main(){
-    fetch_cases();float_fetch_cases();scalar_liveness_cases();vertex_simd_cases();
+    fetch_cases();witness_cases();float_fetch_cases();scalar_liveness_cases();vertex_simd_cases();
     std::mt19937 rng(1968);unsigned cases=0;
     for(bool vertex:{false,true}){
         for(unsigned n=0;n<256;++n){

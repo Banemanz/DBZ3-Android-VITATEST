@@ -66,6 +66,48 @@ void parity(){
     check(render_storage_range(small.data(),small.size(),base,capacity)&&capacity>=64*1024,"compact gate mapped storage");
     std::printf("M61 linear RGBA: %u layouts, %zu independently checked pixels; padded rows, tails, mutations and pool probe PASS\n",trials,pixels);
 }
+void plane_parity(){
+    GuestMemory mem(8*1024*1024);PhysicalArena arena(mem);GpuRing ring(mem,arena);
+    auto address=arena.allocate(2*1024*1024,0x20000004,0,0x1fffffff,4096);
+    check(address!=0,"plane arena");
+    std::mt19937 rng(0x7501);size_t pixels=0;unsigned tests=0;
+    for(unsigned unit:{1u,2u})for(unsigned w:{1u,15u,16u,17u,31u,65u,480u,960u}){
+        unsigned h=w>=480?(w==960?720:360):3;
+        for(unsigned endian=0;endian<(w>=480?1u:4u);++endian)
+        for(unsigned swizzle:{0xa00u,0x688u,0x924u,0xb21u,0x209u,0x000u,0xa08u,0x2d3u}){
+            TextureFetch f{};f.physical=arena.physical_address(address);
+            f.width=w;f.height=h;f.pitch=w+32;f.endian=endian;f.swizzle=swizzle;
+            f.format=unit==1?TextureFormat::r8:TextureFormat::rg8;
+            f.packed=w<=16&&bool(tests&1);
+            const unsigned ox=f.packed&&w<=h?16:0,oy=f.packed&&w>h?16:0;
+            const unsigned stride=((((f.pitch+31)&~31u)*unit)+255)&~255u;
+            size_t extent=texture_extent(f);
+            auto* raw=ring.physical_write(f.physical,extent);
+            for(size_t i=0;i<extent;++i)raw[i]=uint8_t(rng());
+            auto t=read_texture(ring,f);
+            for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x){
+                constexpr unsigned xors[]={0,1,3,2};
+                size_t at=size_t(y+oy)*stride+(x+ox)*unit;
+                uint32_t want=0;
+                for(unsigned c=0;c<4;++c){
+                    unsigned lane=(swizzle>>(3*c))&7;
+                    unsigned off=unit==2&&lane!=0?1:0;
+                    want|=uint32_t(lane<4?raw[(at+off)^xors[endian]]:lane==5?255:0)<<(c*8);
+                }
+                check(t.rgba[size_t(y)*w+x]==want,"R8/RG8 plane oracle");++pixels;
+            }
+            auto p=compact_profile(f);
+            if(p){
+                certify_compact_profiles(1u<<unsigned(*p));auto compact=read_texture_for_gpu(ring,f);
+                check(!compact->cpu_resident(),"compact delayed CPU storage");
+                check(compact->pixels()==t.pixels(),"compact full materialization parity");
+                certify_compact_profiles(0);
+            }
+            ++tests;
+        }
+    }
+    std::printf("M75 planar transport: %u layouts, %zu independently checked pixels, packed compact materialization PASS\n",tests,pixels);
+}
 void pressure(){
     // 24 x 512x256 32-bit textures: 12 MiB decoded, 24 MiB with raw
     // duplicates. Replay 30 full cycles, resembling late-load churn.
@@ -121,4 +163,4 @@ void pressure(){
         frames,count,baseline.first,count,count*(frames-1),size_t(count)*bytes,bridge.canonical_texture_bytes_saved(),(long long)baseline.second,(long long)elapsed);
 }
 }
-int main(){parity();pressure();}
+int main(){parity();plane_parity();pressure();}

@@ -105,7 +105,13 @@ public:
     bool mmio_write(uint32_t a,unsigned n,uint64_t v){return mm_write(this,a,n,v);}
 private:
     static constexpr uint32_t register_count=0x8000;
-    struct Registers {std::array<uint32_t,register_count> value{};std::bitset<register_count> valid{};};
+    struct Registers {
+        std::array<uint32_t,register_count> value{};
+        std::bitset<register_count> valid{};
+        // Bounded upload staging. Immutable shader objects are allocated
+        // only on an actual new byte sequence, not every IM_LOAD packet.
+        std::array<uint32_t,4096> shader_scratch{};
+    };
     struct Stream {uint32_t address,words,cursor;};
     GuestMemory& memory_;PhysicalArena& physical_;
     std::unique_ptr<Registers> regs_;

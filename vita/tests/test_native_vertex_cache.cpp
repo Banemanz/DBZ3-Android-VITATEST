@@ -36,6 +36,28 @@ int main(){
     u.booleans[1]|=4;assert(!c.lookup(key));
     static_program->static_uniform_dependencies=false;assert(!c.lookup(key));
     std::printf("VERTEX CACHE: 480 repeated meshes -> %zu vertex evaluations avoided; changed bytes, constants, indices, endian and viewport rejected\n",c.vertices_avoided);
+    c.clear();key.program=program;u={};key.viewport={};
+    std::vector<uint8_t> large(2*1024*1024,0x57);
+    resources[0]={0,{0x20000,uint32_t(large.size()),0},large.data()};
+    indices.resize(4);vertices.resize(4);
+    assert(!c.admissible(key)&&c.witness_admissible(key));
+    NativeVertexCache::Witness partial;
+    partial.record(0,{64,8});partial.record(0,{68,12});
+    partial.record(0,{1020,4});c.remember_witness(key,vertices,std::move(partial));
+    assert(c.witness_entries==1&&c.witness_bytes==20&&c.lookup(key));
+    large[500000]^=1;assert(c.lookup(key));
+    for(unsigned i:{64u,65u,67u,68u,79u,1020u,1023u}){
+        large[i]^=1;assert(!c.lookup(key));large[i]^=1;
+    }
+    u.values[511][3]=1;assert(!c.lookup(key));u.values[511][3]=0;
+    resources[0].desc.physical+=4;assert(!c.lookup(key));resources[0].desc.physical-=4;
+    c.clear();
+    NativeVertexCache::Witness invalid;invalid.record(0,{uint32_t(large.size()),4});
+    c.remember_witness(key,vertices,std::move(invalid));assert(!c.lookup(key));
+    NativeVertexCache::Witness excessive;
+    for(unsigned i=0;i<2049;++i)excessive.record(0,{64,4});
+    assert(!excessive.valid);c.remember_witness(key,vertices,std::move(excessive));assert(!c.lookup(key));
+    std::puts("VERTEX WITNESS: 20 exact merged bytes of a 2 MiB stream; referenced mutation, descriptor, uniform and overflow rejection PASS");
     MovieBufferQueue<3> q;std::array<unsigned,3> frame{};
     std::thread producer([&]{for(unsigned i=0;i<480;++i){auto slot=q.acquire();assert(slot);frame[*slot]=i;assert(q.publish(*slot));}q.finish();});
     std::optional<unsigned> displayed;unsigned n=0;

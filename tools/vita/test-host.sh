@@ -90,6 +90,8 @@ fi
 # root boundaries, unaligned targets and transactional install/extend.
 "$CXX" "${FLAGS[@]}" vita/tests/test_dispatch_index.cpp vita/src/guest_memory.cpp -o "$OUT/test-dispatch-index"
 "$OUT/test-dispatch-index"
+"$CXX" "${FLAGS[@]}" vita/tests/test_global_lock.cpp -o "$OUT/test-global-lock"
+"$OUT/test-global-lock"
 # Decode vertex/fragment ALU operands once; compare bitwise against
 # dynamic issue decoding for diverse source/relative address encodings.
 "$CXX" "${FLAGS[@]}" "${OBJECTS[@]}" vita/tests/test_shader_issues.cpp "${CODEC_LIBS[@]}" -o "$OUT/test-shader-issues"

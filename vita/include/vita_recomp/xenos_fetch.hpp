@@ -80,9 +80,10 @@ std::shared_ptr<const Texture> make_compact_texture(std::shared_ptr<const Compac
 std::shared_ptr<const CompactTexture> compact_texture(const Texture&) noexcept;
 std::shared_ptr<const Texture> read_texture_for_gpu(const GpuRing&,const TextureFetch&);
 Texture read_texture(const GpuRing&,const TextureFetch&);
+struct VertexFetchSpan {uint32_t offset=0,bytes=0;};
 std::array<float,4> read_vertex_fetch_bytes(const uint8_t* data,const VertexFetch&,uint32_t index,
                                            uint32_t stride,int32_t offset,uint32_t format,uint32_t swizzle,
-                                           uint8_t conversion=0,int8_t exponent=0);
+                                           uint8_t conversion=0,int8_t exponent=0,VertexFetchSpan* observed=nullptr);
 std::array<float,4> read_vertex_fetch(const GpuRing&,const VertexFetch&,uint32_t index,
                                      uint32_t stride,int32_t offset,uint32_t format,uint32_t swizzle,
                                            uint8_t conversion=0,int8_t exponent=0);

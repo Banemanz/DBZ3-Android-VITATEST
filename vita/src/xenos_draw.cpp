@@ -382,15 +382,24 @@ bool XenosDrawBridge::draw_programmable(const GpuRing& ring,const GpuRing::DrawP
         prog->varying_mask=vs->varying_mask;
         prog->first_vertex=uint32_t(frame_.vertices.size());
         struct Stream{VertexFetch desc{};const uint8_t* bytes=nullptr;};
-        std::array<Stream,96> streams{};
+        struct StreamSet {
+            std::array<Stream,96> slots{};
+            NativeVertexCache::Witness* witness=nullptr;
+        } streamset;
+        auto& streams=streamset.slots;
         for(unsigned j=0;j<96;++j)if(vs->vertex_slots.test(j)){
             auto f=vertex_fetch(ring,j);streams[j]={f,ring.physical_read(f.physical,f.bytes)};
         }
         auto uniforms=shader_uniforms(ring,true);
-        ShaderBindings bindings{&uniforms,&streams,[](const void* ctx,unsigned slot,uint32_t idx,uint32_t stride,int32_t offset,uint32_t format,uint8_t conv,int8_t exp){
-            const auto& stream=static_cast<const std::array<Stream,96>*>(ctx)->at(slot);
+        ShaderBindings bindings{&uniforms,&streamset,[](const void* ctx,unsigned slot,uint32_t idx,uint32_t stride,int32_t offset,uint32_t format,uint8_t conv,int8_t exp){
+            const auto& all=*static_cast<const StreamSet*>(ctx);
+            const auto& stream=all.slots.at(slot);
             if(!stream.bytes)throw std::invalid_argument("unbound programmable vertex stream");
-            return read_vertex_fetch_bytes(stream.bytes,stream.desc,idx,stride,offset,format,0x688,conv,exp);
+            VertexFetchSpan observed;
+            auto result=read_vertex_fetch_bytes(stream.bytes,stream.desc,idx,stride,offset,format,0x688,conv,exp,
+                                                all.witness?&observed:nullptr);
+            if(all.witness)all.witness->record(slot,observed);
+            return result;
         },nullptr};
         const auto viewport=xenos_viewport(ring);
         const auto raster=viewport.raster(width_,height_);
@@ -447,11 +456,20 @@ bool XenosDrawBridge::draw_programmable(const GpuRing& ring,const GpuRing::DrawP
         const auto* cached=env_valid?vertex_cache_.lookup(key):nullptr;
         if(cached)verts=*cached;
         else{
-            native_parallel_ranges(unique.size(),threshold,run_vertices);
+            // Capture a bounded witness only on the calling thread. Larger
+            // batches retain the existing independent worker partition and
+            // whole-stream admission. Never mutate a shared witness from
+            // multiple vertex workers.
+            NativeVertexCache::Witness witness;
+            const bool trace=env_valid&&vertex_cache_.witness_admissible(key)&&unique.size()<threshold;
+            if(trace){streamset.witness=&witness;run_vertices(0,unique.size());streamset.witness=nullptr;}
+            else native_parallel_ranges(unique.size(),threshold,run_vertices);
             // Do not elide observable host FP-environment changes.
             std::fenv_t after{};
-            if(env_valid&&std::fegetenv(&after)==0&&!std::memcmp(&after,&key.environment,sizeof(after)))
-                try{vertex_cache_.remember(key,verts);}catch(const std::bad_alloc&){}
+            if(env_valid&&std::fegetenv(&after)==0&&!std::memcmp(&after,&key.environment,sizeof(after)))try{
+                if(trace&&witness.valid)vertex_cache_.remember_witness(key,verts,std::move(witness));
+                else vertex_cache_.remember(key,verts);
+            }catch(const std::bad_alloc&){}
         }
         std::vector<uint32_t> expanded;
         const bool line=packet.primitive==2||packet.primitive==3||packet.primitive==12;

@@ -539,15 +539,18 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
                 uint32_t size=word(2);
                 if(type>1||!size||size>4096||size%3)return unsupported();
                 if((op==0x27&&count!=2)||(op==0x2b&&count!=size+2))return unsupported();
-                auto code=std::make_shared<std::vector<uint32_t>>(size);
+                auto* code=regs_->shader_scratch.data();
                 if(op==0x27){
-                    pm4_ingest::be_words(physical_read(word(1)&~3u,size*4),code->data(),size);
-                }else copy_words(3,size,code->data());
-                if(!shaders_[type]||*shaders_[type]!=*code){
+                    pm4_ingest::be_words(physical_read(word(1)&~3u,size*4),code,size);
+                }else copy_words(3,size,code);
+                auto same=[&](const Shader& shader){
+                    return shader&&shader->size()==size&&std::equal(code,code+size,shader->begin());
+                };
+                if(!same(shaders_[type])){
                     auto& cache=shader_cache_[type];
-                    auto it=std::find_if(cache.begin(),cache.end(),[&](const Shader& s){return *s==*code;});
+                    auto it=std::find_if(cache.begin(),cache.end(),same);
                     if(it!=cache.end()){shaders_[type]=*it;cache.erase(it);}
-                    else shaders_[type]=std::move(code);
+                    else shaders_[type]=std::make_shared<const std::vector<uint32_t>>(code,code+size);
                     if(cache.size()>=32)cache.erase(cache.begin());
                     cache.push_back(shaders_[type]);
                 }

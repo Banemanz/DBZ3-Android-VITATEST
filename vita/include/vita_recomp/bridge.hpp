@@ -12,6 +12,17 @@ class KernelAbi;
 // Never add a guest address to that token.
 template<class Context> class alignas(32) Execution {
 public:
+    using Checkpoint=void (*)(KernelAbi&);
+    using SiteCheckpoint=void (*)(KernelAbi&,uint32_t);
+    static constexpr unsigned quantum=256;
+private:
+    // Every generated entry/backedge touches this word. Keep it at a
+    // short immediate offset, ahead of the multi-KiB memory directory;
+    // zero is the disabled sentinel. No pointer check on the hot path.
+    unsigned countdown_=0;
+    Checkpoint checkpoint_=nullptr;
+    SiteCheckpoint site_checkpoint_=nullptr;
+public:
     using Function = void (*)(Context&, uint8_t*);
     struct Mapping { uint32_t guest; Function host; };
     explicit Execution(size_t memory_budget) : memory(memory_budget) {}
@@ -31,7 +42,7 @@ public:
     // are kept in their respective domains. Hooks may override entries at
     // setup time. The sorted table avoids reserving a giant flat address range.
     bool install(const Mapping* entries, size_t count) {
-        if (!count) { functions_.clear(); dispatch_ = {}; return true; }
+        if (!count) { functions_.clear(); dispatch_ = {}; call_cache_={}; return true; }
         if (!entries || count > UINT32_MAX) return false;
         std::vector<Mapping> candidate(entries, entries + count);
         std::sort(candidate.begin(), candidate.end(),
@@ -58,6 +69,7 @@ public:
         }
         functions_.swap(candidate);
         dispatch_.swap(directory);
+        call_cache_={};
         return true;
     }
     // Add setup-time runtime exports without replacing previously installed
@@ -88,29 +100,35 @@ public:
     }
     // Called from generated function prologues. The token serializes the
     // counter across guest threads; no native timer interrupts guest code.
-    using Checkpoint=void (*)(KernelAbi&);
-    static constexpr unsigned quantum=256;
-    void set_checkpoint(Checkpoint hook) noexcept { checkpoint_=hook; }
-    using SiteCheckpoint=void (*)(KernelAbi&,uint32_t);
+    void set_checkpoint(Checkpoint hook) noexcept {
+        checkpoint_=hook;countdown_=hook?quantum:0;
+    }
     void set_site_checkpoint(SiteCheckpoint hook) noexcept {site_checkpoint_=hook;}
     void checkpoint(uint32_t site=0) {
-        if(checkpoint_&&++calls_>=quantum){
-            calls_=0;
+        const unsigned n=countdown_;
+        if(n>1){countdown_=n-1;return;}
+        if(n==1){
+            countdown_=quantum;
             if(site_checkpoint_)site_checkpoint_(*kernel,site);
             else checkpoint_(*kernel);
         }
     }
-    // Called immediately after the original loop header checkpoint. The
-    // current iteration is already accounted for. Never batch across the
-    // next scheduling boundary; the following header performs it normally.
     unsigned bulk_checkpoint_budget(uint32_t remaining) const noexcept {
-        return std::min(remaining,checkpoint_?quantum-calls_:quantum);
+        return std::min(remaining,countdown_?countdown_:quantum);
     }
     void account_bulk_checkpoints(unsigned n) noexcept {
-        if(checkpoint_&&n>1)calls_+=n-1;
+        if(countdown_&&n>1)countdown_-=n-1;
+    }
+    // Exact, execution-local hot target cache: setup-time installation /
+    // extension clears every slot, and a collision always takes the
+    // authoritative sparse dispatch. Null targets may also be cached.
+    Function cached_lookup(uint32_t a) noexcept {
+        auto& e=call_cache_[((a>>2)^(a>>12))&(call_cache_.size()-1)];
+        if(e.guest==a)return e.host;
+        auto f=lookup(a);e={a,f};return f;
     }
     void call(uint32_t a, Context& ctx) {
-        auto f = lookup(a);
+        auto f = cached_lookup(a);
         if (!f) throw Fault(FaultCode::bad_function,a,0);
         f(ctx,token());
     }
@@ -121,9 +139,7 @@ private:
     using DispatchIndex=std::array<uint32_t,buckets_per_root+1>;
     std::vector<Mapping> functions_;
     std::array<std::unique_ptr<DispatchIndex>,1024> dispatch_{};
-    Checkpoint checkpoint_=nullptr;
-    unsigned calls_=0;
-    SiteCheckpoint site_checkpoint_=nullptr;
+    std::array<Mapping,512> call_cache_{};
 };
 
 // v0.10 Xbox physical views: A/C mirror the same physical offset; E starts

@@ -62,12 +62,13 @@ VertexFetch vertex_fetch(const GpuRing& ring,unsigned slot){
     return {a&~3u,bytes,b&3};
 }
 std::array<float,4> read_vertex_fetch_bytes(const uint8_t* raw,const VertexFetch& f,uint32_t index,
-                                      uint32_t stride,int32_t offset,uint32_t format,uint32_t swizzle,uint8_t conversion,int8_t exponent){
+                                      uint32_t stride,int32_t offset,uint32_t format,uint32_t swizzle,uint8_t conversion,int8_t exponent,VertexFetchSpan* observed){
     uint32_t bytes=format_bytes(format);
     int64_t start=int64_t(index)*stride+offset;
     if(f.endian>3||start<0||uint64_t(start)+bytes>f.bytes||start%4||uint64_t(f.physical)+start+bytes>0x20000000)
         throw std::invalid_argument("vertex fetch bounds/alignment");
     if(!raw)throw std::invalid_argument("missing vertex backing");
+    if(observed)*observed={uint32_t(start),bytes};
     auto data=raw+start;
     if(conversion>7||exponent < -32||exponent>31)throw std::invalid_argument("vertex fetch conversion");
     // Unspecified source components are zero; swizzle literals are
@@ -300,6 +301,46 @@ void rgba_row(const uint8_t* raw,uint32_t* dst,size_t n,const RgbaLanes& l){
 #endif
     for(;i<n;++i)dst[i]=rgba_word(raw+i*4,l);
 }
+// Exact packed-plane expansion, shared by the ordinary read and the
+// deferred compact fallback (e.g. a consumer needing linear interpolation).
+struct PlaneLanes {
+    std::array<uint32_t,256> first{},second{};
+    RgbaLanes lanes{};
+    bool dual;
+    PlaneLanes(bool d,uint16_t swizzle):dual(d){
+        for(unsigned c=0;c<4;++c){
+            unsigned lane=(swizzle>>(3*c))&7;
+            if(lane>5)throw std::invalid_argument("texture swizzle");
+            lanes[c]=lane;
+            for(unsigned n=0;n<256;++n){
+                if(lane==5)first[n]|=255u<<(8*c);
+                else if(lane<4){
+                    if(!dual||lane==0)first[n]|=n<<(8*c);
+                    else second[n]|=n<<(8*c);
+                }
+            }
+        }
+    }
+    void row(const uint8_t* src,uint32_t* dst,size_t cols) const {
+        size_t x=0;
+#if VITA_RGBA_NEON && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        const auto zero=VITA_NEON(vdupq_n_u8)(0),one=VITA_NEON(vdupq_n_u8)(255);
+        for(;x+16<=cols;x+=16){
+            auto r=zero,g=zero;
+            if(dual){const auto rg=VITA_NEON(vld2q_u8)(src+x*2);r=rg.val[0];g=rg.val[1];}
+            else r=g=VITA_NEON(vld1q_u8)(src+x);
+            RgbaVectors out{};
+            for(unsigned c=0;c<4;++c){
+                const unsigned lane=lanes[c];
+                out.val[c]=lane==0?r:lane<4?g:lane==5?one:zero;
+            }
+            VITA_NEON(vst4q_u8)(reinterpret_cast<uint8_t*>(dst+x),out);
+        }
+#endif
+        if(dual)for(;x<cols;++x)dst[x]=first[src[2*x]]|second[src[2*x+1]];
+        else for(;x<cols;++x)dst[x]=first[src[x]];
+    }
+};
 bool rgba_row_matches(const uint8_t* raw,const uint32_t* dst,size_t n,const RgbaLanes& l){
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
     if(identity_lanes(l))return std::memcmp(raw,dst,n*4)==0;
@@ -400,6 +441,18 @@ std::shared_ptr<const Texture> make_compact_texture(std::shared_ptr<const Compac
     auto image=std::make_shared<Texture>();
     image->width=payload->width;image->height=payload->height;
     image->deferred=std::make_shared<DeferredTexturePixels>(size_t(image->width)*image->height,[payload]{
+        if((payload->format==TextureFormat::r8||payload->format==TextureFormat::rg8)&&!payload->force_alpha){
+            const bool dual=payload->format==TextureFormat::rg8;
+            const size_t row=size_t(payload->width)*(dual?2:1);
+            if(!bounded_surface(payload->width,payload->height)||payload->pitch<row||
+               uint64_t(payload->pitch)*(payload->height-1)+row>payload->bytes.size())
+                throw std::invalid_argument("compact plane extent");
+            PlaneLanes lanes(dual,payload->swizzle);
+            RenderPixels out(size_t(payload->width)*payload->height);
+            for(unsigned y=0;y<payload->height;++y)
+                lanes.row(payload->bytes.data()+size_t(y)*payload->pitch,out.data()+size_t(y)*payload->width,payload->width);
+            return out;
+        }
         auto t=decode_texture_linear(payload->bytes.data(),payload->bytes.size(),payload->width,payload->height,payload->format,payload->pitch);
         for(auto& pixel:t.rgba){
             if(payload->force_alpha)pixel|=0xff000000u;
@@ -434,6 +487,13 @@ std::shared_ptr<const Texture> read_texture_for_gpu(const GpuRing& ring,const Te
     const unsigned xor_lane=endian_xor[f.endian];
     for(uint32_t y=0;y<rows;++y){
         auto* dst=p->bytes.data()+size_t(y)*p->pitch;
+        if(!f.tiled&&!xor_lane){
+            const size_t at=size_t(y+oy)*row_bytes+size_t(ox)*unit;
+            const size_t count=size_t(cols)*unit;
+            if(at>span||count>span-at)throw std::invalid_argument("compact linear extent");
+            std::memcpy(dst,raw+at,count);
+            continue;
+        }
         for(uint32_t x=0;x<cols;){
             // Each contiguous microtile run ends at both the 8-block
             // and the byte-interleave boundary. BC uses individual blocks.
@@ -469,32 +529,27 @@ Texture read_texture(const GpuRing& ring,const TextureFetch& f){
         // computing the tiled address once per contiguous microtile run.
         // This avoids the temporary linear byte image, second decode,
         // and the third full-image swizzle pass.
-        std::array<uint32_t,256> first{},second{};
         const bool dual=f.format==TextureFormat::rg8;
-        for(unsigned c=0;c<4;++c){
-            unsigned lane=(f.swizzle>>(3*c))&7;
-            if(lane>5)throw std::invalid_argument("texture swizzle");
-            for(unsigned n=0;n<256;++n){
-                if(lane==5)first[n]|=255u<<(8*c);
-                else if(lane<4){
-                    if(!dual||lane==0)first[n]|=n<<(8*c);
-                    else second[n]|=n<<(8*c);
-                }
-            }
-        }
+        const PlaneLanes lanes(dual,uint16_t(f.swizzle));
         tex={f.width,f.height,RenderPixels(size_t(cols)*rows)};
         const unsigned group=8;
         const unsigned xor_lane=endian_xor[f.endian];
         for(uint32_t y=0;y<rows;++y){
             auto* dst=tex.rgba.data()+size_t(y)*cols;
+            if(!f.tiled&&!xor_lane){
+                const auto at=size_t(y+oy)*row_bytes+size_t(ox)*unit;
+                if(at>span||size_t(cols)*unit>span-at)throw std::invalid_argument("plane linear extent");
+                lanes.row(raw+at,dst,cols);
+                continue;
+            }
             for(uint32_t x=0;x<cols;){
                 auto n=std::min(group-((x+ox)%group),cols-x);
                 const auto at=f.tiled?xenos_tiled_offset(x+ox,y+oy,pitch_blocks,unit):(y+oy)*row_bytes+(x+ox)*unit;
                 if(uint64_t((at+(n-1)*unit+unit-1)|xor_lane)>=span)
                     throw std::invalid_argument("plane tiled extent");
                 if(dual)for(unsigned j=0;j<n;++j){
-                    const auto p=at+j*2;dst[x+j]=first[raw[p^xor_lane]]|second[raw[(p+1)^xor_lane]];
-                }else for(unsigned j=0;j<n;++j)dst[x+j]=first[raw[(at+j)^xor_lane]];
+                    const auto p=at+j*2;dst[x+j]=lanes.first[raw[p^xor_lane]]|lanes.second[raw[(p+1)^xor_lane]];
+                }else for(unsigned j=0;j<n;++j)dst[x+j]=lanes.first[raw[(at+j)^xor_lane]];
                 x+=n;
             }
         }

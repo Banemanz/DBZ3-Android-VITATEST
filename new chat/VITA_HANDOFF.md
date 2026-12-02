@@ -2434,3 +2434,7 @@ Read [M63_MESH_DMA_CACHE_AND_DEPTH_RESTORATION.md](M63_MESH_DMA_CACHE_AND_DEPTH_
 ## M67 continuation (2026-12-02)
 
 Read [M67_FIXED_FLIGHTS_AND_PRIVATE_RECOVERY.md](M67_FIXED_FLIGHTS_AND_PRIVATE_RECOVERY.md). Source-only CI recovery restored pinned dependencies; private owner-local AOT rebuild uses the same generated inventory and M63 whole-corpus optimizations. Independent bounded fixed-to-fixed GXM flight streams and separate attachment-preservation startup gate. Host policy fixture and ARM compile check pass; no actual title FPS claim. Keep private AOT/SDK caches out of git.
+
+## M75 continuation (2026-12-02)
+
+Read [M75_HOT_AOT_VERTEX_WITNESS_AND_MOVIE_PLANES.md](M75_HOT_AOT_VERTEX_WITNESS_AND_MOVIE_PLANES.md). M74 owner trace confirms 1640/1641 native KickOff, but 860 scene waits, zero vertex cache hits and ~231 ms changing-frame renderer wall. M75 rebuilds the complete AOT ABI (hot countdown, exact indirect dispatch, atomic recursive critical section), caches actual vertex fetch witnesses, removes repeated shader code allocations and implements native NEON R8/RG8 row transport plus independent point/linear GXM gates. Full host suite and exact final renderer translation-unit regressions passed. The guest SFD decoder and player-model crash remain unresolved; no extra user asset preprocessing and no claim of title FPS improvement.

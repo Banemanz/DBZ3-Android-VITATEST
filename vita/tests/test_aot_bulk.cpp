@@ -103,6 +103,12 @@ void checkpoints(){
         unsigned left=1+rng()%1500;
         while(left){x->checkpoint(1);auto n=x->bulk_checkpoint_budget(left);require(n&&n<=left&&n<=256,"quantum budget");x->account_bulk_checkpoints(n);total+=n;left-=n;require(polls==total/256,"checkpoint count parity");}
     }
+    x->set_checkpoint(nullptr);auto last=polls;
+    for(unsigned i=0;i<1000;++i)x->checkpoint();
+    require(last==polls,"disabled checkpoint");
+    x->set_checkpoint([](KernelAbi&){++polls;});
+    for(unsigned i=0;i<255;++i)x->checkpoint();
+    require(last==polls,"hot countdown");x->checkpoint();require(last+1==polls,"exact boundary");
     RepeatCadence c;require(c.needs_wait(10),"first");c.completed(1000);require(c.needs_wait(17666)&&!c.needs_wait(17667),"display boundary");require(c.needs_wait(999),"clock reset");c.completed(50000);require(c.needs_wait(50001),"new boundary");
 }
 void file_test(const std::filesystem::path& p){

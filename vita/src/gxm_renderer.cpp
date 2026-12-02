@@ -453,10 +453,10 @@ class Renderer {
         SCE_GXM_TEXTURE_FORMAT_UBC2_ABGR,SCE_GXM_TEXTURE_FORMAT_UBC2_1BGR,
         SCE_GXM_TEXTURE_FORMAT_UBC3_ABGR,SCE_GXM_TEXTURE_FORMAT_UBC3_1BGR
     };
-    uint32_t compact_bind_mask=0;
+    uint32_t compact_bind_mask=0,compact_linear_mask=0;
     size_t compact_bindings=0,compact_misses=0;
     uint64_t compact_uploaded_bytes=0,compact_rgba_avoided=0;
-    bool bind_compact(const std::shared_ptr<const Texture>& image,SceGxmTexture& out){
+    bool bind_compact(const std::shared_ptr<const Texture>& image,SceGxmTexture& out,bool point_clamp){
         auto p=compact_texture(*image);
         std::optional<CompactProfile> profile;
         if(p)profile=p->profile;
@@ -477,7 +477,8 @@ class Renderer {
                 profile=compact_profile(f);
             }
         }
-        if(!p||!profile||!(compact_bind_mask&(1u<<unsigned(*profile))))return false;
+        const uint32_t mask=point_clamp?compact_bind_mask:compact_linear_mask;
+        if(!p||!profile||!(mask&(1u<<unsigned(*profile))))return false;
         void* base=nullptr;size_t capacity=0;
         if(!render_storage_range(p->bytes.data(),p->bytes.size(),base,capacity)||base!=mapped_pool){
             ++compact_misses;return false;
@@ -616,7 +617,8 @@ class Renderer {
                 descriptors[i+1]=native->texture;scene_texture_leases.push_back(image);
                 scene_native_leases.push_back(native->storage);++alias_samples;continue;
             }
-            if(bind_compact(image,descriptors[i+1])||pooled_texture(image,descriptors[i+1]))continue;
+            const bool point_clamp=i>=frame.textures.size()||(i<point.size()&&point[i]);
+            if(bind_compact(image,descriptors[i+1],point_clamp)||pooled_texture(image,descriptors[i+1]))continue;
             auto found=std::find_if(cache.begin(),cache.end(),[&](const auto& t){return t.source.lock()==image;});
             if(found!=cache.end()){descriptors[i+1]=found->texture;scene_texture_leases.push_back(image);continue;}
             size_t bytes=allocation_size(*image);
@@ -1259,7 +1261,7 @@ public:
     // GPU format verification, not merely descriptor construction. A
     // failed profile remains on the exact ordinary decode/upload path.
     void probe_compact_textures(){
-        certify_compact_profiles(0);compact_bind_mask=0;
+        certify_compact_profiles(0);compact_bind_mask=compact_linear_mask=0;
         if(!pool_direct_enabled||!readback_certified)return;
         const TargetSpec spec{0,8,32,32,32,0};
         auto lanes=[](unsigned r,unsigned g,unsigned b,unsigned a){return uint16_t(r|(g<<3)|(b<<6)|(a<<9));};
@@ -1267,7 +1269,7 @@ public:
             lanes(0,0,0,4),lanes(0,0,0,5),lanes(4,4,4,0),lanes(5,5,5,0),
             lanes(0,1,4,4),lanes(0,0,0,1),lanes(1,1,1,0),lanes(0,1,0,1),lanes(1,0,4,4),lanes(0,1,4,5)};
         for(unsigned i=0;i<unsigned(CompactProfile::count);++i){
-            bool pass=false;unsigned mismatches=0;
+            bool pass=false,linear_pass=false;unsigned mismatches=0,linear_mismatches=0;
             try{
                 auto p=std::make_shared<CompactTexture>();p->profile=CompactProfile(i);
                 p->width=32;p->height=32;p->force_alpha=false;
@@ -1324,21 +1326,33 @@ public:
                 }
                 pass=!mismatches&&compact_bindings>count&&!image->cpu_resident();
                 if(pass){
+                    pass=false; // Challenge must complete successfully.
                     auto challenge=std::make_shared<CompactTexture>(*p);
                     challenge->bytes.reserve(64*1024);
                     for(unsigned n=0;n<challenge->bytes.size();++n)
                         challenge->bytes[n]=uint8_t((n*137u+n/11u*29u)^0x93u);
-                    auto reference=make_compact_texture(challenge)->cpu_copy();
-                    auto actual=make_compact_texture(challenge);
-                    auto sampled=[&](std::shared_ptr<const Texture> t){
-                        auto frame=texture_frame(std::move(t));frame.draws[0].filter=Filter::linear;
+                    auto reference=std::make_shared<const Texture>(make_compact_texture(challenge)->cpu_copy());
+                    auto sampled=[&](std::shared_ptr<const Texture> t,bool linear){
+                        auto frame=texture_frame(std::move(t));frame.draws[0].filter=linear?Filter::linear:Filter::point;
                         for(auto& vertex:frame.vertices){vertex.u+=.25f/32;vertex.v+=.25f/32;}
                         submit(spec,frame,false);return snapshot(spec).rgba;
                     };
-                    auto want=sampled(std::make_shared<const Texture>(std::move(reference)));
-                    auto before=compact_bindings;auto got=sampled(actual);
+                    auto actual=make_compact_texture(challenge);
+                    auto want=sampled(reference,false);
+                    auto before=compact_bindings;auto got=sampled(actual,false);
                     for(size_t n=0;n<got.size();++n)mismatches+=got[n]!=want[n];
                     pass=!mismatches&&compact_bindings>before&&!actual->cpu_resident();
+                    if(pass){
+                        // Sampling interpolation may differ for compact
+                        // formats. A failed linear challenge must not
+                        // disable separately certified exact point fetches.
+                        compact_linear_mask|=1u<<i;
+                        actual=make_compact_texture(challenge);
+                        want=sampled(reference,true);
+                        before=compact_bindings;got=sampled(actual,true);
+                        for(size_t n=0;n<got.size();++n)linear_mismatches+=got[n]!=want[n];
+                        linear_pass=!linear_mismatches&&compact_bindings>before&&!actual->cpu_resident();
+                    }
                 }
             }catch(const std::exception& e){
                 if(in_scene)throw;
@@ -1346,10 +1360,12 @@ public:
             }
             finish_pending();if(find(spec))discard(spec);
             if(!pass)compact_bind_mask&=~(1u<<i);
-            if(probe_log)std::fprintf(probe_log,"GPU COMPACT PROBE profile=%u pass=%u mismatches=%u\n",i,unsigned(pass),mismatches);
+            if(!pass||!linear_pass)compact_linear_mask&=~(1u<<i);
+            if(probe_log)std::fprintf(probe_log,"GPU COMPACT PROBE profile=%u point=%u linear=%u point_mismatch=%u linear_mismatch=%u\n",
+                i,unsigned(pass),unsigned(pass&&linear_pass),mismatches,linear_mismatches);
         }
         certify_compact_profiles(compact_bind_mask);
-        if(probe_log){std::fprintf(probe_log,"GPU COMPACT MASK %05x\n",compact_bind_mask);std::fflush(probe_log);}
+        if(probe_log){std::fprintf(probe_log,"GPU COMPACT MASK point=%05x linear=%05x\n",compact_bind_mask,compact_linear_mask);std::fflush(probe_log);}
     }
     bool probe_pooled_textures(){
         // Device gate: two distinct, nonuniform CPU-authored pool textures
@@ -3164,7 +3180,7 @@ public:
             unsigned(pass_bytes()));
         std::fprintf(log,"GPU EXACT SEED REPLAY keys=%u hits=%u cpu_content_hits=%u cpu_content_bytes=%u\n",unsigned(seeded_keys),unsigned(seeded_replays),unsigned(cpu_pass_inputs.hits()),unsigned(cpu_pass_inputs.bytes()));
         std::fprintf(log,"GPU REPLAY ADMISSION graph_keys=%u transient_bypass=%u adopted=%u graph_detached=%u gates=%u/%u\n",unsigned(graph_key_hits),unsigned(graph_admission_bypass),unsigned(cross_target_replays),unsigned(graph_detached),unsigned(cross_target_replay_certified),unsigned(graph_detach_certified));
-        std::fprintf(log,"GPU COMPACT INGEST mask=%05x binds=%u misses=%u bytes=%llu rgba_avoided=%llu\n",compact_bind_mask,unsigned(compact_bindings),unsigned(compact_misses),(unsigned long long)compact_uploaded_bytes,(unsigned long long)compact_rgba_avoided);
+        std::fprintf(log,"GPU COMPACT INGEST mask=%05x linear=%05x binds=%u misses=%u bytes=%llu rgba_avoided=%llu\n",compact_bind_mask,compact_linear_mask,unsigned(compact_bindings),unsigned(compact_misses),(unsigned long long)compact_uploaded_bytes,(unsigned long long)compact_rgba_avoided);
         std::fprintf(log,"GPU POOL DIRECT bindings=%u saved_upload_bytes=%llu\n",unsigned(pool_direct_bindings),(unsigned long long)pool_saved_bytes);
         std::fprintf(log,"GPU READBACK transfer_mode=%u transfers=%u recovered=%u time_us=%llu certified=%u primed_slots=%u slot_failures=%u slot_transfer=%u\n",unsigned(explicit_readback),transfer_reads,transfer_recoveries,(unsigned long long)readback_us,unsigned(readback_certified),primed_slots,slot_failures,slot_transfer_fallbacks);
         std::fprintf(log,"GPU TARGET RESIDENCY alloc=%u reuse=%u idle=%u bytes=%u\n",unsigned(target_allocations),unsigned(target_reuses),unsigned(idle_targets.size()),unsigned(idle_bytes()));

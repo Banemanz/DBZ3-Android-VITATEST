@@ -19,7 +19,25 @@ public:
         std::array<uint32_t,10> viewport;
         std::fenv_t environment{};
     };
-    static constexpr size_t max_input=128*1024,max_output=128*1024,capacity=3;
+    static constexpr size_t max_input=128*1024,max_output=128*1024,capacity=8;
+    // Captures bytes actually fetched by deterministic shader execution.
+    // Inputs of a dynamic subsequent fetch are among these same bytes;
+    // checking all witnesses + shader, uniforms and indices proves the
+    // same fetch/control sequence on replay. It is never a sampled hash.
+    struct Read {unsigned slot;VertexFetchSpan span;};
+    struct Witness {
+        std::vector<Read> reads;
+        bool valid=true;
+        void record(unsigned slot,VertexFetchSpan span)noexcept{
+            if(!valid)return;
+            if(reads.size()>=2048){valid=false;return;}
+            try{reads.push_back({slot,span});}catch(const std::bad_alloc&){valid=false;}
+        }
+    };
+    bool witness_admissible(const Key& k)const noexcept{
+        return k.program&&k.program->vertex&&!k.indices.empty()&&k.indices.size()<=128&&
+               k.indices.size()<=max_output/sizeof(ShaderVertex);
+    }
     bool admissible(const Key& k)const noexcept{
         if(!k.program||k.indices.empty()||k.indices.size()>max_output/sizeof(ShaderVertex)||
            (k.indices.size()<16&&k.program->ops.size()<8))return false;
@@ -31,7 +49,7 @@ public:
         return true;
     }
     const std::vector<ShaderVertex>* lookup(const Key& k){
-        if(!admissible(k)){++bypasses;return nullptr;}
+        if(!admissible(k)&&!witness_admissible(k)){++bypasses;return nullptr;}
         for(auto& entry:entries_){
             if(entry.program!=k.program||entry.indices!=k.indices||
                entry.viewport!=k.viewport||entry.streams.size()!=k.streams.size()||
@@ -40,8 +58,12 @@ public:
             bool match=true;
             for(size_t i=0;i<k.streams.size();++i){
                 const auto& a=entry.streams[i];const auto& b=k.streams[i];
-                if(a.slot!=b.slot||a.desc.physical!=b.desc.physical||a.desc.bytes!=b.desc.bytes||
-                   a.desc.endian!=b.desc.endian||std::memcmp(a.bytes.data(),b.data,b.desc.bytes)){match=false;break;}
+                if(!b.data||a.slot!=b.slot||a.desc.physical!=b.desc.physical||a.desc.bytes!=b.desc.bytes||
+                   a.desc.endian!=b.desc.endian){match=false;break;}
+                for(const auto& span:a.spans)if(std::memcmp(span.bytes.data(),b.data+span.offset,span.bytes.size())){
+                    match=false;break;
+                }
+                if(!match)break;
             }
             if(match){entry.age=++clock_;++hits;vertices_avoided+=entry.output.size();return &entry.output;}
         }
@@ -50,24 +72,42 @@ public:
     void remember(const Key& k,const std::vector<ShaderVertex>& output){
         if(!admissible(k)||output.size()!=k.indices.size())return;
         Entry e;e.program=k.program;e.uniforms=k.uniforms;e.indices=k.indices;e.viewport=k.viewport;e.environment=k.environment;e.output=output;e.age=++clock_;
-        for(const auto& s:k.streams)e.streams.push_back({s.slot,s.desc,std::vector<uint8_t>(s.data,s.data+s.desc.bytes)});
-        if(entries_.size()>=capacity){
-            auto oldest=std::min_element(entries_.begin(),entries_.end(),[](const auto& a,const auto& b){return a.age<b.age;});
-            *oldest=std::move(e);
-        }else entries_.push_back(std::move(e));
+        for(const auto& s:k.streams)e.streams.push_back({s.slot,s.desc,{{0,std::vector<uint8_t>(s.data,s.data+s.desc.bytes)}}});
+        insert(std::move(e));
     }
-    void clear()noexcept{entries_.clear();}
-    size_t hits=0,misses=0,bypasses=0,vertices_avoided=0;
+    void remember_witness(const Key& k,const std::vector<ShaderVertex>& output,Witness witness){
+        if(!witness.valid||!witness_admissible(k)||output.size()!=k.indices.size())return;
+        Entry e;e.program=k.program;e.uniforms=k.uniforms;e.indices=k.indices;e.viewport=k.viewport;e.environment=k.environment;e.output=output;e.age=++clock_;
+        for(const auto& s:k.streams){
+            if(!s.data||!s.desc.bytes)return;
+            e.streams.push_back({s.slot,s.desc,{}});
+        }
+        std::sort(witness.reads.begin(),witness.reads.end(),[](const Read& a,const Read& b){
+            return a.slot<b.slot||(a.slot==b.slot&&a.span.offset<b.span.offset);
+        });
+        size_t bytes=0;
+        for(size_t i=0;i<witness.reads.size();){
+            const auto slot=witness.reads[i].slot;
+            const auto start=witness.reads[i].span.offset;
+            uint64_t end=uint64_t(start)+witness.reads[i++].span.bytes;
+            while(i<witness.reads.size()&&witness.reads[i].slot==slot&&witness.reads[i].span.offset<=end){
+                auto span=witness.reads[i++].span;
+                end=std::max(end,uint64_t(span.offset)+span.bytes);
+            }
+            auto at=std::find_if(k.streams.begin(),k.streams.end(),[&](const auto& s){return s.slot==slot;});
+            if(at==k.streams.end()||end>at->desc.bytes||end<=start||end-start>max_input-bytes)return;
+            auto& dst=e.streams[size_t(at-k.streams.begin())];
+            dst.spans.push_back({start,std::vector<uint8_t>(at->data+start,at->data+end)});
+            bytes+=size_t(end-start);
+        }
+        witness_bytes+=bytes;++witness_entries;
+        insert(std::move(e));
+    }
+    void clear()noexcept{entries_.clear();resident_bytes_=0;}
+    size_t hits=0,misses=0,bypasses=0,vertices_avoided=0,witness_entries=0,witness_bytes=0;
 private:
-    static bool same_uniforms(const ShaderProgram& p,const ShaderUniforms& a,const ShaderUniforms& b) noexcept {
-        if(!p.static_uniform_dependencies)
-            return !std::memcmp(a.values.data(),b.values.data(),sizeof(a.values))&&a.booleans==b.booleans;
-        for(unsigned i=0;i<256;++i)if(p.fragment_constants.test(i)&&
-            std::memcmp(a.values[i].data(),b.values[i].data(),sizeof(ShaderVec)))return false;
-        for(unsigned i=0;i<8;++i)if((a.booleans[i]^b.booleans[i])&p.fragment_booleans[i])return false;
-        return true;
-    }
-    struct Snapshot {unsigned slot;VertexFetch desc;std::vector<uint8_t> bytes;};
+    struct Span {uint32_t offset;std::vector<uint8_t> bytes;};
+    struct Snapshot {unsigned slot;VertexFetch desc;std::vector<Span> spans;};
     struct Entry {
         std::shared_ptr<const ShaderProgram> program;
         ShaderUniforms uniforms;
@@ -77,8 +117,29 @@ private:
         std::fenv_t environment{};
         std::vector<ShaderVertex> output;
         uint64_t age=0;
+        size_t charge=0;
     };
+    void insert(Entry e){
+        e.charge=sizeof(Entry)+e.indices.size()*sizeof(uint32_t)+e.output.size()*sizeof(ShaderVertex);
+        for(const auto& s:e.streams){e.charge+=sizeof(Snapshot);for(const auto& p:s.spans)e.charge+=sizeof(Span)+p.bytes.size();}
+        constexpr size_t budget=768*1024;
+        if(e.charge>budget)return;
+        while(!entries_.empty()&&(entries_.size()>=capacity||resident_bytes_+e.charge>budget)){
+            auto oldest=std::min_element(entries_.begin(),entries_.end(),[](const auto& a,const auto& b){return a.age<b.age;});
+            resident_bytes_-=oldest->charge;entries_.erase(oldest);
+        }
+        const auto charge=e.charge;entries_.push_back(std::move(e));resident_bytes_+=charge;
+    }
+    static bool same_uniforms(const ShaderProgram& p,const ShaderUniforms& a,const ShaderUniforms& b) noexcept {
+        if(!p.static_uniform_dependencies)
+            return !std::memcmp(a.values.data(),b.values.data(),sizeof(a.values))&&a.booleans==b.booleans;
+        for(unsigned i=0;i<256;++i)if(p.fragment_constants.test(i)&&
+            std::memcmp(a.values[i].data(),b.values[i].data(),sizeof(ShaderVec)))return false;
+        for(unsigned i=0;i<8;++i)if((a.booleans[i]^b.booleans[i])&p.fragment_booleans[i])return false;
+        return true;
+    }
     std::vector<Entry> entries_;
+    size_t resident_bytes_=0;
     uint64_t clock_=0;
 };
 }

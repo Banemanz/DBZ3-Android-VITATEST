@@ -54,7 +54,8 @@ for src in "${COMMON[@]}"; do
         render_core.cpp|xenos_program.cpp|native_lower.cpp|native_graph.cpp|edram.cpp|xenos_draw.cpp|xenos_fetch.cpp|graphics_device.cpp|gxm_renderer.cpp)
             HOT_FLAGS=(-O"$HOT_OPT");;
     esac
-    [[ "${SANITIZE:-0}" != 1 ]] || HOT_FLAGS=()
+    # Retain the vendored USSE warning exemption under sanitizers; only remove hot optimization overrides.
+    if [[ "${SANITIZE:-0}" == 1 && "$src" != vita/third_party/open-shacccg/* ]]; then HOT_FLAGS=(); fi
     "$CXX" "${FLAGS[@]}" "${HOT_FLAGS[@]}" -c "$src" -o "$obj" &
     PIDS+=("$!")
     if (( ${#PIDS[@]} >= JOBS )); then drain; fi

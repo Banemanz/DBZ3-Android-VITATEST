@@ -4128,6 +4128,9 @@ bool GxmBackend::present(std::shared_ptr<const Texture> image){
     auto& b=ensure();if(!b.renderer.present_image(image))b.renderer.draw(texture_frame(std::move(image)));if(programmable_)b.report(log_);return true;
 }
 bool GxmBackend::present_frame(const Frame& frame){auto& b=ensure();b.renderer.draw(frame,true);if(programmable_)b.report(log_);return true;}
+void GxmBackend::present_native_movie_color(std::shared_ptr<const Texture> image){
+    auto& r=ensure().renderer;if(!r.present_image(image))r.draw(texture_frame(std::move(image)));
+}
 void GxmBackend::prepare_native_movie(){if(!impl_)impl_=std::make_unique<Impl>(restore_,log_,true);}
 void GxmBackend::present_native_movie(const void* pixels,unsigned w,unsigned h){ensure().renderer.present_movie(pixels,w,h,false);}
 void GxmBackend::present_native_movie_rgba(const void* pixels,unsigned w,unsigned h){ensure().renderer.present_movie(pixels,w,h,true);}

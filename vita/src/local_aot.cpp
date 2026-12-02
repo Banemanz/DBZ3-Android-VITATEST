@@ -1,4 +1,6 @@
 #include "vita_recomp/native_opening.hpp"
+#include "vita_recomp/native_movie_lifecycle.hpp"
+#include "vita_recomp/movie_install.hpp"
 #include <rex/ppc/context.h>
 #include <rex/ppc/func.h>
 #include <rex/image_info.h>
@@ -27,11 +29,30 @@ namespace {thread_local uint32_t file_stack_pointer=0;}
 void vita_file_stack_witness(uint32_t sp){file_stack_pointer=sp;}
 
 namespace vita_recomp {
+#ifdef VITA_RECOMP_HARDWARE_MOVIE
+bool run_native_sfd_on(const char*,render::GxmBackend&,FILE*,unsigned);
+bool run_hardware_movie_on(const char*,render::GxmBackend&,FILE*);
+#endif
 namespace {
 using HookExec=Execution<PPCContext>;
 // Only installed for the SHA-256 verified US owner image, after imports
 // and layout are bound. No interception in the synthetic runtime.
 std::atomic<HookExec*> hook_owner{nullptr};
+#ifdef VITA_RECOMP_HARDWARE_MOVIE
+struct MovieHook {
+    HookExec* exec=nullptr;
+    render::GxmBackend* graphics=nullptr;
+    const std::string* destination=nullptr;
+    FILE* log=nullptr;
+    NativeMovieLifecycle lifecycle;
+};
+MovieHook* movie_hook=nullptr;
+struct MovieHookScope {
+    MovieHookScope(MovieHook& h){movie_hook=&h;}
+    ~MovieHookScope(){movie_hook=nullptr;}
+};
+#endif
+
 std::array<std::atomic<uint32_t>,16> d3d_calls{};
 std::array<std::atomic<uint32_t>,16> d3d_fast{};
 std::atomic<uint32_t> d3d_native_words{0};
@@ -153,7 +174,7 @@ public:
     ~AotWatchdog(){stopping_.store(true,std::memory_order_relaxed);if(thread_.joinable())thread_.join();}
 };
 }
-void run_local_aot(const std::string& root,const std::string& destination,render::TargetRenderer& backend,FILE* log,bool native_opening_played,bool quick_intro_skip){
+void run_local_aot(const std::string& root,const std::string& destination,render::TargetRenderer& backend,FILE* log,bool native_movie_enabled,bool quick_intro_skip){
     // Never execute on mere extracted-file presence; retain importer receipt
     // validation and the exact executable hash in load_verified_owned_image.
     std::string detail;
@@ -193,14 +214,14 @@ void run_local_aot(const std::string& root,const std::string& destination,render
     if(!terminated||!exec->install(mappings.data(),mappings.size())||!exec->lookup(layout.image.entry))
         throw std::runtime_error("AOT ENTRY OR MAPPING INVALID");
     render::EdramBridge bridge(backend,true,log);
-    const bool request_intro_skip=native_opening_played||quick_intro_skip;
+    const bool request_intro_skip=quick_intro_skip;
     struct OpeningControl {NativeOpeningHandoff handoff;FILE* log;};
     OpeningControl opening{NativeOpeningHandoff(request_intro_skip,8),log};
     KernelAbi kernel(exec->memory);
     kernel.platform().input_provider(vita_gamepad);
     if(request_intro_skip){
         if(log)std::fprintf(log,"NATIVE OPENING HANDOFF user_selected=1 preplayed=%u quick=%u (up to 8 guest Start attempts; title owns skip)\n",
-            unsigned(native_opening_played),unsigned(quick_intro_skip));
+            0u,unsigned(quick_intro_skip));
         kernel.platform().input_filter(+[](void* data,GamepadState& state){
             auto& control=*static_cast<OpeningControl*>(data);
             if(control.handoff.filter(state.buttons)&&control.log)
@@ -229,6 +250,13 @@ void run_local_aot(const std::string& root,const std::string& destination,render
     }
     PPCContext ctx{};kernel.bind(ctx);kernel.trace_imports(log!=nullptr);
     HookScope hook_scope(*exec);
+#ifdef VITA_RECOMP_HARDWARE_MOVIE
+    MovieHook native_movie{exec.get(),native_movie_enabled?dynamic_cast<render::GxmBackend*>(&backend):nullptr,&destination,log,{}};
+    MovieHookScope movie_scope(native_movie);
+#else
+    (void)native_movie_enabled;
+#endif
+
     auto log_movie_stack=[&]{
         const auto w=stack_witness(exec->memory,kernel.thread().stack,file_stack_pointer,layout.image.base,layout.image.size);
         std::fprintf(log,"MOVIE STACK sp=%08x candidates=",file_stack_pointer);
@@ -260,6 +288,71 @@ void run_local_aot(const std::string& root,const std::string& destination,render
     catch(...){kernel.dump_import_trace(log);throw;}
     if(log){std::fprintf(log,"AOT ENTRY RETURNED %08x\n",uint32_t(ctx.r3.u64));std::fflush(log);}
 }
+}
+
+// Real guest movie wrapper calls, not a launcher movie or file-open observer.
+// The game already constructed its movie owner before Start. Keep that
+// owner and its original destruction; substitute only the single opening.
+bool vita_movie_entry(unsigned role,PPCContext& ctx,uint8_t* base){
+#ifdef VITA_RECOMP_HARDWARE_MOVIE
+    using namespace vita_recomp;
+    auto& exec=HookExec::from(base);auto* h=movie_hook;
+    if(!h||h->exec!=&exec||!h->graphics||hook_owner.load(std::memory_order_acquire)!=&exec)return false;
+    constexpr uint32_t slot=0x8238cae8u; // verified single movie slot
+    const auto id=ctx.r3.u32;
+    try{
+        if(role==3||role==4){if(role==4||id==0||id==~0u)h->lifecycle.clear();return false;}
+        const auto owner=exec.memory.load<uint32_t>(slot);
+        if(role==0){
+            // One-shot file playback only. Reject any other caller contract.
+            std::string path;for(unsigned n=0;n<128;++n){
+                if(ctx.r4.u32>UINT32_MAX-n)return false;
+                const char c=char(exec.memory.load<uint8_t>(ctx.r4.u32+n));if(!c)break;path+=c;
+            }
+            if(!h->lifecycle.admit(id,owner,ctx.r5.u32,ctx.r6.u32,path)){
+                if(h->log)std::fprintf(h->log,"MOVIE TITLE START fallback slot=%u filename=%s plays=%u track=%08x\n",id,path.c_str(),ctx.r5.u32,ctx.r6.u32);
+                return false;
+            }
+            // Validate original player status before replacing Start. Only
+            // never-started or finished owners are eligible. The original
+            // internal status query is not itself hooked.
+            PPCContext probe=ctx;probe.r3.u64=owner;exec.call(0x821F5328u,probe);
+            if(probe.r3.u32!=0&&probe.r3.u32!=3){if(h->log)std::fprintf(h->log,"MOVIE TITLE START fallback busy status=%u\n",probe.r3.u32);return false;}
+            exec.memory.check_write(slot+56,12);
+            const auto installed=installed_movie(*h->destination,"opening",true);
+            if(installed.state==MovieInstallState::missing)return false;
+            if(h->log){std::fprintf(h->log,"MOVIE TITLE START native slot=%u owner=%08x path=%s lr=%08x\n",id,owner,path.c_str(),uint32_t(ctx.lr));std::fflush(h->log);}
+            bool played=false;
+            if(installed.state==MovieInstallState::cache_verified)played=run_hardware_movie_on(installed.prepared.c_str(),*h->graphics,h->log);
+            if(!played){
+                unsigned lowres=render::GxmBackend::configured_preview_factor()==16?2u:0u;
+                if(auto* f=std::fopen("ux0:data/vita-recomp-probe/native_movie_lowres.txt","r")){
+                    unsigned value=0;if(std::fscanf(f,"%u",&value)==1&&value<=2)lowres=value;
+                    std::fclose(f);
+                }
+                played=run_native_sfd_on(installed.original.c_str(),*h->graphics,h->log,lowres);
+            }
+            if(h->log){std::fprintf(h->log,"MOVIE TITLE COMPLETE native=%u owner=%08x\n",unsigned(played),owner);std::fflush(h->log);}
+            if(!played)return false;
+            // Native playback really ended or was cancelled; no CRI worker
+            // was started. Existing caller sees the verified completed
+            // status, follows its original transition and destroys owner.
+            exec.memory.store<uint8_t>(slot+56,0);
+            exec.memory.store<uint32_t>(slot+60,~0u);
+            exec.memory.store<uint32_t>(slot+64,0);
+            h->lifecycle.finish(owner,true);
+            ctx.r3.u64=0;return true;
+        }
+        if(!h->lifecycle.completed(owner))return false;
+        if(role==1&&id==0){ctx.r3.u64=NativeMovieLifecycle::status_complete;return true;}
+        if(role==2&&(id==0||id==~0u)){ctx.r3.u64=NativeMovieLifecycle::all_finished;return true;}
+        if(role==5)return true; // no native CRI picture to fetch/release
+        if(role==6&&id==0){ctx.r3.u64=0;return true;} // no stale guest texture bind
+    }catch(const std::exception& e){if(h->log)std::fprintf(h->log,"MOVIE TITLE hook reject: %s\n",e.what());}
+#else
+    (void)role;(void)ctx;(void)base;
+#endif
+    return false;
 }
 
 // Verified SDK fence and blocker fast paths. Pending fences, device

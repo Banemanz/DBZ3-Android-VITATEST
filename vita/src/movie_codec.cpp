@@ -31,7 +31,7 @@ struct Movie {
         for(auto& c:codec)avcodec_free_context(&c);
         avformat_close_input(&format);
     }
-    bool open(const char* path,unsigned workers){
+    bool open(const char* path,unsigned workers,unsigned lowres){
         if(!path||!*path)return fail_movie("empty native path",AVERROR(EINVAL));
         auto* demux=av_find_input_format("mpeg");
         if(!demux)return fail_movie("missing MPEG demuxer");
@@ -60,6 +60,7 @@ struct Movie {
             auto* ctx=codec[slot];
             status=avcodec_parameters_to_context(ctx,par);if(status<0)return fail_movie("codec parameters",status);
             ctx->max_pixels=1920*1088;
+            if(slot==0){if(lowres>unsigned(type->max_lowres))return fail_movie("reduced IDCT unsupported");ctx->lowres=int(lowres);}
             // MPEG slices are independent. A native movie build with
             // FFmpeg pthread support can use two cores; keep frame-level
             // threading off (latency/memory) and ADX single-threaded.
@@ -142,14 +143,15 @@ struct Movie {
     }
 };
 }
-extern "C" void* vita_movie_open_workers(const char* path,unsigned workers){
-    if(workers!=1&&workers!=2)return nullptr;
+extern "C" void* vita_movie_open_scaled(const char* path,unsigned workers,unsigned lowres){
+    if((workers!=1&&workers!=2)||lowres>2)return nullptr;
     auto* m=new(std::nothrow) Movie;
     if(!m){fail_movie("movie allocation",AVERROR(ENOMEM));return nullptr;}
-    try{if(!m->open(path,workers)){delete m;return nullptr;}}
+    try{if(!m->open(path,workers,lowres)){delete m;return nullptr;}}
     catch(const std::bad_alloc&){fail_movie("path allocation",AVERROR(ENOMEM));delete m;return nullptr;}
     return m;
 }
+extern "C" void* vita_movie_open_workers(const char* path,unsigned workers){return vita_movie_open_scaled(path,workers,0);}
 extern "C" void* vita_movie_open(const char* path){
     auto* m=vita_movie_open_workers(path,2);
     return m?m:vita_movie_open_workers(path,1);

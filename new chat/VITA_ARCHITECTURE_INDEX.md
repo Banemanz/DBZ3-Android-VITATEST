@@ -1,8 +1,10 @@
-# Vita native architecture: source-of-truth index (M83)
+# Vita native architecture: source-of-truth index (M84)
 
 Read this before rediscovering the stack.
 
-**Owner priority (M83):** major native subsystem replacement. M82 trace through 1,142 frames: compact allocation 2/reuse 1,270, mailbox 1,140/3 stalls, late renderer GPU drain ~90 ms. Actual title remains slow; no model-crash fix. Do not request lengthy gameplay tests. Replace producers, not fence accounting. Native CRI, whole frame pipeline, native mesh/palette and crash analysis still open.
+**Owner priority (M84):** actual title-side subsystem replacement, no launcher preplays. M83 trace: all 1,490 CPU compact submissions admitted, zero late GPU waits, late renderer wall ~53 ms vs prior ~117 ms; user reports ~2 FPS overall. Native SFD preplay occurred at the wrong time, green lines, then original guest intro decoded again. M84 implements real opening start/status/teardown ABI hooks and RGB scanout; actual admission unverified. Player model crash remains separate.
+
+**M84:** [M84_TITLE_MOVIE_ABI_AND_RGB_SCANOUT.md](M84_TITLE_MOVIE_ABI_AND_RGB_SCANOUT.md) — seven title-side movie entry hooks in six audited AOT partitions; native-only admitted opening lifecycle, reduced IDCT and RGB output. No title playback benchmark yet.
 
 **M83:** [M83_CPU_COMPACT_COMPOSITOR_AND_NATIVE_SFD.md](M83_CPU_COMPACT_COMPOSITOR_AND_NATIVE_SFD.md) — bounded native CPU compact compositor, exact logical/packed taps, proven uniform depth specialization, compact CPU root bindings, Vita colon-path SFD fix. 769 synthetic checks; no device performance claim.
 

@@ -197,23 +197,9 @@ int main() {
             bool native_intro=false;
             const bool quick_intro_skip=(pad.buttons&SCE_CTRL_LTRIGGER)!=0;
 #ifdef VITA_RECOMP_HARDWARE_MOVIE
-            const bool turbo_intro=render::GxmBackend::configured_preview_factor()==16;
-            if(!quick_intro_skip&&(turbo_intro||(pad.buttons&SCE_CTRL_RTRIGGER))){
-                // Turbo defaults to native media ownership; Exact retains
-                // explicit R+Square. Alternative launch: native playback before
-                // any guest/GXM/audio ownership, then bounded ordinary
-                // Start requests during the observed opening file session.
-                // The title must actually honor its own skip control.
-                screen.message("NATIVE INTRO + GAME","PLAYS MOVIE BEFORE GUEST BOOT","THEN REQUESTS GUEST INTRO SKIP","CIRCLE OR START SKIPS NATIVE MOVIE");
-                present_status();
-                const auto movie=installed_movie(destination,"opening",true);
-                if(movie.state==MovieInstallState::cache_verified)
-                    native_intro=run_hardware_movie(movie.prepared.c_str(),address,log);
-                if(!native_intro&&movie.state!=MovieInstallState::missing)
-                    native_intro=run_native_sfd(movie.original.c_str(),address,log);
-                if(log)std::fprintf(log,"NATIVE INTRO preplayed=%u auto_turbo=%u (failure retains normal guest playback)\n",unsigned(native_intro),unsigned(turbo_intro));
-                // Drop the launch chord; never let a held menu button
-                // become a guest Start or action press.
+            native_intro=!quick_intro_skip&&(render::GxmBackend::configured_preview_factor()==16||(pad.buttons&SCE_CTRL_RTRIGGER));
+            if(native_intro){
+                if(log)std::fprintf(log,"NATIVE MOVIE title hook armed (no launcher preplay)\n");
                 do {sceCtrlPeekBufferPositive(0,&pad,1);sceDisplayWaitVblankStart();}while(pad.buttons&(SCE_CTRL_SQUARE|SCE_CTRL_RTRIGGER|SCE_CTRL_START|SCE_CTRL_CIRCLE));
             }
 #endif

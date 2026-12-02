@@ -130,6 +130,8 @@ if [[ -n "${VITA_REXSDK:-}" ]]; then
     "$OUT/test-native-vertex-plan-neon"
 fi
 "$CXX" "${FLAGS[@]}" vita/tests/test_native_opening.cpp -o "$OUT/test-native-opening"
+"$CXX" "${FLAGS[@]}" vita/tests/test_native_movie_lifecycle.cpp -o "$OUT/test-native-movie-lifecycle"
+"$OUT/test-native-movie-lifecycle"
 "$OUT/test-native-opening"
 # Stress the exact texture-cache working set in the bridge, plus the
 # independent scalar oracle. Exercise the Cortex-A9 NEON row implementation

@@ -6,6 +6,23 @@ contains no game binary, generated game code, game-derived shaders or assets.
 M15 additionally supports an explicit local link with an existing, user-supplied
 ARMv7 AOT object set; that build is for private owner testing, not CI or distribution.
 
+## M84 title-side opening movie lifecycle
+
+See [M84 handoff](../new%20chat/M84_TITLE_MOVIE_ABI_AND_RGB_SCANOUT.md).
+M83 launcher preplay was incorrect; it did not replace the title's own
+movie. Turbo16 Square (or explicit R+Square in Exact) now arms the actual
+verified title-side start/status/teardown hooks. The ordinary guest load
+screen runs first. Native playback occurs inside the admitted opening
+start call, using the already active graphics backend, then returns the
+actual completed/cancelled lifecycle to the title. Original guest fallback
+on admission/playback failure; other files or loop/track contracts remain
+unaltered. Software MPEG reduced IDCT defaults to level 2 in Turbo16,
+level 0 in Exact; `native_movie_lowres.txt` may contain 0, 1 or 2. Original
+SFD is CPU MPEG/ADX, verified owner AVC/AAC cache uses AvPlayer. Both paths
+use RGB scanout (not the previous GXM YUV descriptor path). L+Square is
+still the distinct explicit quick-start skip request. No guest title
+native intro admission or device throughput has yet been verified.
+
 ## M83 native compact color and local SFD opening
 
 See [M83 handoff](../new%20chat/M83_CPU_COMPACT_COMPOSITOR_AND_NATIVE_SFD.md).

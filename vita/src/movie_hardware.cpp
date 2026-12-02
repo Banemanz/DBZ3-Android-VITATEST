@@ -1,6 +1,7 @@
 // Native AVC/AAC testing route for owner-prepared MPEG-4 media.
 // No guest player lifecycle or original asset substitution is assumed.
 #include "vita_recomp/render_core.hpp"
+#include "vita_recomp/movie_pixels.hpp"
 #include <psp2/avplayer.h>
 #include <psp2/audioout.h>
 #include <psp2/ctrl.h>
@@ -64,15 +65,14 @@ struct MovieMemory {
     ~MovieMemory(){for(auto& b:buffers)if(b.data){sceGxmUnmapMemory(b.data);sceKernelFreeMemBlock(b.uid);}}
 };
 }
-bool run_hardware_movie(const char* path,void* menu,FILE* log){
+bool run_hardware_movie_on(const char* path,render::GxmBackend& graphics,FILE* log){
     // Renderer owns synchronous GXM presentation. The native decoder's
     // borrowed frame is never sampled after the next getVideoData call.
     const int module=sceSysmoduleLoadModule(SCE_SYSMODULE_AVPLAYER);
     if(module<0){if(log)std::fprintf(log,"AVPLAYER module failed %08x\n",unsigned(module));return false;}
     bool success=false;
     try {
-        render::GxmBackend graphics(menu,false,log);
-        graphics.prepare_native_movie();
+        graphics.wait_gpu();
         MovieMemory memory;
         SceAvPlayerInitData config{};
         config.memoryReplacement={&memory,MovieMemory::allocate,MovieMemory::deallocate,MovieMemory::frame,MovieMemory::unframe};
@@ -135,7 +135,19 @@ bool run_hardware_movie(const char* path,void* menu,FILE* log){
                     const auto& v=frame.details.video;
                     if(v.width!=640||v.height!=480||!memory.contains(frame.pData,640u*480u*3u/2u))
                         throw std::runtime_error("unexpected AVPlayer NV12 layout; prepare 640x480 media");
-                    graphics.present_native_movie(frame.pData,v.width,v.height);
+                    // Avoid device-specific multi-plane GXM stride/CSC
+                    // interpretation. AvPlayer's verified 640x480 NV12 has
+                    // tightly packed interleaved chroma after its luma plane.
+                    const auto* yy=static_cast<const uint8_t*>(frame.pData);
+                    const auto* uv=yy+size_t(v.width)*v.height;
+                    std::vector<uint8_t> u(size_t(v.width)*v.height/4),q(u.size());
+                    for(size_t i=0;i<u.size();++i){u[i]=uv[2*i];q[i]=uv[2*i+1];}
+                    VitaMovieFrame f{};f.kind=1;f.width=v.width;f.height=v.height;
+                    f.plane[0]=yy;f.plane[1]=u.data();f.plane[2]=q.data();
+                    f.stride[0]=v.width;f.stride[1]=f.stride[2]=v.width/2;
+                    render::RenderPixels rgb(480*272);
+                    if(!movie_pixels(f,rgb.data(),480,480,272))throw std::runtime_error("native AVC RGB conversion");
+                    graphics.present_native_movie_color(std::make_shared<const render::Texture>(480,272,std::move(rgb)));
                     pts=frame.timeStamp;++video;got=true;last_frame=sceKernelGetSystemTimeWide();
                 }
             }
@@ -155,4 +167,9 @@ bool run_hardware_movie(const char* path,void* menu,FILE* log){
     sceSysmoduleUnloadModule(SCE_SYSMODULE_AVPLAYER);
     return success;
 }
+bool run_hardware_movie(const char* path,void* menu,FILE* log){
+    render::GxmBackend graphics(menu,false,log);graphics.prepare_native_movie();
+    return run_hardware_movie_on(path,graphics,log);
+}
+
 }

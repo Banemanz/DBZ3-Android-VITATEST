@@ -18,6 +18,8 @@ struct VitaMovieFrame {
 void* vita_movie_open(const char* path);
 // Explicit native MPEG slice worker count (1 or 2), for codec parity tests.
 void* vita_movie_open_workers(const char* path,unsigned workers);
+// Native preview decode with MPEG reduced-resolution IDCT (0 = full size).
+void* vita_movie_open_scaled(const char* path,unsigned workers,unsigned lowres);
 void vita_movie_close(void* decoder);
 const char* vita_movie_last_error(); // thread-local open stage and FFmpeg error
 int vita_movie_next(void* decoder,VitaMovieFrame* frame); // 1 frame, 0 EOF, -1 invalid

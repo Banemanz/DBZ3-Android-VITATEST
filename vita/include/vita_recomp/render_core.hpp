@@ -418,6 +418,7 @@ public:
     void wait_gpu() override;
     void benchmark_native(FILE*);
     void prepare_native_movie();
+    void present_native_movie_color(std::shared_ptr<const Texture> image);
     void present_native_movie(const void*,unsigned,unsigned);
     void present_native_movie_rgba(const void*,unsigned,unsigned);
     void trim_optional_caches() noexcept override;

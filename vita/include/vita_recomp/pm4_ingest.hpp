@@ -1,6 +1,5 @@
 #pragma once
 #include <algorithm>
-#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
@@ -15,10 +14,14 @@ inline bool shader_bank(uint32_t first,uint32_t count) noexcept {
 }
 inline void be_words(const uint8_t* p,uint32_t* out,uint32_t n) noexcept {
     for(uint32_t i=0;i<n;++i){
+        const auto* q=p+size_t(i)*4;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
         uint32_t v;
-        std::memcpy(&v,p+size_t(i)*4,4);
-        if constexpr(std::endian::native==std::endian::little)v=__builtin_bswap32(v);
-        out[i]=v;
+        std::memcpy(&v,q,4);
+        out[i]=__builtin_bswap32(v);
+#else
+        out[i]=uint32_t(q[0])<<24|uint32_t(q[1])<<16|uint32_t(q[2])<<8|q[3];
+#endif
     }
 }
 // At most two contiguous pieces of a validated circular command stream.

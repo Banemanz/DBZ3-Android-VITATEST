@@ -174,6 +174,8 @@ public:
     const char* failure_detail()const noexcept override{return error_.c_str();}
     bool synchronize() override;
     bool address_free_event(uint32_t) override;
+    bool prepare_present() override;
+    bool coherence_event() override;
     bool present(const GpuRing&,uint32_t,uint32_t,uint32_t) override;
     size_t presents()const noexcept{return presents_;}
     size_t submissions()const noexcept{return submissions_;}
@@ -201,6 +203,7 @@ private:
     unsigned timed_frames_=0,sync_calls_=0;
     size_t last_diag_decodes_=0,last_diag_resolve_hits_=0,last_diag_submissions_=0;
     size_t address_free_events_=0,address_free_pending_=0;
+    size_t scoped_swaps_=0,scoped_swaps_pending_=0,scoped_coherence_=0,scoped_coherence_pending_=0;
     unsigned resolve_trace_frame_=~0u;
     std::array<unsigned,2> black_scanout_{},scanout_count_{};
     uint64_t wait_us_=0,last_present_us_=0,wall_us_=0;

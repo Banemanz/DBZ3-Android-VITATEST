@@ -312,6 +312,8 @@ public:
     virtual std::shared_ptr<const Texture> resolve_samples(const TargetSpec& spec,uint8_t sample,bool depth){
         (void)sample;if(depth)throw std::logic_error("depth resolve unavailable");return capture(spec);
     }
+    // Only a backend that owns immutable producer generations may opt in.
+    virtual bool scoped_presentation() const noexcept{return false;}
 };
 struct ReferenceSurface {
     Texture color;
@@ -429,6 +431,8 @@ public:
     void present_target(const TargetSpec&);
     size_t native_resolve_samples() const noexcept;
     bool software_mode() const noexcept;
+    bool scoped_presentation() const noexcept override;
+    static unsigned configured_preview_factor() noexcept;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

@@ -1127,6 +1127,24 @@ bool EdramBridge::address_free_event(uint32_t){
     ++address_free_events_;if(!complete())++address_free_pending_;
     return true;
 }
+bool EdramBridge::prepare_present(){
+    if(!backend_.scoped_presentation())return synchronize();
+    // All guest-visible resolve effects have already been installed. The
+    // immutable source itself retains its producer fence; unrelated draws
+    // need not complete before a CPU-resident/retired frontbuffer appears.
+    if(!submit_pending())return false;
+    ++scoped_swaps_;scoped_swaps_pending_+=!backend_.gpu_idle();
+    return true;
+}
+bool EdramBridge::coherence_event(){
+    if(!backend_.scoped_presentation())return synchronize();
+    // Guest texture and vertex inputs are immutable snapshots, and every
+    // projected physical write traps CPU observers. There is no native
+    // guest cache to flush; preserve submission order but not a GPU drain.
+    if(!submit_pending())return false;
+    ++scoped_coherence_;scoped_coherence_pending_+=!backend_.gpu_idle();
+    return true;
+}
 bool EdramBridge::synchronize(){
     if(!submit_pending())return false;
     if(!backend_.gpu_idle()){
@@ -1200,8 +1218,8 @@ bool EdramBridge::present(const GpuRing& r,uint32_t physical,uint32_t w,uint32_t
     catch(const std::invalid_argument&){return false;}
     catch(const Fault&){return false;}
     catch(const std::bad_alloc&){allocation_log("scanout allocation exhausted");throw;}
-    // GPU submission has already been synchronized by the ordered swap
-    // packet. Native presentation errors propagate, never advance the cursor.
+    // Ordered swap has submitted all prior work. The native backend may
+    // observe the source-specific fence here. Errors never advance the cursor.
     // Sparse scanout samples distinguish a uniform guest frontbuffer
     // from a bad native upload without a costly full-frame GPU readback.
     const bool observed=image->cpu_resident();
@@ -1278,6 +1296,9 @@ bool EdramBridge::present(const GpuRing& r,uint32_t physical,uint32_t w,uint32_t
             (unsigned long long)pending_.projected_view_hits(),(unsigned long long)pending_.projected_view_identity(),(unsigned long long)pending_.projected_view_copies());
         std::fprintf(log_,"GPU EVENT ORDER address_free=%llu while_pending=%llu\n",
             (unsigned long long)address_free_events_,(unsigned long long)address_free_pending_);
+        std::fprintf(log_,"GPU SCOPED SWAP count=%llu pending=%llu coherence=%llu coherence_pending=%llu\n",
+            (unsigned long long)scoped_swaps_,(unsigned long long)scoped_swaps_pending_,
+            (unsigned long long)scoped_coherence_,(unsigned long long)scoped_coherence_pending_);
         std::fflush(log_);draw_us_=submit_us_=resolve_us_=present_us_=wall_us_=wait_us_=0;timed_frames_=sync_calls_=0;
     }
     return true;

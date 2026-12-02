@@ -1927,15 +1927,24 @@ int main(int argc,char** argv){
               "sample-count event cannot fabricate query result");
         mem->store<uint32_t>(v+4*bad,0xc0001000);ring.pump();
         struct SnapshotSink final:GpuRing::DrawSink{
-            bool ready=false;unsigned events=0;
+            bool ready=false;unsigned events=0,swaps=0,coherences=0;
             bool draw(const GpuRing&,const GpuRing::DrawPacket&)override{return false;}
             bool complete()const noexcept override{return ready;}
             bool address_free_event(uint32_t)override{++events;return true;}
+            bool coherence_event()override{++coherences;return true;}
+            bool prepare_present()override{++swaps;return true;}
+            bool present(const GpuRing&,uint32_t,uint32_t,uint32_t)override{return true;}
         } snapshots;
         ring.set_draw_sink(&snapshots);
         packet(0x46,{6});packet(0x46,{22});
         check(ring.pump().state==GpuRing::State::idle&&snapshots.events==2&&!snapshots.ready&&read(0x21f9)==22,
               "snapshot sink batches address-free events without fake completion");
+        packet(0x21,{0xa31,0xffffffff,0});packet(0x3c,{3,0xa31,0,0x80000000,0});
+        check(ring.pump().state==GpuRing::State::idle&&snapshots.coherences==1&&!snapshots.ready,
+              "snapshot cache coherence requires logical order, not unrelated GPU completion");
+        packet(0x64,{GpuRing::swap_signature,p+0x4000,32,32});
+        check(ring.pump().state==GpuRing::State::idle&&snapshots.swaps==1&&!snapshots.ready,
+              "source-scoped swap retires logical presentation without unrelated GPU completion");
         const auto fence=at%64;packet(0x26,{0});
         check(ring.pump().state==GpuRing::State::blocked&&ring.read_pointer()==fence,
               "explicit wait remains a real fence after address-free events");
@@ -1971,12 +1980,12 @@ int main(int argc,char** argv){
         sink.done=true;
         check(ring.pump().state==GpuRing::State::idle&&mem->load<uint32_t>(v+0x2008)==0xabcdef12&&read(0x21f9)==3,
               "retired draw publishes real shader event writeback");
-        sink.done=false;rptr=ring.read_pointer();
+        sink.done=false;rptr=ring.read_pointer();const auto prior_frames=ring.presented_frames();
         packet(0x64,{GpuRing::swap_signature,p+0x4000,32,32});
-        check(ring.pump().state==GpuRing::State::blocked&&ring.read_pointer()==rptr&&ring.presented_frames()==0,
+        check(ring.pump().state==GpuRing::State::blocked&&ring.read_pointer()==rptr&&ring.presented_frames()==prior_frames,
               "swap cannot retire before prior work completes");
         sink.done=true;
-        check(ring.pump().state==GpuRing::State::unsupported&&ring.read_pointer()==rptr&&ring.presented_frames()==0,
+        check(ring.pump().state==GpuRing::State::unsupported&&ring.read_pointer()==rptr&&ring.presented_frames()==prior_frames,
               "backend refusal never acknowledges swap or increments presented frames");
         // Replace the unconsumed rejected command in the synthetic fixture.
         mem->store<uint32_t>(v+4*rptr,0xc0031000);

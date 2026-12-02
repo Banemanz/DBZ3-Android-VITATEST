@@ -1,3 +1,4 @@
+#include "vita_recomp/scanout_mailbox.hpp"
 #include "vita_recomp/repeat_cadence.hpp"
 #include "vita_recomp/render_core.hpp"
 #include "vita_recomp/graphics_device.hpp"
@@ -90,10 +91,13 @@ struct Block {
 void* patch_alloc(void*,unsigned n){return std::malloc(n);}
 void patch_free(void*,void* p){std::free(p);}
 struct DisplayData {void* pixels;std::atomic<int>* result;};
-int set_display(void* p){
+int enqueue_display(void* p){
     SceDisplayFrameBuf fb{};fb.size=sizeof(fb);fb.base=p;fb.pitch=display_pitch;
     fb.width=width;fb.height=height;fb.pixelformat=SCE_DISPLAY_PIXELFORMAT_A8B8G8R8;
-    int rc=sceDisplaySetFrameBuf(&fb,SCE_DISPLAY_SETBUF_NEXTFRAME);
+    return sceDisplaySetFrameBuf(&fb,SCE_DISPLAY_SETBUF_NEXTFRAME);
+}
+int set_display(void* p){
+    const int rc=enqueue_display(p);
     return rc<0?rc:sceDisplayWaitVblankStart();
 }
 void display_callback(const void* data){
@@ -125,7 +129,7 @@ struct NativeTarget {
     std::unique_ptr<Block> d,s;
     SceGxmDepthStencilSurface depth{};
     unsigned current=0;
-    bool valid=false;
+    bool valid=false,compact_producer=false;
     explicit NativeTarget(TargetSpec t):spec(t){}
     ~NativeTarget(){if(rt)sceGxmDestroyRenderTarget(rt);for(auto* sync:color_sync)if(sync)sceGxmSyncObjectDestroy(sync);}
     void allocate_color(unsigned i){
@@ -180,7 +184,7 @@ class Renderer {
     std::vector<std::unique_ptr<NativeTarget>> targets;
     // Physical GXM allocations survive logical EDRAM ownership changes.
     // Only retired targets are eligible; immutable aliases pin their slots.
-    std::vector<std::unique_ptr<NativeTarget>> idle_targets;
+    std::vector<std::unique_ptr<NativeTarget>> idle_targets,compact_targets;
     // At most one submitted scene. Retain its target until the actual
     // context fence, even after the logical EDRAM binding goes away.
     std::array<std::unique_ptr<NativeTarget>,max_targets> pending_discards{};
@@ -230,7 +234,8 @@ class Renderer {
     size_t grid_restore_bindings=0,grid_restore_bytes=0,shader_view_bindings=0,shader_view_bytes=0;
     size_t graph_queued=0,graph_hazard_waits=0,graph_saved_replay_waits=0;
     size_t parked_targets=0,unrelated_discards=0,scoped_reads=0,full_waits=0;
-    size_t target_allocations=0,target_reuses=0;
+    size_t target_allocations=0,target_reuses=0,compact_allocations=0,compact_reuses=0,compact_evictions=0;
+    static constexpr size_t compact_target_budget=4*1024*1024;
     static constexpr size_t idle_target_budget=12*1024*1024;
     SceGxmContext* ctx=nullptr;SceGxmRenderTarget* target=nullptr;SceGxmShaderPatcher* patcher=nullptr;
     std::array<SceGxmColorSurface,2> colors{};
@@ -816,7 +821,7 @@ public:
             sceGxmShaderPatcherDestroy(patcher);
         }
         for(auto s:sync)if(s)sceGxmSyncObjectDestroy(s);
-        clear_passes();aliases.clear();targets.clear();idle_targets.clear();
+        clear_passes();aliases.clear();targets.clear();idle_targets.clear();compact_targets.clear();
         if(target)sceGxmDestroyRenderTarget(target);
         if(ctx)sceGxmDestroyContext(ctx);
         cache.clear();
@@ -875,7 +880,7 @@ public:
         check(sceGxmEndScene(ctx,nullptr,stamp.value?&stamp:nullptr),label);
         in_scene=false;
     }
-    void finish_display(){if(ctx){++full_waits;sceGxmFinish(ctx);retire_scene();}}
+    void finish_display(){drain_direct_scanout();if(ctx){++full_waits;sceGxmFinish(ctx);retire_scene();}}
     void finish_for_color(const Block& b){
         // Native CPU observation only depends on its producer. If the
         // current scene writes another color backing, it cannot mutate b.
@@ -901,7 +906,7 @@ public:
         // render target can publish a cached Vulkan surface at those addresses.
         // Never map these as GPU color surfaces or textures.
         try{
-            for(auto& b:direct_buffers)b=std::make_unique<Block>(display_pitch*height*4,
+            for(unsigned i=0;i<2;++i)direct_buffers[i]=std::make_unique<Block>(display_pitch*height*4,
                 SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::cpu,SCE_GXM_MEMORY_ATTRIB_RW,true);
         }catch(const std::exception& e){
             for(auto& b:direct_buffers)b.reset();
@@ -1744,7 +1749,10 @@ public:
     uint64_t scanout_scene_us=0,scanout_wait_us=0;
     uint64_t scanout_blit_us=0;unsigned scanout_direct=0,scanout_repeat=0,scanout_repeat_elapsed=0;
     RepeatCadence repeat_cadence;
-    std::array<std::unique_ptr<Block>,2> direct_buffers{};
+    std::array<std::unique_ptr<Block>,3> direct_buffers{};
+    ScanoutMailbox scanout_mailbox;
+    bool scanout_async_failed=false;
+    unsigned scanout_queued=0,scanout_latched=0,scanout_backpressure=0,scanout_fallback=0;
     std::weak_ptr<const Texture> last_presented;
     std::optional<NativePassKey> last_scanout_key;
     std::unique_ptr<Block> readback_buffer;
@@ -2145,6 +2153,52 @@ public:
         if(probe_log)std::fprintf(probe_log,"GPU PASS ADOPTION PROBE pass=%u checked=%u\n",unsigned(cross_target_replay_certified),checked);
     }
     unsigned direct_front=0;bool direct_active=false;
+    bool poll_scanout(){
+        if(scanout_mailbox.pending()==ScanoutMailbox::none)return true;
+        const int count=sceDisplayGetVcount();
+        SceDisplayFrameBuf current{};current.size=sizeof(current);
+        if(count<0||sceDisplayGetFrameBuf(&current,SCE_DISPLAY_SETBUF_IMMEDIATE)<0)return false;
+        int slot=ScanoutMailbox::none;
+        for(unsigned i=0;i<direct_buffers.size();++i)
+            if(direct_buffers[i]&&current.base==direct_buffers[i]->data)slot=int(i);
+        if(scanout_mailbox.observe(uint32_t(count),slot)){++scanout_latched;return true;}
+        return false;
+    }
+    void drain_direct_scanout(){
+        if(poll_scanout())return;
+        ++scanout_backpressure;
+        if(sceDisplayWaitVblankStart()>=0&&poll_scanout())return;
+        // Unsupported/misreported vblank or frontbuffer query: explicitly
+        // restore the queued framebuffer using the proven synchronous path.
+        // Do not free or rewrite either reserved surface before this fence.
+        const auto slot=scanout_mailbox.pending();
+        if(slot!=ScanoutMailbox::none){
+            present_display(direct_buffers[slot]->data);
+            scanout_mailbox.synchronous(slot);
+        }
+        scanout_async_failed=true;++scanout_fallback;
+    }
+    unsigned writable_scanout(){
+        if(turbo_color&&!scanout_async_failed){
+            (void)poll_scanout();
+            return unsigned(scanout_mailbox.writable());
+        }
+        drain_direct_scanout();return direct_front==0?1:0;
+    }
+    void publish_scanout(unsigned slot){
+        if(turbo_color&&!scanout_async_failed){
+            // One pending NEXTFRAME at a time; no dropped guest presents.
+            // The third surface can be filled while the former one latches.
+            drain_direct_scanout();
+            const int count=sceDisplayGetVcount();
+            if(!scanout_async_failed&&count>=0&&enqueue_display(direct_buffers[slot]->data)>=0){
+                if(!scanout_mailbox.enqueue(int(slot),uint32_t(count)))throw std::logic_error("scanout slot ownership");
+                ++scanout_queued;return;
+            }
+            scanout_async_failed=true;++scanout_fallback;
+        }
+        present_display(direct_buffers[slot]->data);scanout_mailbox.synchronous(int(slot));
+    }
     void flip(){
         ++scanout_count;
         if(probe_log&&(scanout_count<=5||scanout_count%30==0)){
@@ -2181,7 +2235,7 @@ public:
         check(sceGxmTextureSetVAddrMode(&image,SCE_GXM_TEXTURE_ADDR_CLAMP),"movie V");
         const float scale=std::min(float(width)/w,float(height)/h);
         const Viewport vp{w*scale*.5f,width*.5f,-float(h)*scale*.5f,height*.5f,1.f,0.f};
-        direct_active=false;last_presented.reset();
+        drain_direct_scanout();direct_active=false;last_presented.reset();
         {PerfTimer timer{scanout_scene_us};scene(nullptr,target,&colors[back],&depth,sync[back],width,height,true,&image,
             false,0xff000000,{},false,vp);}
         flip();
@@ -2197,6 +2251,7 @@ public:
         if(direct_active&&(last_presented.lock()==image||(key&&last_scanout_key&&*key==*last_scanout_key))){
             PerfTimer timer{scanout_wait_us};
             const auto now=uint64_t(sceKernelGetSystemTimeWide());
+            drain_direct_scanout();
             if(repeat_cadence.needs_wait(now)){
                 check(sceDisplayWaitVblankStart(),"repeat scanout");
                 repeat_cadence.completed(uint64_t(sceKernelGetSystemTimeWide()));
@@ -2204,7 +2259,7 @@ public:
             ++scanout_repeat;++scanout_timed;++scanout_count;
         }else{
             try{
-                unsigned next=direct_front^1;
+                unsigned next=writable_scanout();
                 if(!direct_buffers[next])direct_buffers[next]=std::make_unique<Block>(
                     display_pitch*height*4,SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,Map::cpu,SCE_GXM_MEMORY_ATTRIB_RW,true);
                 {PerfTimer timer{scanout_blit_us};
@@ -2257,7 +2312,7 @@ public:
                         scanout_same=scanout_changed=scanout_alternating=0;
                     }
                 }
-                {PerfTimer timer{scanout_wait_us};present_display(direct_buffers[next]->data);}
+                {PerfTimer timer{scanout_wait_us};publish_scanout(next);}
                 repeat_cadence.completed(uint64_t(sceKernelGetSystemTimeWide()));
                 direct_front=next;direct_active=true;last_presented=image;last_scanout_key=std::move(key);++scanout_direct;++scanout_count;++scanout_timed;
             }catch(const std::exception& e){
@@ -2266,6 +2321,7 @@ public:
             }
         }
         if(probe_log&&(scanout_count<=5||scanout_count%30==0)){
+            std::fprintf(probe_log,"GPU SCANOUT MAILBOX queued=%u latched=%u backpressure=%u fallback=%u\n",scanout_queued,scanout_latched,scanout_backpressure,scanout_fallback);
             std::fprintf(probe_log,"GPU SCANOUT DIRECT %u presented=%u repeated=%u avg_blit_us=%llu avg_wait_us=%llu elapsed_repeats=%u\n",
                 scanout_count,scanout_direct,scanout_repeat,(unsigned long long)(scanout_blit_us/scanout_timed),
                 (unsigned long long)(scanout_wait_us/scanout_timed),scanout_repeat_elapsed);std::fflush(probe_log);
@@ -2274,7 +2330,7 @@ public:
         return true;
     }
     void draw(const Frame& f,bool clear=false){
-        direct_active=false;last_presented.reset();
+        drain_direct_scanout();direct_active=false;last_presented.reset();
         {PerfTimer timer{scanout_scene_us};scene(&f,target,&colors[back],&depth,sync[back],width,height,clear,nullptr);}flip();
     }
     NativeTarget* find(const TargetSpec& spec){
@@ -2282,30 +2338,43 @@ public:
         return nullptr;
     }
     size_t idle_bytes()const noexcept{size_t n=0;for(auto& t:idle_targets)n+=t->bytes();return n;}
-    void trim_idle()noexcept{clear_passes();idle_targets.clear();}
-    NativeTarget& ensure(const TargetSpec& spec,bool preserve,const Block* preferred=nullptr){
+    size_t compact_bytes()const noexcept{size_t n=0;for(auto& t:compact_targets)n+=t->bytes();return n;}
+    void trim_idle()noexcept{clear_passes();idle_targets.clear();compact_targets.clear();}
+    NativeTarget& ensure(const TargetSpec& spec,bool preserve,const Block* preferred=nullptr,bool compact=false){
         validate_target(spec);
         if(auto t=find(spec))return *t;
         if(preserve||targets.size()>=max_targets)throw std::invalid_argument("native target budget/preservation");
         for(const auto& old:targets)if(targets_overlap(spec,old->spec))throw std::invalid_argument("native target alias");
         auto fits=[&](const auto& t){return t->spec.width==spec.width&&t->spec.height==spec.height;};
-        auto idle=idle_targets.end();
-        if(preferred)idle=std::find_if(idle_targets.begin(),idle_targets.end(),[&](const auto& t){
+        auto& pool=compact?compact_targets:idle_targets;
+        auto idle=pool.end();
+        if(preferred)idle=std::find_if(pool.begin(),pool.end(),[&](const auto& t){
             return fits(t)&&std::any_of(t->storage.begin(),t->storage.end(),[&](const auto& p){return p.get()==preferred;});
         });
-        if(idle==idle_targets.end())idle=std::find_if(idle_targets.begin(),idle_targets.end(),fits);
-        if(idle!=idle_targets.end()){
-            auto t=std::move(*idle);idle_targets.erase(idle);
+        if(idle==pool.end())idle=std::find_if(pool.begin(),pool.end(),fits);
+        if(idle!=pool.end()){
+            auto t=std::move(*idle);pool.erase(idle);
             t->spec=spec;t->valid=false;
-            auto* ptr=t.get();targets.push_back(std::move(t));++target_reuses;return *ptr;
+            auto* ptr=t.get();targets.push_back(std::move(t));++target_reuses;compact_reuses+=compact;return *ptr;
         }
         auto t=std::make_unique<NativeTarget>(spec);
         try{t->init();}
-        catch(...){if(idle_targets.empty())throw;trim_idle();t=std::make_unique<NativeTarget>(spec);t->init();}
-        auto ptr=t.get();targets.push_back(std::move(t));++target_allocations;return *ptr;
+        catch(...){if(idle_targets.empty()&&compact_targets.empty())throw;trim_idle();t=std::make_unique<NativeTarget>(spec);t->init();}
+        t->compact_producer=compact;
+        auto ptr=t.get();targets.push_back(std::move(t));++target_allocations;compact_allocations+=compact;return *ptr;
     }
     void cache_retired(std::unique_ptr<NativeTarget> retired){
         const auto spec=retired->spec;
+        // Compact producers are private color-only shapes, including sub-64
+        // dimensions. Their RT, sync, and certified slot warmups survive
+        // guest target churn; exported storage stays pinned independently.
+        if(retired->compact_producer){
+            if(retired->bytes()>compact_target_budget)return;
+            while(!compact_targets.empty()&&(compact_targets.size()>=8||compact_bytes()+retired->bytes()>compact_target_budget)){
+                compact_targets.erase(compact_targets.begin());++compact_evictions;
+            }
+            compact_targets.push_back(std::move(retired));return;
+        }
         // Keep at most two actual target shapes inside a bounded CDRAM
         // budget. Small boot probes remain independent allocations.
         if(spec.width>=64&&spec.height>=64&&retired->bytes()<=idle_target_budget){
@@ -2378,7 +2447,7 @@ public:
             bool(reset_depth),bool(cpu_seed),bool(depth_seed),!f.texture.rgba.empty());
         if(!queue_fixed||graph_flight||flight_count==flight_limit)finish_pending();
         auto pinned=match?match->storage:std::shared_ptr<Block>{};
-        auto& t=ensure(spec,preserve,pinned.get());
+        auto& t=ensure(spec,preserve,pinned.get(),compact_seed&&turbo_color);
         if(target_in_flight(t.rt)){++graph_hazard_waits;finish_pending();}
         if(preserve&&!t.valid&&!uniform_seed&&!cpu_seed)throw std::logic_error("native target has no prior contents");
         if(replay_color(t,find_pass(fixed_replay,key))){++fixed_replays;seeded_replays+=bool(cpu_seed);return;}
@@ -3299,6 +3368,8 @@ public:
         std::fprintf(log,"GPU POOL DIRECT bindings=%u saved_upload_bytes=%llu\n",unsigned(pool_direct_bindings),(unsigned long long)pool_saved_bytes);
         std::fprintf(log,"GPU READBACK transfer_mode=%u transfers=%u recovered=%u time_us=%llu certified=%u primed_slots=%u slot_failures=%u slot_transfer=%u\n",unsigned(explicit_readback),transfer_reads,transfer_recoveries,(unsigned long long)readback_us,unsigned(readback_certified),primed_slots,slot_failures,slot_transfer_fallbacks);
         std::fprintf(log,"GPU TARGET RESIDENCY alloc=%u reuse=%u idle=%u bytes=%u\n",unsigned(target_allocations),unsigned(target_reuses),unsigned(idle_targets.size()),unsigned(idle_bytes()));
+        std::fprintf(log,"GPU COMPACT ARENA alloc=%u reuse=%u evict=%u idle=%u bytes=%u\n",
+            unsigned(compact_allocations),unsigned(compact_reuses),unsigned(compact_evictions),unsigned(compact_targets.size()),unsigned(compact_bytes()));
         size_t live_depth=0,live_color=0,depthless=0;
         auto account=[&](const NativeTarget& t){
             const auto z=(t.d?t.d->bytes:0)+(t.s?t.s->bytes:0);
@@ -3329,11 +3400,7 @@ struct GxmBackend::Impl {
     std::vector<NativeState> native_targets;
     size_t unsupported_draws=0,profile_rejects=0,depth_rejects=0,avoided_reads=0,lattice_draws=0,depth_write_only=0;
     uint64_t lower_us=0,cpu_us=0,native_us=0,preview_us=0;
-#ifdef VITA_LOCAL_POSTFX_PREVIEW
-    unsigned preview_factor=VITA_LOCAL_POSTFX_PREVIEW;
-#else
-    unsigned preview_factor=0;
-#endif
+    unsigned preview_factor=GxmBackend::configured_preview_factor();
     size_t forwarded_copies=0,forwarded_bytes=0;
     size_t preview_draws=0,preview_gpu_attempts=0,preview_gpu_draws=0,preview_expands=0,preview_early=0,preview_native_scales=0;
     size_t detached_batches=0,detached_draws=0,restore_elisions=0;
@@ -3459,10 +3526,6 @@ struct GxmBackend::Impl {
         // Explicit user-controlled test mode. An exact build defaults
         // to zero. A separately labeled private preview build may choose
         // a factor; the file can override it with 0 for exact quality.
-        if(auto* file=std::fopen("ux0:data/vita-recomp-probe/fast_postfx.txt","r")){
-            unsigned v=0;if(std::fscanf(file,"%u",&v)==1&&(v==0||v==2||v==4||v==8||v==16))preview_factor=v;
-            std::fclose(file);
-        }
         if(log&&preview_factor){std::fprintf(log,"GPU APPROXIMATE POSTFX PREVIEW factor=%u (8=omit neighborhood effects; 16=omit dependent single-source effects and compact detached color batches)\n",preview_factor);std::fflush(log);}
         renderer.init(log,movie_only);
         // Run exact device certification before allowing lossy Turbo bindings.
@@ -3470,6 +3533,18 @@ struct GxmBackend::Impl {
     }
     ~Impl(){if(restore){try{renderer.finish_display();present_display(restore);}catch(...){}}}
 };
+unsigned GxmBackend::configured_preview_factor()noexcept{
+#ifdef VITA_LOCAL_POSTFX_PREVIEW
+    unsigned factor=VITA_LOCAL_POSTFX_PREVIEW;
+#else
+    unsigned factor=0;
+#endif
+    if(auto* file=std::fopen("ux0:data/vita-recomp-probe/fast_postfx.txt","r")){
+        unsigned v=0;if(std::fscanf(file,"%u",&v)==1&&(v==0||v==2||v==4||v==8||v==16))factor=v;
+        std::fclose(file);
+    }
+    return factor;
+}
 GxmBackend::GxmBackend(void* restore,bool programmable,FILE* log):restore_(restore),programmable_(programmable),log_(log){if(!restore)throw std::invalid_argument("restore framebuffer required");}
 GxmBackend::Impl& GxmBackend::ensure(){
     if(!impl_)impl_=std::make_unique<Impl>(restore_,log_);
@@ -3477,6 +3552,7 @@ GxmBackend::Impl& GxmBackend::ensure(){
 }
 GxmBackend::~GxmBackend()=default;
 void GxmBackend::draw(const Frame& frame){ensure().renderer.draw(frame);}
+bool GxmBackend::scoped_presentation()const noexcept{return impl_&&impl_->preview_factor==16&&programmable_;}
 bool GxmBackend::gpu_idle()const noexcept{return !impl_||impl_->renderer.idle();}
 void GxmBackend::wait_gpu(){if(impl_)impl_->renderer.finish_pending();}
 void GxmBackend::benchmark_native(FILE* out){

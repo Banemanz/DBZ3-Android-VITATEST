@@ -74,6 +74,8 @@ drain
 "$OUT/test-native-replay" "$OUT/native-replay.ppm"
 "$CXX" "${FLAGS[@]}" "${OBJECTS[@]}" vita/tests/test_deferred_resolves.cpp "${CODEC_LIBS[@]}" -o "$OUT/test-deferred-resolves"
 "$OUT/test-deferred-resolves" "$OUT/projection.ppm"
+"$CXX" "${FLAGS[@]}" vita/tests/test_scanout_mailbox.cpp -o "$OUT/test-scanout-mailbox"
+"$OUT/test-scanout-mailbox"
 "$CXX" "${FLAGS[@]}" "${OBJECTS[@]}" vita/tests/test_d3d_ring.cpp "${CODEC_LIBS[@]}" -o "$OUT/test-d3d-ring"
 "$OUT/test-d3d-ring"
 "$CXX" "${FLAGS[@]}" "${OBJECTS[@]}" vita/tests/test_d3d_native_submit.cpp "${CODEC_LIBS[@]}" -o "$OUT/test-d3d-native-submit"

@@ -173,7 +173,7 @@ GpuRing::State GpuRing::cohere(){
     if(!sink_)return State::unsupported;
     // Pending draws own their input snapshots. Retirement is sufficient
     // for the CPU reference and GXM cache (content checked on every fetch).
-    if(!sink_->synchronize())return State::blocked;
+    if(!sink_->coherence_event())return State::blocked;
     store_register(coher_status,0);
     return State::idle;
 }
@@ -582,7 +582,7 @@ GpuRing::Progress GpuRing::pump(uint32_t budget){
             }else if(op==0x64){ // ordered guest frontbuffer presentation (XE_SWAP)
                 if(count!=4||word(1)!=swap_signature||!sink_||!word(2)||(word(2)&4095)||
                    !render::bounded_surface(word(3),word(4)))return unsupported();
-                if(!sink_->synchronize()){return blocked();}
+                if(!sink_->prepare_present()){return blocked();}
                 if(!sink_->present(*this,word(2),word(3),word(4)))return unsupported();
                 ++presented_frames_;
             }else if(op==0x26){ // WAIT_FOR_IDLE

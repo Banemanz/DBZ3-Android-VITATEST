@@ -6,6 +6,19 @@ contains no game binary, generated game code, game-derived shaders or assets.
 M15 additionally supports an explicit local link with an existing, user-supplied
 ARMv7 AOT object set; that build is for private owner testing, not CI or distribution.
 
+## M82 resident compact producers and native scanout
+
+See [M82 handoff](../new%20chat/M82_NATIVE_COMPACT_OWNERSHIP_AND_SCANOUT.md).
+Turbo16 retains certified compact color targets (including sub-64-pixel
+shapes) in a separate bounded native arena, submits source-scoped swaps and
+logical coherence without unrelated GPU drains, and uses a fenced native
+three-surface display mailbox with synchronous fallback. True completion
+writes, interrupts and WAIT_FOR_IDLE retain real fences. Turbo Square now
+selects native opening playback automatically; L+Square quick skip and
+Exact Square/R+Square remain. Native SFD is software MPEG/ADX; hardware
+AvPlayer needs a compatible verified owner-local AVC/AAC cache. No device
+FPS or player-model crash claim; compare the first 30-60 frame windows.
+
 ## M80 flat translated RAM / Speed8
 
 See [M80 handoff](../new%20chat/M80_FLAT_MEMORY_AND_SPEED8.md).

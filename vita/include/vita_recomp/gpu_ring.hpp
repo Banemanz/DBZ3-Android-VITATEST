@@ -34,6 +34,11 @@ public:
         // that owns immutable draw packets may hold them in order across
         // this event. Default sinks retain the conservative real fence.
         virtual bool address_free_event(uint32_t){return synchronize();}
+        // Present may observe only its immutable source. Other sinks preserve the full fence.
+        virtual bool prepare_present(){return synchronize();}
+        // Cache invalidation on an immutable snapshot backend is logical
+        // ordering, not a completion memory event. Default is conservative.
+        virtual bool coherence_event(){return synchronize();}
     };
     void set_draw_sink(DrawSink* sink)noexcept{sink_=sink;}
     // Enqueue an ordered guest IRQ; never call into generated code under

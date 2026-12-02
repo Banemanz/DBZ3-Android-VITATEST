@@ -1,6 +1,8 @@
 name: Vita offline source recovery
 on:
   workflow_dispatch:
+  pull_request:
+    paths: ['.github/workflows/vita-offline-source.yml']
   push:
     branches: ['vita/armv7-runtime']
     paths: ['.github/workflows/vita-offline-source.yml']
